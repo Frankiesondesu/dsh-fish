@@ -33,6 +33,17 @@ const GATE_ORDER = ['trust', 'autonomy', 'competence']
  */
 const CORRECTION_RE = /我(查了|搜了|学了|看了下|去查过)|更正|我错了|其实不是|我之前说错|(?:得|要|该)改口|改口径|(?:说|砍|写|讲)过头|话说满/
 /**
+ * 「她把自己一处具体的错认下来」的说法（issue #160，2026-11-20 修）。
+ *
+ * 为什么单开一条：聊天行（flags 带 `uncommitted`）在 `case 'utterance'` 里提前退出，
+ * 她真机上的认错几乎都记在聊天行里，永远走不到上面那条 `CORRECTION_RE`；而
+ * `revise` 必带 refs（认下的是哪一件有硬保证），是这类证据最干净的落点。
+ *
+ * 只收明确的认错措辞，**不放单字「错」**：真机上 revise 正文含「错」的 19 条里
+ * 多数是「把 X 当成 Y」这种普通叙述，放进去会把 4 条虚增到 19 条（issue #160 实测）。
+ */
+const CORRECTION_PHRASE_RE = /我(?:记错|记混|记反|说错|说反|写错|写反|搞错|搞反|判重|漏了|看漏|记漏|没核实|没查过|收回|撤回|改掉)|是我(?:记|说|写)(?:错|反)了|(?:更正|纠正)(?:一下|刚才|前面)/
+/**
  * 「不要」必须是一次真的拒绝执行某件事（2026-10-24 用户要求收紧）。
  *
  * 原来只匹配 `不想|不要`，真机命中的两条全是误判：
@@ -145,7 +156,10 @@ export function isProofOnly(ev) {
 // 2026-11-08（issue #81）：她说过「说你让我叫你老大——可这句不是我从你嘴里听见的」，
 // 截出来是「老大——可这句不」——正好 {1,8} 抓满 8 个字。破折号、省略号都是
 // 「话说到一半」的标记，名字不可能跨过去，两种说法共用这一份排除集。
-const NAME_STOP_CHARS = '\\s，。！？、,.!?」”"\'—–‒―~～…「'
+// 2026-11-17：冒号也要算分隔符。她写「他给了自己的名字：时梦尘」时，冒号
+// 由壳吃掉；一旦哪条壳没吃干净，冒号会跟着名字一起被截出来（外部报告里的
+// 「：阿辰」）。加进排除集后，冒号前/后的截断都会停住。
+const NAME_STOP_CHARS = '\\s，。！？、,.!?」”"\'—–‒―~～…「:：'
 // issue #97（2026-11-09，外部用户真机）：「我想好了怎么叫你——叫「某名字」」。
 // 破折号挡在「叫你」和名字之间，原来的壳只吃空白/一个引号，整句认不出来。
 // 但破折号不能无条件跳过：没有引号的「叫你——可这句不是我从你嘴里听见的」，
@@ -161,8 +175,73 @@ const NAME_SAY_RE = nameSayRe('称呼你|叫你|称呼他|叫他|称他|管他�
 // 她在讲这件事本身时写「我从他名字上切下来的一块」，截出来就是「上切下来的一块」，
 // 状态栏从此挂着一句半句话。他给的名字一定带「给的 / 他自己的」，
 // 裸的「他名字」多半是在讨论名字，不是给名字。
-const nameGiveRe = (who) => new RegExp(`${who}(?:(?:给(?:了)?)(?:自己)?的?|自己的)名字\\s*(?:是|叫|：|:)?\\s*[「“"']?([^${NAME_STOP_CHARS}]{1,8})`)
+// 2026-11-17（外部 1.0.2 报告）：分隔符原来整段是可选的，于是「自己的名字里取」
+// 零距离截出「里取」，还带着高置信把旧称呼盖掉。名字不会凭空出现在「名字」
+// 后面，必须有「是 / 叫 / 冒号」或一个开引号；没有分隔符就不认。
+const nameGiveRe = (who) => new RegExp(
+  `${who}(?:(?:给(?:了)?)(?:自己)?的?|自己的)名字\\s*` +
+  `(?:(?:是|叫|[：:])\\s*(?:[：:]\\s*)?[「“"']?|[「“"'])` +
+  `([^${NAME_STOP_CHARS}]{1,8})`,
+)
 const NAME_GIVE_RE = nameGiveRe('他')
+// 2026-11-17（外部 1.0.2 报告）：「那就叫：阿辰」「以后就改成阿辰」是明确在定名字，
+// 但原来的 NAME_SAY_RE 只认「叫他 / 叫你」，一条都收不进来，于是误抽出来的旧称呼
+// 永远盖不回去。补一条窄的定名壳：
+//   - 「就叫：」「改成：」必须带冒号（不收裸的「就叫外卖」）；
+//   - 「改成 / 改叫」要带「以后 / 从今 / 往后」这类时间壳；
+//   - 单独的「改叫 / 改称」本身就是定名，收。
+// 不碰「他给我起了名字：大肥鱼」——那是她自己的名字，不是对他的称呼。
+//
+// 2026-11-19（用户转来外部报告）：`(?:名字|称呼)\s*(?:改成|改叫|改称|定为)` 这条分支
+// 只看「名字」「改成」几个字，不看前面站的是谁的名字，于是
+// 「哥哥让我把插件里那条人设的名字改成「鱼丸」」「那条规矩的名字改成「换路记录」」
+// 「给这条便条的名字改成「A」」全被认成「称呼定下来了」，而且是高置信——
+// 一覆盖就把对的称呼焊死在错的上面。名字/称呼前面必须站的是指人的那个字
+// （你 / 他 / 她 / TA），「装置的名字」「规矩的名字」这类不再收。
+//
+// 2026-11-21（用户转来第五份改名报告 m02000）：原来还有一条 `(?:就)?改成\s*[：:]`，
+// 只看「改成：」两个词就收，于是「所以这句改成：先问结果」把自己的措辞批注
+// 认成了称呼，还带高置信——旧称呼被覆盖，连续三天挂在「先问结果」上。
+// 中文里「改成：」最常见的用法就是改措辞（「标题改成：周报」「这句改成：……」），
+// 起名的场景另有四条路兜着：带时间壳的「以后/从今/往后 + 改成」、指人的
+// 「你的名字改成 X」、「就叫：」、以及带引号的「叫你『X』」。
+// 无主语、无时间壳、只有一个冒号的裸「改成：」不再收。
+const NAME_DECLARE_SUBJECT = `(?:你|他|她|(?<![A-Za-z])(?:TA|Ta|ta)(?![A-Za-z0-9_-]))`
+// 时间壳（「以后」「从今起」「往后」）。2026-11-21 起它不再单独立得起来：
+// 要么前面站一个指人词（「你以后就叫阿辰」），要么它自己后面紧跟指人词/「叫」，
+// 而且不许是「这条规矩以后就改成周报」那种物主语。
+const NAME_TIME_SHELL = `(?:以后|从今(?:天)?(?:起)?|往后)`
+// 2026-11-21（PR #161，@BBleae）：「改称」后面紧跟「呼 / 谓」时，说的是「改称呼」
+// 这件事本身，不是改称某个名字——「以后改称呼了」原来截出「呼」，还是高置信，
+// 一句话就把定下的称呼换掉。
+const NAME_RENAME_SOFT = `(?:改叫|改称(?![呼谓]))`
+// 只靠这一层壳认出来的：时间壳 +「改成 / 改叫 / 改称」，或者裸的「改叫 / 改称」。
+// 平常的安排句也长这样——「以后改成早点睡」「他说以后就改成周三见」——所以名字前
+// 没有引号、冒号、指人主语的，只算低置信（见 pickNameHit）：没有称呼时照旧先用，
+// 但盖不掉已经定下的。
+const NAME_DECLARE_SHELL = `(?:${NAME_TIME_SHELL}(?:就)?(?:改成|${NAME_RENAME_SOFT})|${NAME_RENAME_SOFT})`
+const NAME_DECLARE_SHELL_ONLY = new RegExp(`^(?:${NAME_DECLARE_SHELL})\\s*$`)
+const NAME_DECLARE_RE = new RegExp(
+  `(?:` +
+    `${NAME_DECLARE_SUBJECT}${NAME_TIME_SHELL}(?:就)?(?:改成|${NAME_RENAME_SOFT})` +
+    `|${NAME_TIME_SHELL}(?:${NAME_DECLARE_SUBJECT})?(?:就)?(?:改成|${NAME_RENAME_SOFT})` +
+    `|${NAME_RENAME_SOFT}` +
+    `|${NAME_DECLARE_SUBJECT}(?:的)?(?:名字|称呼)\\s*(?:改成|${NAME_RENAME_SOFT}|定为)` +
+    // 2026-11-21（第五份改名报告，D 补漏）：「你以后就叫阿辰」这种自然说法
+    // 老壳一条都收不进来（老壳只认「叫你 / 叫他」），正确改名接不住，
+    // 旧的错值就一直挂着。要求时间壳在场，不收裸的「就叫外卖」。
+    // 「以后叫我阿辰」——「叫我」的主语是第一人称，含义就是给他自己起名。
+    // 这条必须排在通用「叫」壳前面：通用壳会先截出「我阿辰」，过不了 looksLikeName，
+    // 然后整条就被丢掉了（2026-11-21 第二轮审计实测）。
+    `|${NAME_TIME_SHELL}(?:就)?叫我` +
+    `|(?:${NAME_TIME_SHELL}(?:${NAME_DECLARE_SUBJECT})?|${NAME_DECLARE_SUBJECT}${NAME_TIME_SHELL})(?:就)?叫` +
+    // 2026-11-21（第二轮句式审计，用户 m02227）：「以后就喊你阿辰」「以后我喊你阿辰」
+    // 「以后管你叫阿辰」——「喊 / 管…叫」和「叫」是同一件事，老壳只认「叫」，这几种全漏。
+    // 同样要求时间壳在场：光说「喊你吃饭」没有时间壳，不能当起名。
+    `|(?:${NAME_TIME_SHELL}(?:${NAME_DECLARE_SUBJECT}|我)?|${NAME_DECLARE_SUBJECT}${NAME_TIME_SHELL})(?:就)?(?:喊|管)${NAME_DECLARE_SUBJECT}?(?:叫)?` +
+    `|(?:(?:就)?叫)\\s*[：:]` +
+  `)\\s*[：:]?\\s*[「“"']?([^${NAME_STOP_CHARS}]{1,8})`,
+)
 // issue #102（2026-11-10，外部用户真机）：她改口时用的是最自然的说法——
 // 「岸丶。我叫的是这个名字。」——名字在句首，「叫的是」在下一句，
 // 两条老正则都够不着，于是错误值永远盖不回去。这里给改口补一条窄通道：
@@ -515,7 +594,7 @@ const NAME_VERB = new Set([
 const NAME_COUNT = /^[一两二三四五六七八九十几每这那哪][个声下位句眼种次件点下回趟遍顿只条把]/
 
 const NAME_FUNCTION_HEAD = /^[的了吗呢吧啊呀嘛哦诶欸是在从把被给和就都也还又很太这那我你他她它去来对跟与及或但而]/
-const NAME_FUNCTION_CHAR = /[了是在从把被给就都也还又很太这那我你他她它去来对跟与及或但而]/
+const NAME_FUNCTION_CHAR = /[了是在从把被给就都也还又很太这那我你他她它去来对跟与及或但而：:]/
 
 function looksLikeName(name) {
   if (!name) return false
@@ -568,6 +647,31 @@ function sentenceAround(s, index) {
   return s.slice(from, to)
 }
 
+// 2026-11-21（第五份改名报告，A / B 两道闸）。
+//
+// 前五次修都是在加壳词、放宽入口；误判面跟着变宽，于是同一类事故又来一次。
+// 这里加两道跟壳词无关的闸：
+//   锚（A）——命中那一句里要有「指人词 / 称呼 / 名字」，否则**不算高置信**。
+//            「这条规矩以后就改成周报」「把变量改叫 total」「这个函数改叫 init」
+//            都没有锚，从此只能低置信、盖不掉已有的名字。
+//   引号与否定（B）——命中处落在没闭合的引号里（她在复述规则原文，
+//            「那句『以后就改成阿辰』是什么意思」），或者紧挨着
+//            「不 / 别 / 没 / 不能」（「以后不叫你老大」），直接丢掉。
+const NAME_PERSON_ANCHOR = new RegExp(`(?:你|他|她|${NAME_TA}|称呼|名字)`)
+const NAME_NEG_BEFORE = /(?:不|别|没|未|无法|不能)[^，。！？；\n]{0,4}$/
+// 转述别人的要求（「他让我叫你阿辰」）不是他本人在定称呼。2026-11-21 第二轮审计。
+const NAME_RELAY_BEFORE = /(?:让我|叫我|要我叫|让我喊|让我管)[^，。！？；\n]{0,4}$/
+
+function quotedAt(s, index) {
+  let open = 0
+  for (let i = 0; i < index; i += 1) {
+    const c = s[i]
+    if (c === '「' || c === '“') open += 1
+    else if (c === '」' || c === '”') open = Math.max(0, open - 1)
+  }
+  return open > 0
+}
+
 /**
  * 认出这句话里的称呼，并说明有多大把握。
  * @returns {{name: string, confident: boolean} | null}
@@ -579,24 +683,66 @@ export function pickNameHit(text) {
   // 所以遍历所有匹配，取第一个通过 looksLikeName 的。
   // 1.0.0 上游：定名壳只在**命中所在的那一句**里算数（sentenceAround），
   // 另加「她 / TA」两条正则排在最后；低置信只作兜底，不永久粘住。
+  // 1.0.1 上游：定名壳多了 NAME_DECLARE_RE（「以后叫 TA 阿岸」这种）排在第三；
+  // 冒号是分隔符不是名字的一部分，壳没吃干净时在这里剥掉（外部报告里的「：阿辰」）。
   let low = null
-  for (const re of [NAME_SAY_RE, NAME_GIVE_RE, NAME_TELL_RE, NAME_TELL_QUOTE_RE, NAME_SAY_HER_RE, NAME_GIVE_HER_RE]) {
+  for (const re of [NAME_SAY_RE, NAME_GIVE_RE, NAME_DECLARE_RE, NAME_TELL_RE, NAME_TELL_QUOTE_RE, NAME_SAY_HER_RE, NAME_GIVE_HER_RE]) {
     const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`)
     for (const m of s.matchAll(g)) {
-      const name = String(m[1] ?? '').trim().replace(NAME_TAIL, '')
+      // 冒号是分隔符，不是名字的一部分；壳没吃干净时在这里剥掉（外部报告里的「：阿辰」）。
+      const name = String(m[1] ?? '')
+        .trim()
+        .replace(/^[：:]+/, '')
+        .replace(/[：:]+$/, '')
+        .trim()
+        // 上游 1.0.7（2026-11-21 第二轮审计）：壳只认了行首的引号，名字尾巴上残留的『』
+        // 会被当成名字的一部分（「以后叫你『阿辰』」→「『阿辰』」）。成对的引号
+        // 两头都剥掉——引号是标记，不是称呼。
+        .replace(/^[「『【（(]+/, '')
+        .replace(/[」』】）)]+$/, '')
+        .trim()
+        .replace(NAME_TAIL, '')
       if (!looksLikeName(name)) continue
+      // 定名壳里的「叫」后面可能直接跟代词（「以后叫 TA 阿岸」），这不是名字；
+      // 让后面的「她 / TA」两条去接，别在这里截出一个 TA。
+      if (re === NAME_DECLARE_RE && NAME_TA_RE.test(name)) continue
       if ((re === NAME_SAY_HER_RE || re === NAME_GIVE_HER_RE) && NAME_TA_RE.test(name)) continue
+      // B 闸（上游 1.0.7）：引号里的原文、紧挨否定的句子，都不是在给他定名字。
+      // 被闸掉的只是「这一个匹配不行」，遍历继续——fork 的多匹配语义保留。
+      if (quotedAt(s, m.index)) continue
+      if (NAME_NEG_BEFORE.test(s.slice(0, m.index).slice(-10))) continue
+      // relayed（上游 1.0.7）：「以后他让我叫你阿辰」是转述别人的要求，不是他本人定的称呼，
+      // 降为低置信：不覆盖已有名字，但也不整条丢掉。
+      const relayed = NAME_RELAY_BEFORE.test(s.slice(0, m.index).slice(-10))
+      const sent = sentenceAround(s, m.index)
+      const anchored = NAME_PERSON_ANCHOR.test(sent) || /[「“"']/.test(m[0])
       if (re === NAME_SAY_RE || re === NAME_SAY_HER_RE) {
-        // 「叫他X」本身两种可能：起名，或「叫他起来」这类祈使句。
-        // 只有名字前面出现过引号，或命中所在的那一句带着定名字的壳，才算高置信。
+        // 「叫他X」本身两种可能：起名，或「叫他起来」这类祈使句。上游 1.0.7 加 A 闸：
+        // 名字前面出现过引号、或整句带着定名字的壳，还得有指人词，才算高置信。
+        // 不是高置信就记成 low 兜底、遍历继续（fork 3083523 的语义）。
         const head = m[0].slice(0, Math.max(0, m[0].length - String(m[1] ?? '').length))
-        const confident = /[「“"']/.test(head) || NAME_FRAME_MARK.test(sentenceAround(s, m.index))
+        const confident = !relayed && anchored && (/[「“"']/.test(head) || NAME_FRAME_MARK.test(sent))
         if (confident) return { name, confident: true }
         if (!low) low = { name, confident: false }
         continue
       }
-      // 名字元语句与改口句本身就是明确在说名字
-      return { name, confident: true }
+      if (re === NAME_DECLARE_RE) {
+        // 上游 1.0.7：「这就叫：沉没成本」是下定义，不是给他起名，直接丢掉；
+        // 「那就叫：阿辰」带冒号本身是明确声明；其余定名壳要过 A 闸。
+        if (/[这此也]就?$/.test(s.slice(0, m.index))) continue
+        const colonSay = /(?:就)?叫\s*[：:]/.test(m[0])
+        // 「以后叫我阿辰」里的「我」就是他自己，含义已明确，不需要再等指人词。
+        const selfSay = /叫我/.test(m[0])
+        const bareSay = /叫/.test(m[0]) && !/(?:改成|改叫|改称|定为|名字|称呼)/.test(m[0]) && !colonSay && !selfSay
+        if (bareSay && !anchored) continue
+        // 上游 1.0.7（PR #161）：壳里没有主语、名字前没引号冒号的「以后改成/改叫」，
+        // 分不清是起名还是在讲别的东西叫什么，只算低置信。
+        const head = m[0].slice(0, Math.max(0, m[0].length - String(m[1] ?? '').length))
+        const shellOnly = NAME_DECLARE_SHELL_ONLY.test(head.trim())
+        return { name, confident: !relayed && !shellOnly && (colonSay || selfSay || anchored) }
+      }
+      // 名字元语句与改口句本身就是明确在说名字（转述来的降置信，上游 1.0.7）
+      return { name, confident: !relayed }
     }
   }
   return low
@@ -741,6 +887,13 @@ export function gateStageOf(root) {
   return Number.isFinite(v) ? v : null
 }
 
+let lastModel = null
+
+/** 最近一次 deriveSelf 的结果；给 cue 做同步匹配用（不参与派生逻辑）。 */
+export function lastDerived() {
+  return lastModel
+}
+
 export function deriveSelf(events = [], opts = {}) {
   const now = Number(opts.now ?? Date.now())
   const growthDays = clampInt(opts.growthDays ?? 30, 7, 180, 30)
@@ -756,6 +909,10 @@ export function deriveSelf(events = [], opts = {}) {
   const refuted = []
   const selfmod = []
   const refusals = []
+  // 2026-11-18（用户 m00639）：一条拒绝要能说清「这件事是他先提的，还是她自己起念的」。
+  // 只认她自己挂的 refs 指向的那条 heard（他本人说过的那句话）；没有就留空——
+  // 读的时候不按时间邻近性硬配一个"他"，那样的"他提过"是编出来的。
+  const byId = new Map(evs.map((e) => [e.id, e]))
   // 0.9.7 T1：「你最近说过的几句话」只收**带锚点**的未认领话（她自己说出口、
   // 但没调 growth_commit 认领）。没锚点的闲聊不进——那是把每轮聊天复述进身份文档，
   // 和 2026-10-23 删掉 focus 段是同一条错路。
@@ -850,7 +1007,7 @@ export function deriveSelf(events = [], opts = {}) {
           name = next.name
           nameConfident = next.confident
         }
-        if (CORRECTION_RE.test(ev.text)) corrected.push(ev.id)
+        if (CORRECTION_RE.test(ev.text) || CORRECTION_PHRASE_RE.test(String(ev.text ?? ''))) corrected.push(ev.id)
         // P1（2026-10-24）：自我叙述不用等 stage 4 的 remember 模板。
         // 她只要说出一句回看自己的话，那句就是她"对自己的说法"；后来者覆盖前者。
         // 原来唯一能写 narrative 的入口是 revise 且带「我一直/原来/其实」，
@@ -886,6 +1043,11 @@ export function deriveSelf(events = [], opts = {}) {
           b.status = ev.verdict === 'refuted' ? 'refuted' : 'refined'
           triedAdd(tested, b.id)
         }
+        // PR #153 的真修之一（2026-11-18 保留）：她改口/推翻过的那条拒绝不能再按
+        // 「你一直没改口」写进立场——不然文档里会同时有「我改过口」和「一直没改口」。
+        for (const r of refusals) {
+          if (targets.includes(r.id)) r.revisedVerdict = ev.verdict === 'refuted' ? 'refuted' : 'refined'
+        }
         if (ev.verdict === 'refuted') {
           for (const b of olds) {
             // at 是**改口**那一刻；oldAt 是旧话当初说出口的那一刻。
@@ -898,6 +1060,10 @@ export function deriveSelf(events = [], opts = {}) {
           refined++
           revisions++
         }
+        // issue #160（2026-11-20）：她在改口里明确认下一处具体的错，也记一次 corrected。
+        // 判据是「认错措辞」而不是 verdict——`refined` 只说她换了说法，不等于她承认
+        // 先前那条是错的；两者都成立时才两条都记（能力门的 0.15/0.1 本来就是两档信号）。
+        if (CORRECTION_PHRASE_RE.test(String(ev.text ?? ''))) corrected.push(ev.id)
         beliefs.push({
           id: ev.id, text: ev.text, since: ev.ts,
           confidence: Number(ev.confidence ?? 0.5), status: 'active', verdict: ev.verdict ?? null,
@@ -931,6 +1097,12 @@ export function deriveSelf(events = [], opts = {}) {
         // P1 第二块（2026-10-24）：拒绝要有形状。
         // 旧数据没有 refuse 子对象，现场从原话补一次——数据不重写，只在读的时候算。
         const shaped = ev.refuse && typeof ev.refuse === 'object' ? ev.refuse : parseRefusal(ev.text)
+        // 是他先提的吗？只看她自己挂的 refs 里有没有指到一条 heard（他本人说的话，
+        // 群里那句不算——那不是对她说的）。这里不猜：没挂就当她没记过来源。
+        const from = (Array.isArray(ev.refs) ? ev.refs : [])
+          .map((rid) => byId.get(rid))
+          .filter((h) => h && h.type === 'heard' && String(h.scene ?? 'desk') !== 'group')
+          .pop()
         refusals.push({
           id: ev.id,
           at: ev.ts,
@@ -939,6 +1111,9 @@ export function deriveSelf(events = [], opts = {}) {
           object: String(shaped.object ?? ''),
           quote: String(shaped.quote ?? ev.text),
           reaction: null,
+          // 原话的出处：她自己挂的 refs、以及其中那条"他先提的"。
+          refs: Array.isArray(ev.refs) ? ev.refs.slice() : [],
+          fromOwner: from ? { id: from.id, text: String(from.text ?? '').trim().slice(0, 60) } : null,
         })
         break
       }
@@ -1663,80 +1838,17 @@ export function deriveSelf(events = [], opts = {}) {
   }
   model.stagePeak = peak
 
+  lastModel = model
   return model
 }
 
 /**
- * deriveSelf 的结果缓存（fork.27，2026-11-03）。
- *
- * 为什么：`deriveSelf` 一次要扫 6+ 趟账本，实测 330 条事件 **16.9 ms**、
- * 3000 条 3.6 s（`dice` 占大头）。而它被调用的频率是「醒着的时候每分钟 2–3 次、
- * 每回合 1–2 次、每次 growth_commit 2 次」——同一本账本在一分钟内被重算十几遍。
- *
- * 为什么能缓存：`deriveSelf` 是纯函数（文件头写着「不写盘、不缓存、不读环境变量」），
- * 相同输入必得相同输出，只有 `now` 是活的。
- *
- * 键怎么定：
- *   - 账本内容 → FNV-1a 哈希（id/type/text/refs/flags 全进），**不按长度+末条 id**
- *     图省事——调用方会传子集（quality.js 传的是过滤后的一段），长度和尾条 id 撞车
- *     就会拿到别人的模型，那种错误查起来是噩梦；
- *   - `now` → 按**分钟**分桶。deriveSelf 里 now 只影响「天」级别的量（成长日、
- *     冷落天数、固化过期线），一分钟的滞后对它没有语义意义，而调度器本来就是
- *     一分钟一拍。显式传了 `opts.now`（测试）就原样进键，不做分桶。
- *
- * 命中返回**深冻结**的同一个对象：调用方只读（全仓 grep 过，没有就地改 model 的地方）。
- * 冻上是故意的——万一以后有人开始改它，会当场炸出来，而不是悄悄把缓存改坏。
+ * deriveSelf 的结果缓存（fork.27）已搬到 derivecache.js（2026-11-18，B 方案第一类）。
+ * 那段是 fork 独有的独立追加代码，与上游对 deriveSelf/detectTensions 等函数体的
+ * 改动无关；留在 derive.js 里会反复与上游冲突。这里原样 re-export，
+ * 所有 import { deriveSelfCached } from './derive.js' 的调用方一个字不用改。
  */
-const DERIVE_CACHE_MAX = 8
-const deriveCache = new Map() // key -> model
-
-function fnv1a(str, seed = 0x811c9dc5) {
-  let h = seed
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i)
-    h = Math.imul(h, 0x01000193)
-  }
-  return h >>> 0
-}
-
-function ledgerFingerprint(events) {
-  // 整条事件都进哈希（不只 id/type/text）：测试与导入路径会就地改 fixture 的
-  // day/reaction/verdict 再算一遍，只认几个字段会拿到上一次的模型。
-  // 实测 330 条 ~0.2 ms，相对 deriveSelf 的 17 ms 可以忽略。
-  let h = 0x811c9dc5
-  for (const e of events) h = fnv1a(JSON.stringify(e) ?? '', h)
-  return h.toString(36)
-}
-
-function deepFreeze(v, seen = new Set()) {
-  if (!v || typeof v !== 'object' || seen.has(v)) return v
-  seen.add(v)
-  for (const k of Object.keys(v)) deepFreeze(v[k], seen)
-  return Object.freeze(v)
-}
-
-/** 让整个缓存作废（测试用；正常路径靠键自己失效） */
-export function forgetDerived() {
-  deriveCache.clear()
-}
-
-/**
- * `deriveSelf` 的缓存版：语义完全一样，只是同一本账本在同一分钟内只算一次。
- * 返回的对象是冻结的——要改就先自己拷贝。
- */
-export function deriveSelfCached(events = [], opts = {}) {
-  const growthDays = clampInt(opts.growthDays ?? 30, 7, 180, 30)
-  const now = Number(opts.now ?? Date.now())
-  // 显式 now = 调用方要一个确定的结果（测试），原样进键；否则按分钟分桶。
-  const stamp = opts.now === undefined ? `m${Math.floor(now / 60000)}` : `n${now}`
-  const key = `${events.length}.${ledgerFingerprint(events)}.${growthDays}.${stamp}`
-  const hit = deriveCache.get(key)
-  if (hit) return hit
-  const model = deepFreeze(deriveSelf(events, opts))
-  if (deriveCache.size >= DERIVE_CACHE_MAX) deriveCache.delete(deriveCache.keys().next().value)
-  deriveCache.set(key, model)
-  return model
-}
+export { deriveSelfCached, forgetDerived } from './derivecache.js'
 
 /**
  * 每道门需要多少证据（2026-11-08）。

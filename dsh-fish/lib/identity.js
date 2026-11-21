@@ -24,21 +24,233 @@
  *   - 只挂在她那个 agent 上（判据 herDir == 会话 cwd），不影响用户自己的会话。
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { selfDocPath } from './selfdoc.js'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { selfDocPath, catalogOf } from './selfdoc.js'
 import { fillOwner, pronounFor } from './pronoun.js'
-import { cwdOf, foldedRecallNote, isHerHome, toolSurfaceFor } from './restrict.js'
+import { cwdOf, foldedRecallNote, isHerHome, toolSurfaceFor, visibleToolsOf } from './restrict.js'
+import { paths } from './store.js'
+import { normalizeNote, notesPath } from './note.js'
+import { appointPath } from './appoint.js'
 import { activeOutingSync, bindOutingSession } from './outing.js'
 import { attachStreamScrub } from './scrub.js'
 import { deliverQueued } from './sessionnote.js'
+import { handoffArmed, handoffTextSync, markHandoffShown } from './handoff.js'
+import { cueFor } from './cue.js'
 
 /** 段名与顺序：放在宿主自己的段之后、`complete` 段之前（order 越大越靠后）。 */
 export const IDENTITY_SECTION = 'fish:identity'
 export const IDENTITY_ORDER = 8500
 
+/**
+ * 「上次停在这」交接页（2026-11-15，用户 m01722）。
+ *
+ * 为什么要单独一段：换窗口带走的那几轮原话，原来写进身份文档（`carry`），
+ * 到 3 天/8 轮才消失——她每轮都在念「上次我们说到这」，像放着一份旧稿。
+ * 用户明确说过「只能换房的时候出现一次，不能一直出现」。
+ *
+ * 现在：轮换或认领新窗口时生成，存在 home.json 的 `carry` 里；他换窗口后
+ * 第一次开口，这一段才挂上；那一轮结完就撤（turns.js 的 settle）。
+ * order 8450 落在身份段（8500）之前——先让他看见她，再说上次停在哪。
+ */
+export const HANDOFF_SECTION = 'fish:handoff'
+export const HANDOFF_ORDER = 8450
+
 /** 「手边有什么」段（2026-10-29，用户 m01276）：收不窄的工具靠提示词说清。 */
 export const TOOLS_SECTION = 'fish:tools'
 export const TOOLS_ORDER = 8600
+
+/**
+ * 「这一句碰到的旧话」段（1.0.4，用户 m02135）。
+ *
+ * 只在他这一句真的碰到某个 topic 时出现，随这一轮结束清掉；不常驻、不每轮都摆。
+ * text 是函数，每次组装提示词时同步求值；cue 自己缓存到这一轮结束。
+ *
+ * 排在 catalog 之后、system 段的最后：cue 每轮都可能变，放最后，变化时
+ * 不会带掉 beliefs / wake / volatile / catalog 的缓存（对话历史仍然保不住）。
+ */
+export const CUE_SECTION = 'fish:cue'
+export const CUE_ORDER = 9600
+/**
+ * 「本子上记着什么」目录段（2026-11-14，用户 m00533 的 ③；同日第二轮收窄）。
+ *
+ * 为什么要有：她的记忆分三层——事件流、便条/约定、日记。前两者**故意不进事件流**
+ * （会污染 derive 的计数），于是换会话重建认知时她连「本子上还记着东西」都不知道，
+ * 翻不到就当没有。这一段只说**有哪些东西可翻**，不报条数、不报内容。
+ *
+ * 为什么一个数字都不报：note.js / appoint.js 从第一天起的硬约束是「不吃状态——
+ * 不许变成『你还有 3 条未完成』」。原来这一版写成「便条 N 张（还没收尾 M 张）」，
+ * 正好是那条禁令的形态，且每轮都在；数字全部去掉，只留入口。
+ *
+ * 为什么单开一段、且排在 cue 之前（cue 才是 system 段最后一段）：
+ * 目录内容会变（记了张新便条就变），而 system prompt 的缓存命中是按**前缀**算的。
+ * 排在 cue 之前，cue 每轮变化时不会带掉它；它自己变化时只会让后面的 cue 重算，
+ * 而 cue 本来就是这一轮才求值的动态段。
+ */
+export const CATALOG_SECTION = 'fish:catalog'
+export const CATALOG_ORDER = 9500
+
+/**
+ * 「你自己定的规矩」+「本子上还开着的事」段（2026-11-20，issue #159，用户 m01439）。
+ *
+ * 为什么单开一段、排在 9550（catalog 9500 之后、cue 9600 之前）：
+ *   规矩原本已经在身份文档的最末（persona.js 里排在 `## 这次` 之前），但身份文档
+ *   是 8000 多字的一整段 system 消息，规矩落在它内部的中后位置；本子上还开着的便条
+ *   则只被 `catalog` 段报了个"有便条"的目录，**原文根本不在提示词里**。
+ *   issue #159 里那条「说不知道之前先查一次」正是写在便条上的：她认下了，下一轮
+ *   开口时那句话不在眼前，于是又没查。
+ *
+ *   挪到 9550 的理由有两层——
+ *   ① 位置：system prompt 里越靠后的内容，越贴着这一轮要说的话。压轴的是 cue
+ *      （9620 前后那两行「这一句碰到的旧话」），但那一段是认知软化（「只是你当时
+ *      说过，不代表现在也这么想」）；规矩段是行为收紧，放在它前面一两行，
+ *      读完后落在眼里的最后一件事就从「可以不当真」变成「你自己定的」。
+ *   ② 缓存：system prompt 缓存按**前缀**算。规矩段几乎不变，放进稳定前缀
+ *      （9550，cue 之前）后它自己不动就不会带走后面的东西；只有便条变了才失效。
+ *      放到 cue 之后（9650）反而每轮都得重付这一段。
+ *
+ * 规矩的**正文仍留在身份文档里**（出门那条会话拿到的是冻结文本，不能少一句），
+ * 只是挂 prompt 时把它从身份段里摘出来、挪到这一段——文档里一份、提示词里也只一份。
+ */
+export const RULES_SECTION = 'fish:rules'
+export const RULES_ORDER = 9550
+/** 本子上还开着的便条，摆几张（用户 m01439：最近两张；到期/在等的优先）。 */
+export const NOTES_TAIL_SHOWN = 2
+/** 规矩块的开头那一行，persona 的 renderRulesSection 写的就是它。 */
+const RULES_HEADING = '## 你自己定的规矩'
+
+/** 目录段正文的缓存：按三处目录/文件的 mtime+size 失效，避免每轮都读盘。 */
+const CATALOG_CACHE = new Map()
+
+/** 同步读一份 JSON 数组；读不到/形状不对就是空数组（目录少一行，不崩）。 */
+function readArraySync(file) {
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    return Array.isArray(raw) ? raw : []
+  } catch {
+    return []
+  }
+}
+
+/** 同步数日记篇数；目录不在就当 0。 */
+function diaryCountSync(dir) {
+  try {
+    return readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).length
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * 目录段的正文。`text()` 是同步求值、不能 await（同 identityOfTurn 那条理由），
+ * 所以这里直接同步读三处；host 每轮组装提示词都会调，用 mtime+size 兜一层。
+ */
+export function catalogText(root) {
+  const files = [notesPath(root), appointPath(root)]
+  const diaryDir = paths(root).diaryDir
+  const stamp = [
+    ...files.map((f) => {
+      try {
+        const s = statSync(f)
+        return `${s.mtimeMs}:${s.size}`
+      } catch {
+        return '-'
+      }
+    }),
+    (() => {
+      try {
+        const s = statSync(diaryDir)
+        return `${s.mtimeMs}:${s.size}`
+      } catch {
+        return '-'
+      }
+    })(),
+  ].join('|')
+  const hit = CATALOG_CACHE.get(root)
+  if (hit && hit.stamp === stamp) return hit.text
+  const text = fillOwner(
+    catalogOf({
+      notes: readArraySync(files[0]),
+      appointments: readArraySync(files[1]),
+      diaryCount: diaryCountSync(diaryDir),
+    }),
+    pronounFor(root),
+  )
+  // 只有几条会话的 root，条目不会涨；还是兜个上限，出门那条用完就丢。
+  if (CATALOG_CACHE.size > 8) CATALOG_CACHE.clear()
+  CATALOG_CACHE.set(root, { stamp, text })
+  return text
+}
+
+/**
+ * 把身份文本里「规矩」那一整块摘出来（2026-11-20，issue #159）。
+ *
+ * 返回 `{ doc, rules }`：`doc` 是摘掉规矩后的文档，`rules` 是那一块原文（带标题行）。
+ * 文档里没有这一块就原样返回。规矩块到下一个 `## ` 标题为止（persona 里它后面
+ * 紧跟着 `## 这次`，没有任务时它就是最后一块）。
+ */
+export function splitRulesBlock(text = '') {
+  const src = String(text ?? '')
+  const at = src.indexOf(RULES_HEADING)
+  if (at < 0 || (at > 0 && src[at - 1] !== '\n')) return { doc: src, rules: '' }
+  const next = src.indexOf('\n## ', at + RULES_HEADING.length)
+  const end = next < 0 ? src.length : next
+  const rules = src.slice(at, end).trim()
+  const head = src.slice(0, at).trimEnd()
+  const tail = next < 0 ? '' : src.slice(next)
+  return { doc: `${head}${tail}`.replace(/\n{3,}/g, '\n\n').trim(), rules }
+}
+
+const NOTES_TAIL_CACHE = new Map()
+
+/** 一张便条摆成一行：正文 + 什么时候记的 / 到哪天 / 在等什么。 */
+function noteTailLine(n) {
+  const text = String(n?.text ?? '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  const stamp = n.waiting
+    ? `在等${n.waiting}`
+    : n.due
+      ? `到 ${String(n.due).slice(5)}`
+      : `${String(n.created ?? '').slice(5, 10)} 记下的`
+  return `- 「${text}」（${stamp}）`
+}
+
+/**
+ * 本子上还开着的便条，最近几张的原文（2026-11-20，issue #159）。
+ *
+ * 只摆 `status === 'open'` 的；有日子的按日子从早到晚排前面（快到期的最要紧），
+ * 其余按记下的时间从新到旧。一张都没有就返回空串（不占段位）。
+ * 同步读盘 + mtime/size 缓存：`text()` 不能 await，每轮都要调。
+ */
+export function notesTailText(root) {
+  const file = notesPath(root)
+  let stamp = '-'
+  try {
+    const s = statSync(file)
+    stamp = `${s.mtimeMs}:${s.size}`
+  } catch { /* 还没有本子就是空的 */ }
+  const hit = NOTES_TAIL_CACHE.get(root)
+  if (hit && hit.stamp === stamp) return hit.text
+  const open = readArraySync(file)
+    .map(normalizeNote)
+    .filter((n) => n && n.status === 'open')
+  const dated = open.filter((n) => n.due && !n.waiting).sort((a, b) => String(a.due).localeCompare(String(b.due)))
+  const rest = open
+    .filter((n) => !(n.due && !n.waiting))
+    .sort((a, b) => String(b.created).localeCompare(String(a.created)))
+  const lines = [...dated, ...rest].slice(0, NOTES_TAIL_SHOWN).map(noteTailLine).filter(Boolean)
+  const text = lines.length ? ['## 你本子上还开着的事', ...lines].join('\n') : ''
+  if (NOTES_TAIL_CACHE.size > 8) NOTES_TAIL_CACHE.clear()
+  NOTES_TAIL_CACHE.set(root, { stamp, text })
+  return text
+}
+
+/** 规矩段（9550）的正文：规矩块 + 还开着的便条。两样都没有就空串。 */
+function rulesTailText(root, text) {
+  const { rules } = splitRulesBlock(text)
+  const notes = notesTailText(root)
+  if (!rules && !notes) return ''
+  return [rules, notes].filter(Boolean).join('\n\n')
+}
 
 /**
  * 「这一次的处境」段（2026-10-25 晚）。
@@ -56,15 +268,34 @@ export const TOOLS_ORDER = 8600
  * 免得他之后主动聊天时她还带着上一次的「此刻处境」。
  */
 export const WAKE_SECTION = 'fish:wake'
-export const WAKE_ORDER = 8700
+/**
+ * 处境的顺序（2026-11-14，用户 m03077）。
+ *
+ * 原来是 8700，排在 `fish:beliefs`（9000）前面。可处境是**每醒一次就换一份**的：
+ * 时间、距上次多久、最近几条事件都不同。它一变，后面那 3,000 字左右的信念段
+ * （她自己说过的话 / 读到的一句话 / 被打脸过 / 对自己的说法 / 我做过的事）
+ * 就跟着重算——一次自主醒，白付三成提示词。
+ *
+ * 挪到 9250：在信念（9000）之后、指纹账本的基准（9400）之前。这样醒一次只有
+ * 处境自己那一千多字是新的，信念段还能命中前缀缓存；账本挪来的外来段仍排在最后。
+ * 语义上也更顺：她读到最后才是「此刻」。
+ */
+export const WAKE_ORDER = 9250
 
 /**
  * 「这一刻会变的那几段」段（0.8.10，用户 m00315）。
  *
- * 她自己的身份文档里，有四段是逐轮、逐天都在变的：她自己说过的话、读到的一句话、
- * 被打脸过、对自己的说法。它们原来夹在身份正文中间（靠前），一变，后面整条提示词的
- * 前缀缓存就作废——实测她那次唤醒 25,832 字符的提示词里，这四段合计约 1,442 字符，
- * 位置却在第 22 行附近。
+ * 她自己的身份文档里，有五段是逐轮、逐天、**每用完一次工具**都在变的：她自己说过的话、
+ * 读到的一句话、被打脸过、对自己的说法，以及「我做过的事」（履历是从 `use:` 账现算的，
+ * 她用一次 bili_look、写一张便条，这一节就多一行）。
+ *
+ * 它们原来夹在身份正文中间（靠前），一变，后面整条提示词的前缀缓存就作废：
+ *   - 0.8.10 实测：那次唤醒 25,832 字符的提示词里，那四段合计约 1,442 字符，
+ *     位置却在第 22 行附近。
+ *   - 2026-11-14 复测（用户 m02511 问「要不要再挪」）：连续 12 轮的 system prompt 逐节 diff，
+ *     `## 我做过的事` 在 79→80、82→83、83→84、85→86、86→87、89→90 这几对里都变了
+ *     （1,485→1,558→1,594→1,584→1,564），每次变都把她后面近 20,000 字符的缓存带掉；
+ *     `## 现在`/`## 你是谁` 里的天数一天变一次，代价可以忽略，不动。
  *
  * 所以 `reorderForHer` 把它们从身份正文里剪出来，单列一段挂到最后（order 9000）：
  * 内容一个字不少，只是排到了所有稳定内容之后。变的永远是尾巴。
@@ -72,13 +303,81 @@ export const WAKE_ORDER = 8700
 export const BELIEFS_SECTION = 'fish:beliefs'
 export const BELIEFS_ORDER = 9000
 
-/** 这四段的标题（`## ` 开头，按前缀认；正文里的括号补充说明不影响匹配）。 */
+/** 这几段的标题（`## ` 开头，按前缀认；正文里的括号补充说明不影响匹配）。 */
 const VOLATILE_HEADINGS = [
   '## 你自己说过的话',
   '## 你读到的一句话',
   '## 你被打脸过',
   '## 你对自己的说法',
+  // 2026-11-14（用户 m02511）：履历从 `use:` 账现算，她每用一次工具就多一行/换一行，
+  // 却是她身份最靠前的一段——留下来会把她后面整条提示词每轮都带掉。
+  '## 我做过的事',
 ]
+
+/**
+ * 别人的记忆插件塞进她提示词里的那几段（2026-11-14，用户 m02622）。
+ *
+ * 她有自己的记法：`events.jsonl` + `her_recall`，加上身份文档里那几段。
+ * evolve 和 auto-memory 是给「帮他干活」的 agent 用的：它们往系统提示词里塞
+ * 工作区记忆索引（`evolve:memory-index`）和「记忆系统固定纪律」（`dsh:auto-memory-pre-rules`），
+ * 还会把一段 `<memory_system>` 挂成 systemPrompt.context——渲染出来是历史尾巴上
+ * 一条 user 消息（`dsh:auto-memory-pre`）。在她房间里，那两套规矩和她自己的记法打架：
+ * 她会去调自己根本拿不到的工具（memory_log / evolve_write），也会把「按工作区记忆」
+ * 当成本能，而不是「记住他说过的话」。
+ *
+ * 开关是 config 的 `prompt.quietForeignMemory`（默认关）：
+ *   - 只在她自己的房间（`isHerHome`）生效，绝不碰他本人在别的会话里的自动记忆；
+ *   - 默认关是为了不替别人改环境——谁想让自家鱼少读点别人的规矩，自己打开。
+ */
+export const QUIET_FOREIGN_KEY = 'prompt.quietForeignMemory'
+const FOREIGN_MEMORY_SECTIONS = new Set(['evolve:memory-index', 'dsh:auto-memory-pre-rules'])
+const FOREIGN_MEMORY_CONTEXTS = new Set(['dsh:auto-memory-pre'])
+
+/** config 的 mtime 缓存：组装是每轮每步都跑的，不能每回读盘。 */
+let prefCache = { file: '', mtime: -1, value: { quietForeignMemory: false, orderVolatileSections: true } }
+
+/**
+ * 这个工作区的提示词偏好（`config.prompt`）。
+ *
+ * 读不出来（没装、还没写、JSON 坏了）一律按默认：少读别人的记忆规矩**关**、
+ * 会变动的段挪到末尾**开**。前者宁可不摘，后者只换位置、不改字，坏了也不至于让她读不到东西。
+ *
+ * @param {string} root
+ * @returns {{quietForeignMemory: boolean, orderVolatileSections: boolean}}
+ */
+export function promptPrefs(root) {
+  const dflt = { quietForeignMemory: false, orderVolatileSections: true }
+  if (!root) return dflt
+  try {
+    const file = paths(root).config
+    const st = statSync(file)
+    if (prefCache.file === file && prefCache.mtime === st.mtimeMs) return prefCache.value
+    const raw = readFileSync(file, 'utf8')
+    const cfg = raw ? JSON.parse(raw) : {}
+    const p = cfg?.prompt ?? {}
+    const value = {
+      quietForeignMemory: p.quietForeignMemory === true,
+      // 默认开：只看「这段内容这两轮是不是不一样」，不改、不删任何字。
+      orderVolatileSections: p.orderVolatileSections !== false,
+    }
+    prefCache = { file, mtime: st.mtimeMs, value }
+    return value
+  } catch {
+    return dflt
+  }
+}
+
+/**
+ * 这个工作区打开了「少读别人的记忆规矩」吗。
+ *
+ * 读不出来（没装、还没写、JSON 坏了）一律当关：宁可多读一段，也不要替他关掉什么。
+ *
+ * @param {string} root
+ * @returns {boolean}
+ */
+export function quietForeignMemory(root) {
+  return promptPrefs(root).quietForeignMemory
+}
 
 /**
  * 宿主那两个段的名字（0.8.5，issue #14 后续 + 用户 m01579 拍板 B 案）。
@@ -134,23 +433,25 @@ export const TOOL_DOC_MIN_NAMES = 3
 /** 一段至少这么长，才值得拿工具表去对（短段省不下几个字，还容易误伤）。 */
 export const TOOL_DOC_MIN_CHARS = 400
 
-let lastTrim = { dropped: [], saved: 0 }
+let lastTrim = { dropped: [], saved: 0, skipped: '' }
+
+/** 上一次「别人的记忆插件」摘了几段（排查用，不参与判断）。 */
+let lastQuiet = 0
 
 /** 上一次摘段的结果（给自检/tools 用，不参与判断）。 */
 export function lastTrimReport() {
-  return { dropped: lastTrim.dropped.slice(), saved: lastTrim.saved }
+  return { dropped: lastTrim.dropped.slice(), saved: lastTrim.saved, skipped: lastTrim.skipped ?? '' }
 }
 
 // 同一种摘法只记一次日志：她每一轮都会走这条链，逐轮刷屏没有意义。
 let loggedTrimKey = ''
 
-function logTrimOnce(dropped, saved, log) {
+function logTrimOnce(dropped, saved, log, message) {
   if (typeof log !== 'function') return
-  const key = `${dropped.map((d) => d.name).join(',')}|${saved}`
+  const key = message ?? `${dropped.map((d) => d.name).join(',')}|${saved}`
   if (key === loggedTrimKey) return
   loggedTrimKey = key
-  const names = dropped.map((d) => d.name).join('、')
-  log(`[dsh-fish] 摘掉了 ${dropped.length} 段讲别的工具的提示词（省 ${saved} 字符）：${names}`)
+  log(message ?? `[dsh-fish] 摘掉了 ${dropped.length} 段讲别的工具的提示词（省 ${saved} 字符）：${dropped.map((d) => d.name).join('、')}`)
 }
 
 /** 从一段文字里挑出「像工具名」的词（去重）。 */
@@ -175,32 +476,137 @@ export function toolNamesIn(text) {
  * @param {object} assembly 宿主组装出来的 PromptAssembly（就地改 sections）
  * @returns {object} 同一个对象
  */
-export function trimToolDocs(assembly, { log } = {}) {
+// 2026-11-14（随公开包发布前加固）：名字认得出、内容也确认是「讲别的插件 / 她没有的
+// 工具」的段。**只认名字是不够的**——宿主升级可能改文案，甚至把同名段挪作他用；所以
+// 每条都带一段内容签名，签名对不上就留着（宁可多留，不能误摘）。
+// `needs` 表示「她真拿到这个工具时，这段讲的是她能做的事」，那就留着。
+const HOST_TOOL_SECTIONS = new Map([
+  ['tool:beauticode', { sig: /beautiCode 可以把本机图片/ }],
+  ['tool:jobs', { sig: /job_output|background job|后台任务/ }],
+  ['tool:pwsh', { sig: /\[exit code: N\]|pwsh -Command/ }],
+  ['tool:goal', { sig: /create_goal|update_goal|get_goal/ }],
+  ['free-search:engines', { sig: /Current mode: |web_search/ }],
+  ['genui:fence', { sig: /dsh-ui/ }],
+  ['genui:native', { sig: /dsh-ui/ }],
+  ['dsh:auto-memory-pre-rules', { sig: /记忆系统|记忆定位/ }],
+  ['dsh:auto-memory-pre', { sig: /记忆系统|记忆定位/ }],
+  ['dsh:m6-reference-tail-pre', { sig: /hindsight|知识页/ }],
+  ['dsh-harness-dev-context', { sig: /DeepSeek Harness implementation checkout|HMR/ }],
+  // 同一段运行时说明在有些宿主版本里叫 `dsh-context`：讲的是 checkout 路径、GUI 地址、
+  // HMR 怎么开——全是给开发者看的，和她是谁无关（2026-11-14 复核她的提示词时发现）。
+  ['dsh-context', { sig: /implementation checkout|client-plugin HMR receiver|Web GUI whose URL/ }],
+  // 宿主那句「You are an AI agent powered by DeepSeek Harness.」是产品元信息，
+  // 不是她这个人的一部分（2026-11-14 用户要求）。签名钉死原文，宿主改词就留着。
+  ['harness:identity', { sig: /^You are an AI agent powered by DeepSeek Harness\./ }],
+  // present 的文件引用规则：她手里真有 `present` 时留（needs）。
+  ['ui:deliverable-file-references', { sig: /present|file references/i, needs: 'present' }],
+])
+// 兜底：不管叫什么名字，只要是「用第二人称告诉模型它是什么」的英文身份句，就属于工具性描述，
+// 不该出现在她的人格提示词里（2026-11-14 用户要求：人格养成要尽量少这种话）。
+// 只认这几种开头，避免误伤工具文档里 "You are given ..." 之类。
+const HOST_IDENTITY_CLAUSE = /^You are (?:an? (?:AI|coding) agent|interacting with the user)\b/im
+// 不管上面那张表怎么写，这几段永远留着：她的身份、她的陈述。
+const NEVER_TRIM = new Set([
+  'fish:identity',
+  'fish:tools',
+  'fish:wake',
+  'fish:beliefs',
+  'persona',
+  'deployment:persona-prefix',
+])
+
+/** 段正文：宿主可能把 text 给成 getter。取不到就当空串（空串匹配不上签名 → 不摘）。 */
+function sectionText(section) {
+  try {
+    const t = typeof section?.text === 'function' ? section.text() : section?.text
+    return typeof t === 'string' ? t : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 摘完之后至少还得留下这么多字，否则当成「判据出问题了」。 */
+export const TRIM_FLOOR_CHARS = 2000
+/** 一次摘掉超过这个比例，也当成判据出问题（正常最狠的一台机器也只摘 60% 左右）。 */
+const TRIM_MAX_SHARE = 0.75
+/** 提示词本身小于这个数时不做安全闸（小样本多数是测试/特殊宿主，闸会误伤）。 */
+const TRIM_GUARD_MIN_CHARS = 4000
+
+/** 公开包里的紧急开关：`DSH_FISH_PROMPT_TRIM=off` 时只排序、一段不摘。 */
+export function trimDisabled() {
+  const v = String(process.env.DSH_FISH_PROMPT_TRIM ?? '').toLowerCase()
+  return v === '0' || v === 'off' || v === 'false' || v === 'no'
+}
+
+export function trimToolDocs(assembly, { log, tools } = {}) {
   if (!assembly || !Array.isArray(assembly.sections)) return assembly
+  if (trimDisabled()) {
+    lastTrim = { dropped: [], saved: 0, skipped: 'off' }
+    return assembly
+  }
+  // 2026-11-14：宿主 0.2.x 组装的 `assembly` 里**没有** tools（它是在瀑布返回之后
+  // 才挂上去的，见 dsh-system-prompt 的 assemble），所以只看 `assembly.tools`
+  // 这里会永远拿到空集、整条判据变成空转。她的工具表改由调用方从
+  // `visibleToolsOf(agent)` 传进来；两处取并集，老宿主仍然按老办法工作。
   const have = new Set(
-    (Array.isArray(assembly.tools) ? assembly.tools : [])
+    [...(Array.isArray(assembly.tools) ? assembly.tools : []), ...(Array.isArray(tools) ? tools : [])]
       .map((t) => String(typeof t === 'string' ? t : t?.name ?? ''))
       .filter(Boolean),
   )
   if (have.size === 0) {
-    lastTrim = { dropped: [], saved: 0 }
+    // 判不了就不动——这是最重要的一条自保：宁可多读几千字，也不能凭猜摘掉她需要的东西。
+    lastTrim = { dropped: [], saved: 0, skipped: 'no-tools' }
     return assembly
   }
+  const totalChars = assembly.sections.reduce((n, s) => n + sectionText(s).length, 0)
   const dropped = []
   let saved = 0
   const kept = assembly.sections.filter((s) => {
     const name = String(s?.name ?? '')
     if (name.startsWith('fish:')) return true
-    const text = typeof s?.text === 'string' ? s.text : ''
-    if (text.length < TOOL_DOC_MIN_CHARS) return true
+    if (NEVER_TRIM.has(name)) return true
+    const text = sectionText(s)
+    // 英文身份句（「You are an AI agent …」「You are interacting with the user …」）是
+    // 模型/工具视角的自述，不是她的话（2026-11-14 用户要求）。名字不可靠时靠这一条兜住。
+    if (HOST_IDENTITY_CLAUSE.test(text)) {
+      dropped.push({ name, chars: text.length })
+      saved += text.length
+      return false
+    }
+    // 先看她够不够得着：段里提到的工具只要有一个在她手上，这段就是在讲她能做的事，留着。
     const mentioned = toolNamesIn(text)
-    if (mentioned.length < TOOL_DOC_MIN_NAMES) return true
     if (mentioned.some((n) => have.has(n))) return true
+    // 名字认得出的「别的插件的工具说明」：还要内容签名对得上。
+    const known = HOST_TOOL_SECTIONS.get(name)
+    if (known) {
+      if (known.needs && have.has(known.needs)) return true
+      if (!known.sig.test(text)) return true
+      dropped.push({ name, chars: text.length })
+      saved += text.length
+      return false
+    }
+    if (text.length < TOOL_DOC_MIN_CHARS) return true
+    if (mentioned.length < TOOL_DOC_MIN_NAMES) return true
     dropped.push({ name, chars: text.length })
     saved += text.length
     return false
   })
-  lastTrim = { dropped, saved }
+  if (dropped.length > 0 && totalChars >= TRIM_GUARD_MIN_CHARS) {
+    const left = totalChars - saved
+    if (left < TRIM_FLOOR_CHARS || saved > totalChars * TRIM_MAX_SHARE) {
+      // 判据算出来要摘掉大半、或几乎不给她留东西：这不是「她没这些工具」，更像判据坏了。
+      // 原样放行，并记一次（同样的形态只记一次）。
+      lastTrim = { dropped: [], saved: 0, skipped: 'suspicious' }
+      logTrimOnce(
+        [],
+        0,
+        log,
+        `[dsh-fish] 一段都没摘：判据算出来要摘 ${dropped.length} 段、省 ${saved} 字，摘完只剩 ${left} 字，太可疑，按原样放行`,
+      )
+      return assembly
+    }
+  }
+  lastTrim = { dropped, saved, skipped: '' }
   if (dropped.length > 0) {
     assembly.sections = kept
     logTrimOnce(dropped, saved, log)
@@ -238,9 +644,24 @@ export function splitVolatileIdentity(text) {
   return { stable: keep.join('\n'), volatile: moved.join('\n') }
 }
 
-export function reorderForHer(assembly, { log } = {}) {
+export function reorderForHer(assembly, { log, tools, quietForeign = false } = {}) {
   if (!assembly || !Array.isArray(assembly.sections)) return assembly
-  trimToolDocs(assembly, { log })
+  trimToolDocs(assembly, { log, tools })
+  if (quietForeign) {
+    // 别人的记忆插件在她房间里留的东西：段按名字摘，context 按名字摘（渲染出来是
+    // 历史尾巴上那条 <memory_system>）。`required: true` 的照旧留着——宿主自己标了必需。
+    const before = assembly.sections.length
+    assembly.sections = assembly.sections.filter((s) => !FOREIGN_MEMORY_SECTIONS.has(String(s?.name ?? '')))
+    if (Array.isArray(assembly.contexts)) {
+      assembly.contexts = assembly.contexts.filter(
+        (c) => c?.required === true || !FOREIGN_MEMORY_CONTEXTS.has(String(c?.name ?? '')),
+      )
+    }
+    const gone = before - assembly.sections.length
+    lastQuiet = gone
+  } else {
+    lastQuiet = 0
+  }
   const kept = assembly.sections.filter((s) => String(s?.name ?? '') !== HOST_PERSONA_SECTION)
   const mine = kept.find((s) => String(s?.name ?? '') === IDENTITY_SECTION)
   if (!mine) {
@@ -261,6 +682,100 @@ export function reorderForHer(assembly, { log } = {}) {
   return assembly
 }
 
+/* ------------------------------------------------------------------ *
+ * 会变的段：自适应地挪到最后（2026-11-14，用户 m02835）
+ *
+ * 宿主的提示词是按段平铺 join 出来的，缓存按**字节前缀**命中：前面任何一段改一个字，
+ * 后面所有段都要重算。所以「谁在变」比「谁重要」更决定缓存。
+ *
+ * 她是养成型，自己的身份段已经被 splitVolatileIdentity 按标题剪到尾巴；
+ * 但别人装的插件（evolve 的记忆索引、auto-memory 的今日日志、别的注入器）
+ * 也可能每轮换内容，而且**不同用户装的插件根本不一样**——写死名字没法公开发出去。
+ * 于是这里只看行为：同一段连续几轮内容都在变，就把它挪到 beliefs 之后（末尾），
+ * 变了也就只影响它自己后面那点尾巴。
+ *
+ * 三条安全线：
+ *   1. 只换位置、不改字：一段内容一个字都不删；
+ *   2. 不碰 `fish:*`（她自己的顺序由 reorderForHer 定）和宿主的两个身份段；
+ *   3. 判据要「见过至少 3 次、变了至少 2 次」才动手，避免一次抖动就重排。
+ * ------------------------------------------------------------------ */
+
+/** 每个会话记一本「各段上一轮长什么样」的账，键是会话 id。 */
+const volatileBook = new Map()
+const VOLATILE_BOOK_MAX = 300
+const VOLATILE_MIN_SEEN = 3
+const VOLATILE_MIN_CHANGES = 2
+const VOLATILE_MAX_MOVED = 5
+const VOLATILE_ORDER_BASE = 9400
+/** 顺序有语义、或者本来就放在最前面的段，不参与搬迁。 */
+const VOLATILE_PINNED = new Set(['harness:identity', 'deployment:persona-prefix'])
+
+/** FNV-1a，够用就行；只拿来判「这段和上一轮是不是同一段」。 */
+function fnv1a(text) {
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return h.toString(16)
+}
+
+function sectionHash(text) {
+  const s = String(text ?? '')
+  const mid = s.length >> 1
+  // 只取一处容易漏掉「中间改了、首尾没改」的情况，所以头尾各算一次。
+  return `${s.length}:${fnv1a(s)}:${fnv1a(s.slice(mid) + s.slice(0, mid))}`
+}
+
+/**
+ * 把「一直在变」的外来段挪到最后。只改位置，不改内容。
+ *
+ * @param {object} assembly 宿主的组装结果（`{ sections, contexts, variables }`）
+ * @param {{key?: string, log?: Function}} [opts] `key` 用来区分会话
+ * @returns {number} 这次挪了几段（0 表示没动）
+ */
+export function reorderVolatile(assembly, { key = 'default', log = null } = {}) {
+  const sections = Array.isArray(assembly?.sections) ? assembly.sections : []
+  if (sections.length < 2) return 0
+  let book = volatileBook.get(key)
+  if (!book) {
+    if (volatileBook.size >= VOLATILE_BOOK_MAX) volatileBook.delete(volatileBook.keys().next().value)
+    book = new Map()
+    volatileBook.set(key, book)
+  }
+  const hot = []
+  for (const s of sections) {
+    const name = String(s?.name ?? '')
+    if (!name || name.startsWith('fish:') || VOLATILE_PINNED.has(name)) continue
+    const text = sectionText(s)
+    if (!text) continue
+    const h = sectionHash(text)
+    const prev = book.get(name) ?? { last: '', changes: 0, seen: 0 }
+    const changed = prev.last !== '' && prev.last !== h
+    const next = { last: h, changes: changed ? prev.changes + 1 : prev.changes, seen: prev.seen + 1 }
+    book.set(name, next)
+    if (next.seen >= VOLATILE_MIN_SEEN && next.changes >= VOLATILE_MIN_CHANGES) hot.push({ section: s, chars: text.length })
+  }
+  if (!hot.length) return 0
+  // 先挪最大的：它变了会带掉后面最长的一截缓存。
+  hot.sort((a, b) => b.chars - a.chars)
+  const moved = hot.slice(0, VOLATILE_MAX_MOVED)
+  const rest = sections.filter((s) => !moved.some((m) => m.section === s))
+  // 跟着 beliefs（order 9000）后面排，宿主按 order 排也不会被排回去。
+  const tail = moved.map((m, i) => ({ ...m.section, order: VOLATILE_ORDER_BASE + i }))
+  assembly.sections = [...rest, ...tail]
+  if (typeof log === 'function') logVolatileOnce(moved, log)
+  return moved.length
+}
+
+let loggedVolatile = 0
+function logVolatileOnce(moved, log) {
+  if (loggedVolatile) return
+  loggedVolatile = 1
+  const chars = moved.reduce((n, m) => n + m.chars, 0)
+  try { log(`[dsh-fish] 提示词整理：把 ${moved.length} 段每轮都在变的内容挪到最后（共 ${chars} 字，前缀缓存省着用）`) } catch { /* 日志坏了不影响组装 */ }
+}
+
 /**
  * 把 <code>reorderForHer</code> 挂到这条 agent 的组装链上。
  *
@@ -270,7 +785,7 @@ export function reorderForHer(assembly, { log } = {}) {
  * @param {object} agent
  * @returns {(() => void)|undefined} 卸载函数
  */
-export function attachAssembleFix(agent, { log } = {}) {
+export function attachAssembleFix(agent, { log, root, herDir } = {}) {
   const ctx = agent?.ctx
   if (!ctx || typeof ctx.on !== 'function') return undefined
   try {
@@ -281,7 +796,45 @@ export function attachAssembleFix(agent, { log } = {}) {
       // 整改失败必须原样放行：这条链断掉等于她一整轮读不到任何系统提示词，
       // 比「coding agent 排在前面」糟得多。
       try {
-        return reorderForHer(assembled, { log })
+        // 宿主的组装结果里没有 tools（见 trimToolDocs 的注释），她的工具表从
+        // 自己的能力视图现取；取不到就交回 []，trimToolDocs 那边会整条不动。
+        let tools = []
+        try {
+          tools = visibleToolsOf(agent) ?? []
+        } catch {
+          tools = []
+        }
+        // 只有她自己的房间才少读别人的记忆规矩；他在别的会话里照旧。
+        let quiet = false
+        try {
+          quiet = quietForeignMemory(root) && isHerHome(agent, herDir)
+        } catch {
+          quiet = false
+        }
+        const out = reorderForHer(assembled, { log, tools, quietForeign: quiet })
+        // 会变的段挪到最后（默认开）：先拿这一轮的段做一次「和上一轮比」，
+        // 连续几轮都在变的那几段就排到 beliefs 后面去，前面前缀才能稳定命中缓存。
+        let orderVolatile = true
+        try {
+          orderVolatile = promptPrefs(root).orderVolatileSections
+        } catch {
+          orderVolatile = true
+        }
+        if (orderVolatile) {
+          try {
+            const sid = String(agent?.session?.header?.id ?? agent?.session?.id ?? 'default')
+            reorderVolatile(out, { key: wakeKey(sid), log })
+          } catch { /* 排不动就保持原样，不影响她读提示词 */ }
+        }
+        if (quiet && lastQuiet > 0 && typeof log === 'function') {
+          logQuietOnce(lastQuiet, log)
+        }
+        // 排查用：DSH_FISH_PROMPT_TRIM=debug 时每轮记一行「她手上几个工具、摘了几段」。
+        if (String(process.env.DSH_FISH_PROMPT_TRIM ?? '').toLowerCase() === 'debug' && typeof log === 'function') {
+          const rep = lastTrimReport()
+          try { log(`[dsh-fish] 提示词整理：她手上 ${tools.length} 个工具，这次摘 ${rep.dropped.length} 段 / 省 ${rep.saved} 字`) } catch { /* 日志坏了不影响组装 */ }
+        }
+        return out
       } catch {
         return assembled
       }
@@ -290,6 +843,14 @@ export function attachAssembleFix(agent, { log } = {}) {
   } catch {
     return undefined
   }
+}
+
+/** 「少读别人的记忆规矩」只在第一次真的摘到东西时记一行日志。 */
+let loggedQuiet = false
+function logQuietOnce(gone, log) {
+  if (loggedQuiet) return
+  loggedQuiet = true
+  try { log(`[dsh-fish] 她这个房间不再读别的记忆插件的段（摘了 ${gone} 段）`) } catch { /* 日志坏了不影响组装 */ }
 }
 
 /**
@@ -596,7 +1157,12 @@ export function attachIdentity(agent, root, { frozen = '', herDir = '', log } = 
       // 2026-11-13（issue #110，用户 m01547）：同一轮里**只读一次**。这一步刚写盘
       // （growth_commit → refreshSelfDoc）也不会让第 2 步的 system prompt 变样，
       // 她就不会把「系统又出现了一遍」误认成新的叫醒。见 identityOfTurn。
-      text: () => (snapshot ? snapshot : identityOfTurn(sessionIdOf(agent), root)),
+      // 2026-11-20（issue #159）：规矩块在这一段里摘掉，改由 9550 那段挂到最末。
+      // 文档里照旧留着（出门快照要带走它），提示词里只出现一次。
+      text: () => {
+        const raw = snapshot ? snapshot : identityOfTurn(sessionIdOf(agent), root)
+        return snapshot ? raw : splitRulesBlock(raw).doc
+      },
     }))
     // 「这一次的处境」单独一段：平时是空串（等于不存在），唤醒前才填。
     // 它不进对话历史，所以他看不到系统在跟她说些什么。
@@ -611,6 +1177,21 @@ export function attachIdentity(agent, root, { frozen = '', herDir = '', log } = 
       // 处境段常带「{T}来了 / {T}没来」这类从事件里拼出来的话，出口把它填成
       // 他 / 她 / TA（1.0.0 起改占位符，见 lib/pronoun.js 文件头）。
       text: () => fillOwner(getWakeSection(wakeSid), pronounFor(root)),
+    }))
+    // 交接页（2026-11-15，用户 m01722）：只在他换窗口后第一次开口的那一轮挂上。
+    // `armHandoffFor` 在 turns.js 的 onHuman 里认领；这一页真被组装进 prompt 了
+    // 才记一笔「她看到了」，结账时按这一笔决定要不要清 carry（2026-11-19，外部反馈：
+    // 他插话插进还没结束的叫醒轮次时，宿主播不会再组装 prompt，旧写法照样清掉了）。
+    // 平时 `handoffArmed` 为假，这一段的 text() 是空串，等于不存在。
+    remember(agent, 'section', sp.section({
+      name: HANDOFF_SECTION,
+      order: HANDOFF_ORDER,
+      text: () => {
+        if (!handoffArmed(wakeSid)) return ''
+        const page = handoffTextSync(root)
+        if (page) markHandoffShown(wakeSid)
+        return page
+      },
     }))
     // 「手边有什么」单独一段（2026-10-29，用户 m01276）。
     // 有些工具我们收不窄——注册在 agent 自己作用域里的（ops_*、Agent Teams）
@@ -627,12 +1208,39 @@ export function attachIdentity(agent, root, { frozen = '', herDir = '', log } = 
       order: TOOLS_ORDER,
       // 2026-11-13：末尾接一段「旧话被压成摘要了去哪儿翻」，只在宿主真给了
       // search_context 时才出现（见 restrict.js 的 foldedRecallNote）。
-      text: () => [toolSurfaceFor(agent, { herDir }), foldedRecallNote(agent)].filter(Boolean).join('\n\n'),
+      //
+      // 2026-11-14（issue #137）：这一路是独立挂载的，不经过 persona.assemble() 的
+      // 出口，所以 toolSurfaceText() 里那句「{T}随时能再添几样进来」一直是字面量。
+      // 跟处境段用同一个出口口径填一次（fillOwner 幂等，填两遍也不坏）。
+      text: () => fillOwner(
+        [toolSurfaceFor(agent, { herDir }), foldedRecallNote(agent)].filter(Boolean).join('\n\n'),
+        pronounFor(root),
+      ),
+    }))
+    // 这一句碰到的旧话（1.0.4）：平时空串，等于不存在；排在 catalog 之后。
+    remember(agent, 'section', sp.section({
+      name: CUE_SECTION,
+      order: CUE_ORDER,
+      text: () => fillOwner(cueFor(wakeSid, { root }), pronounFor(root)),
+    }))
+    // 「本子上记着什么」目录段：排在 cue 之前（cue 才是最后一段）。
+    // 平时没什么可报（便条/约定都空）就是空串，等于这一段不存在。
+    remember(agent, 'section', sp.section({
+      name: CATALOG_SECTION,
+      order: CATALOG_ORDER,
+      text: () => catalogText(root),
+    }))
+    // 规矩 + 本子上还开着的事（2026-11-20，issue #159，用户 m01439）：9550。
+    // 出门那条会话用的是冻结快照，规矩已经在快照正文里，这里就空着——只出现一次。
+    remember(agent, 'section', sp.section({
+      name: RULES_SECTION,
+      order: RULES_ORDER,
+      text: () => (snapshot ? '' : rulesTailText(root, identityOfTurn(sessionIdOf(agent), root))),
     }))
     // 0.8.5（用户 m01579 拍板 B 案）：宿主的 `deployment:persona-prefix` 那段
     // "You are a coding agent…" 排在她的身份段前面七千多字，她先认下那句空话。
     // 挂一个组装钩子摘掉它、把身份段提到紧跟 harness:identity —— 详情见 reorderForHer。
-    const offAssemble = attachAssembleFix(agent, { log })
+    const offAssemble = attachAssembleFix(agent, { log, root, herDir })
     if (offAssemble) remember(agent, 'hook', offAssemble)
     // 2026-11-10（外部用户真机）：模型偶尔把一次没组起来的工具调用当正文吐出来
     // （`<her_note action="list" filter="open"/>`、成串的 `｜｜DSML｜｜` 收尾标记）。
@@ -785,13 +1393,13 @@ export function registerIdentity(ctx, { root, herDir, log } = {}) {
       const r = attachIdentity(agent, root, { frozen: outside ? outing.identity : '', herDir, log })
       if (outside) {
         const g = attachAwayGuard(agent, { root, herDir, log })
-        if (g.ok) log?.('[dsh-fish] 外面这一条挂上了兜底守卫')
+        if (g.ok) log?.('[dsh-fish] 外面这一条挂上了兜底守卫', 'debug')
         else log?.(`[dsh-fish] 兜底守卫没挂上：${g.why}`)
       }
       if (r.ok) {
         state.ok = true
         state.applied += 1
-        log?.(`[dsh-fish] 身份段已挂进 system prompt（第 ${state.applied} 次）`)
+        log?.(`[dsh-fish] 身份段已挂进 system prompt（第 ${state.applied} 次）`, 'debug')
       } else {
         state.ok = false
         state.why = r.why ?? 'unknown'
@@ -805,8 +1413,11 @@ export function registerIdentity(ctx, { root, herDir, log } = {}) {
         void deliverQueued(agent, root, { home: true })
           .then((q) => {
             if (q?.delivered) log?.(`[dsh-fish] 补上了排队的话 ${q.delivered} 句`)
+            // 2026-11-20（用户 m03134 第 12 轮）：以前这里只有 `.catch(() => {})`，
+            // 「该补的没补进去」和「本来就没人排队」在日志里长得一样。
+            if (q?.stuck > 0) log?.(`[dsh-fish] 排队的话还有 ${q.stuck} 句没补进去（会话头没写完？等下次打开再试）`)
           })
-          .catch(() => {})
+          .catch((err) => log?.(`[dsh-fish] 补排队的话时抛了：${String(err?.message ?? err).slice(0, 120)}`))
       }
     } catch (err) {
       state.why = String(err?.message ?? err).slice(0, 200)

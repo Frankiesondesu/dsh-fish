@@ -30,13 +30,15 @@ import { FISH_TOOLS, HER_TOOLS, fishToolsNow, herToolsNow, herSceneToolsNow, reg
 import { withUseDuringRegistration } from '../lib/use.js'
 import { defineTool } from '../lib/tool.js'
 
-/** 本 fork 实际注册的那 23 个（`grep "name: '" lib/*.js` 对着数的；上游 13 个 + fork 的 10 件）。 */
+/** 本 fork 实际注册的那 30 个（`grep "name: '" lib/*.js` 对着数的；上游 + fork 的件；
+ *  1.0.4 上游加 her_make / her_work；1.0.7 上游加 her_stance；2026-11-20 fork 加 her_screen）。 */
 const ALL_TOOLS = [
-  'growth_commit', 'her_recall', 'her_diary', 'her_leave', 'her_note', 'her_appoint',
+  'growth_commit', 'her_recall', 'her_stance', 'her_diary', 'her_leave', 'her_note', 'her_appoint',
+  'her_make', 'her_work',
   'bili_look', 'bili_watch', 'bili_zoom', 'her_open', 'her_watch_local', 'bili_speak',
   'ask_owner', 'her_alarm', 'her_help', 'her_voice', 'her_meme', 'her_world',
   'her_draw', 'her_formula', 'her_space', 'her_dream', 'bring_back', 'her_say',
-  'bili_sub', 'ask_pronoun',
+  'bili_sub', 'ask_pronoun', 'her_screen',
 ]
 
 function registerAll() {

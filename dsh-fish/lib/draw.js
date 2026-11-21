@@ -855,7 +855,10 @@ export function registerDraw(ctx, deps = {}) {
           properties: { ok: { type: 'boolean' }, path: { type: 'string' }, note: { type: 'string' } },
           required: ['ok', 'note'],
         }),
-        render: (_args, out) => [{ type: 'text', text: out.ok ? '[画好了]' : `[没画成：${out.note}]` }],
+        // 2026-11-16（用户选 A）：成功时把 execute 写好的 note 原样交出去——
+        // 路径、每笔 id、几何数据、发图方法全在里面。原来只回「[画好了]」四个字，
+        // 她拿不到路径也拿不到 board id，卡在「画得出来却发不出去」（11-08 同一个坑）。
+        render: (_args, out) => [{ type: 'text', text: out.ok ? out.note : `[没画成：${out.note}]` }],
       },
       async execute(args = {}, exec) {
         const who = guardWrite(deps.tenant, exec, 'her_draw')

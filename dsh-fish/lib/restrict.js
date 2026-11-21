@@ -59,10 +59,13 @@ import { homeFishTools, liveFishTools, sceneFishTools } from './toolreg.js'
 export const FISH_TOOLS = Object.freeze([
   'growth_commit', // 记下自己的想法（唯一的写入口）
   'her_recall', // 翻自己的旧事
+  'her_stance', // 翻自己站住过的地方，看每条是哪几次长出来的（2026-11-18，只读）
   'her_diary', // 翻自己的日记（只读，issue #7）
   'her_leave', // 留一句话给他
   'her_note', // 把没做的事记到桌上（issue #22 乙档，2026-11-04）
   'her_appoint', // 跟他约一件几天后的事（通用预约簿，2026-11-08）
+  'her_make', // 把自己做成的东西留在家里（1.0.4，2026-11-16）
+  'her_work', // 把留下的某一版读回来，好接着改（1.0.4）
   'bili_look', // 看 B 站的列表
   'bili_watch', // 看一条视频的画面
   'bili_zoom', // 把某一格放大重看（fork.35）
@@ -78,6 +81,7 @@ export const FISH_TOOLS = Object.freeze([
   'her_draw', // 白板画笔：线/矩形/圆/箭头/写字，构图由她定（2026-11-08，她的 ask_owner 申请）
   'her_formula', // 把「文字 + $公式$」排成一页图，成段推导用它（2026-11-09）
   'her_space', // 她自己的永久文件夹：放文字、翻、读（2026-11-10，她的 ask_owner 申请）
+  'her_screen', // 操作备用手机的屏幕：双名单硬闸收着，root 不在她的路径里（2026-11-20，用户「执行」）
   'bili_sub', // 查一条视频的字幕片段（1.0，她想知道"里面说了哪几句"）
   'ask_pronoun', // 问一次该怎么称呼主人（issue #127 C 案，2026-11-12）
   'her_dream', // 醒来记一句梦（本机实验 A 案，2026-10-30 m02837）
@@ -95,13 +99,42 @@ export const FISH_TOOLS = Object.freeze([
  * 加进 `config.tools.allow` 之后才会进工具面、提示词段也会跟着挂。
  *
  * 不写进 `FISH_TOOLS`：这四个不是插件注册的，是宿主给的；自检按 registry 查。
+ *
+ * **名字以宿主为准**（2026-11-16 核过 app.asar 里 `@deepseek-ai/dsh-tool-schedule` 的说明）：
+ * 真暴露的是 create / list / view / edit。「改」「删」不是两个工具，是 `schedule_edit`
+ * 的 `action: 'update' | 'delete'`。早先这里写的是 `schedule_update` / `schedule_delete`，
+ * 填进白名单只会得到一个不存在的名字——不报错，但那一件也永远不会出现。
  */
 export const SCHEDULE_TOOLS = Object.freeze([
   'schedule_create',
   'schedule_list',
-  'schedule_update',
-  'schedule_delete',
+  'schedule_view',
+  'schedule_edit',
 ])
+
+/**
+ * 「preset 才会挂上」的那几件（2026-11-19，QQ 桥接用户真机）。
+ *
+ * 它们不是本插件注册的，也不是「装了就有」——它们在宿主的 `standard` 预设里，
+ * 由 preset 组合挂到 agent 的祖先层。所以它们**可能在这条会话里根本不存在**：
+ * 桥用 `agents.resume()` 恢复她那条会话时没挂 preset，宿主建出来的 agent 就没有这几件。
+ *
+ * 这一份唯一的用处是**说清原因**：`skipped` 里出现这几个名字时，日志不能写
+ * 「这台机器上没有」（那是把责任推给机器），要说「这条会话的 agent 不是按预设组合出来的」。
+ * 不要拿它去改守卫、收窄或白名单——三者各自按自己的判据走。
+ */
+export const PRESET_TOOLS = Object.freeze([
+  'read',
+  'write',
+  'edit',
+  'glob',
+  'grep',
+  'update_goal',
+  'read_image',
+])
+
+/** 上面那份的查表版本（判断「这个名字是 preset 才会挂上的吗」）。 */
+const PRESET_TOOLS_SET = new Set(PRESET_TOOLS)
 
 /**
  * 她允许看见的工具。
@@ -479,9 +512,38 @@ export function visibleToolsOf(agent) {
  * `herDir` 缺省时退回家里那份（老调用点/单测兼容）。生产上的两个调用点都传了。
  */
 export function toolSurfaceFor(agent, { herDir = '' } = {}) {
-  if (!herDir || isHerAgent(agent, herDir)) return currentToolSurface()
+  // 没给判据的老调用点：按原来的说法来（行为不变）。
+  if (!herDir) return currentToolSurface()
+  if (isHerAgent(agent, herDir)) return homeSurfaceFor(agent)
   const names = visibleToolsOf(agent)
   return names ? outsideSurfaceText(names) : ''
+}
+
+/**
+ * 家里那一段「手边有什么」，**按她这个 agent 此刻真看得见的工具现算**（1.0.6）。
+ *
+ * 为什么不直接念白名单（真机，2026-11-19，QQ 桥接用户）：白名单是「用户放行了什么」，
+ * 不是「这条会话真拿到了什么」。桥用 `agents.resume()` 恢复她的会话时没挂 preset，
+ * 宿主给那条会话的 agent 就没有 `read / write / edit / glob / grep / update_goal / read_image`
+ * 这几件（它们由 preset 组成），可白名单里写着它们 —— 于是提示词第一行照念，
+ * 她照着去调 `glob`，拿回 `unknown tool`。
+ *
+ * 事实是这几件她这一局确实够不着，提示词就该照实说。做法：拿她此刻 `visible` 和白名单
+ * 求交集；取不到、或交集为空（说明这个 view 不像是她的工具表，比如老宿主只报
+ * restrictableNames）时，退回 `surfaceNow`，不擅自改成「一样都没有」。
+ *
+ * 注意：这里只改**说给她的那句**。守卫放行的仍是白名单全量（`rt.allowSet`），
+ * 收窄名单也只认宿主点得出名的那些 —— 三者各管一件事，不要混。
+ */
+function homeSurfaceFor(agent) {
+  const names = visibleToolsOf(agent)
+  if (!names || !names.length) return currentToolSurface()
+  const allow = inHandAllow
+  if (!allow || !allow.length) return currentToolSurface()
+  const have = new Set(names)
+  const truth = allow.filter((n) => have.has(n))
+  if (!truth.length) return currentToolSurface()
+  return toolSurfaceText(truth)
 }
 
 /**
@@ -727,6 +789,23 @@ export function registerToolRestrict(ctx, { herDir, extra = [], enabled = true, 
       const noteSkipped = (names) => {
         if (skippedTold || !names.length) return
         skippedTold = true
+        // 2026-11-19（QQ 桥接用户真机）：这几个名字里如果有「preset 才会挂上」的那几件，
+        // 说「这台机器上没有」会把责任推给机器，掩盖真正的原因——那条会话的 agent 不是
+        // 按 preset 组合出来的（桥用 agents.resume() 恢复会话时没挂 preset，
+        // 宿主就不给它 read/write/edit/glob/grep/update_goal/read_image）。
+        // 这几件在别的会话里明明有，所以它既不是「没装」也不是「拼错了」。
+        //
+        // 判据用「两件以上」而不是「有一件」：`read_image` 单独缺席的机器确实存在
+        // （那个插件不是人人都装），只有一下子缺了一大片才说明 preset 没挂上。
+        // 老宿主不给 visible 时（`skippedSure` 为假）同样分不清，照旧按原来那句讲。
+        const presetish = skippedSure ? names.filter((n) => PRESET_TOOLS_SET.has(n)) : []
+        if (presetish.length >= 2) {
+          say(`[dsh-fish] 工具面收窄：这条会话的 agent 缺了 preset 才会有的那几件（${presetish.join('、')}）——`
+            + '它多半不是按预设组合出来的（桥用 agents.resume() 恢复会话时没挂 preset），不是插件没注册、也不是名字拼错。'
+            + (names.length > presetish.length ? `另外这几个这台机器上确实没有：${names.filter((n) => !PRESET_TOOLS_SET.has(n)).join('、')}。` : '')
+            + '提示词已经按她此刻真看得见的工具说，不会念不存在的名字。')
+          return
+        }
         say(skippedSure
           ? `[dsh-fish] 工具面收窄：这几个名字这台机器上没有，这次不列进去（${names.join('、')}）`
           : `[dsh-fish] 工具面收窄：这几个名字不在 restrict 认得的名单里，没交给它（${names.join('、')}；可能这次没注册，也可能在她自己那一层，照常收窄）`)
@@ -880,7 +959,9 @@ export function registerToolRestrict(ctx, { herDir, extra = [], enabled = true, 
               applyRestrict(allowForRestrict)
               noteSkipped(skippedNow)
               applied += 1
-              say(`[dsh-fish] 工具面收窄：她这条会话只留 ${allowForRestrict.length} 个工具${guardOk ? '，另有兜底守卫' : ''}`)
+              // 2026-11-20（用户 m02056）：这一行降 debug——每次收窄都一模一样（真机 127 行），
+              // 出事要看的是它上面的 noteSkipped（缺了哪几件）和它下面的失败分支。
+              say(`[dsh-fish] 工具面收窄：她这条会话只留 ${allowForRestrict.length} 个工具${guardOk ? '，另有兜底守卫' : ''}`, 'debug')
               // 真的挂上了才算数——"注册了"和"生效了"必须分开报，否则自检会说谎。
               // effective 记的是**这次真下给宿主的那份名单**，导出里要跟配置的 allow 分开写。
               // skipped 是这次没交给 restrict 的别人的名字（issue #61）：自检不能再拿「allow 里有」当宿主认过它。

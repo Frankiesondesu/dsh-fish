@@ -291,9 +291,12 @@ test('拒绝要登记写在 growth_commit 的说明里（2026-11-13 用户选方
     const tool = ctx.regs.get('growth_commit')
     const desc = String(tool?.description ?? '')
 
-    assert.ok(desc.includes('type=refusal'), '工具说明里要点名 type=refusal')
-    assert.ok(desc.includes('照着自己立的规矩'), '要说明「照规矩拒绝」也算——这次就是这种情况')
-    assert.ok(/留在对话里/.test(desc) && /不进/.test(desc), '要如实说：只说话不会进成长记录')
+    // 1.0.7 上游把这段改写了（refs/{T} 来路口径，d501c88）：「用 refusal 记下来」
+    // 不再带 type= 前缀，「只说话不进成长记录」那句挪出了说明。钉子跟着口径走，
+    // 意图不变：拒绝要登记这件事必须写在说明里，来路（{T}先提 vs 自己起念）由她自己记。
+    assert.ok(desc.includes('用 refusal 记下来'), '工具说明里要点名 refusal 这种记法')
+    assert.ok(desc.includes('{T}'), '拒绝的来路口径（{T}先提 / 自己起念）要写进说明')
+    assert.ok(desc.includes('没挂也不算错'), '不挂 refs 也是合法来路——这句要留着，不替她补请求')
 
     // 参数说明也要对齐，不能只有顶层那句话
     const params = JSON.stringify(tool?.parameters ?? {})

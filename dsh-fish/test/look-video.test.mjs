@@ -78,6 +78,9 @@ test('what=video：按 BV 号看指定的那一条，详情只取一次', async 
     const look = texts.find((t) => t.startsWith(`look:${dateKey()} ${v().bvid}`))
     assert.ok(look, 'look: 这一行必须落下来')
     assert.match(look, /\{"title":/)
+    // 2026-11-17（用户 m01528）：what=video 是她自己判断过的一条，要落 judged:，
+    // 整理回合不再把它当「还没看过」重新摆。
+    assert.ok(texts.some((t) => t.startsWith(`judged:${v().bvid}`)), 'what=video 要落 judged:')
     const info = JSON.parse(look.slice(look.indexOf('{')))
     // what=video 这条路上标题来自详情接口（`标题 BV…`），不是列表里那份——
     // 断言成「跟 picks 里给她看的那份一致」比钉死某个字面更稳。
@@ -188,6 +191,37 @@ test('resolveUrl：跟随关了就从正文里抠，抠不到就说不是视频'
   assert.equal(bad.code, 'NOT_VIDEO')
 })
 
+// ---------------------------------------------------------------- judged 边界
+// 2026-11-17（用户 m01710）：只把 what=video 和 bili_watch 算「判断过」；
+// search/related/home 是列表，插件替她筛的，只算「翻到过」，不能写 judged:——
+// 否则整理回合没摆过的那条会被当成「她已经判断过」，绕过「每条至少摆一次」。
+test('search/related/home：只记翻到过（look:），不记 judged:', async () => {
+  const modes = [
+    ['search', { keyword: '日常' }],
+    ['related', { bvid: 'BV1xx411c7mD' }],
+    ['home', {}],
+  ]
+  for (const [what, extra] of modes) {
+    await withRoot(async (root) => {
+      const list = [v({ bvid: 'BV1aa411c7mD' }), v({ bvid: 'BV1bb411c7mD' })]
+      const c = fakeClient({
+        search: async () => ({ ok: true, data: list }),
+        related: async () => ({ ok: true, data: list }),
+        popular: async () => ({ ok: true, data: list }),
+      })
+      const r = await lookOnce({
+        what, ...extra, root, client: c,
+        cfg: normalizeConfig({ browse: { topN: 4, deepRead: 0, danmaku: 0 } }),
+      })
+      assert.equal(r.ok, true, r.note)
+      const { events } = await readEvents(root)
+      const texts = events.filter((e) => e.type === 'meta').map((e) => String(e.text ?? ''))
+      assert.ok(texts.some((t) => t.startsWith('look:')), `${what} 要记 look:`)
+      assert.equal(texts.filter((t) => t.startsWith('judged:')).length, 0, `${what} 不该记 judged:`)
+    })
+  }
+})
+
 // ---------------------------------------------------------------- issue #16 第二半
 // 2026-11-01（用户 m03454）：「看一眼」也不能谁都能替她写。
 // 以前 bili_look 不查调用者，同机任何工作区加载这个插件都能写一条 looked:——
@@ -273,11 +307,52 @@ test('what=replies：读她自己评论下面的回复，并给出回楼中楼�
   })
 })
 
-test('what=replies：没人回时给一句人话，不吐堆栈', async () => {
+test('what=replies：没发过评论时说「没发过评论」，不编一个 -412', async () => {
   await withRoot(async (root) => {
     const r = await lookOnce({ what: 'replies', root, client: fakeClient(), cfg: normalizeConfig({}), events: [] })
     assert.equal(r.ok, false)
-    assert.match(r.note, /没在谁的评论下面被人回过/)
+    // 2026-11-13（issue #136 B）：原来这里不分青红皂白缀一句 -412，日志里一次都没有。
+    assert.match(r.note, /没在 B 站发过评论/)
+    assert.doesNotMatch(r.note, /-412/)
     assert.deepEqual(r.picks, [])
+  })
+})
+
+test('what=replies：发过评论但下面没人说话，就直说没人回', async () => {
+  await withRoot(async (root) => {
+    const dk = dateKey()
+    const { appendEvent } = await import('../lib/store.js')
+    await appendEvent({ type: 'meta', text: `comment:${dk} BV1xx411c7mD 111` }, { day: 1, stage: 1, source: 'system' }, root)
+    const c = fakeClient({ subReplies: async () => ({ ok: true, data: [] }) })
+    const r = await lookOnce({ what: 'replies', root, client: c, cfg: normalizeConfig({}) })
+    assert.equal(r.ok, false)
+    assert.match(r.note, /还没有人说话/)
+    assert.doesNotMatch(r.note, /-412/)
+  })
+})
+
+test('what=replies：分不清时不硬说「没人回」，直说这次没查成', async () => {
+  await withRoot(async (root) => {
+    const dk = dateKey()
+    const { appendEvent } = await import('../lib/store.js')
+    await appendEvent({ type: 'meta', text: `comment:${dk} BV1xx411c7mD 111` }, { day: 1, stage: 1, source: 'system' }, root)
+    // 详情拿不到 aid → 这条根本没查成
+    const c = fakeClient({ view: async () => ({ ok: false, code: -404, data: null }) })
+    const r = await lookOnce({ what: 'replies', root, client: c, cfg: normalizeConfig({}) })
+    assert.equal(r.ok, false)
+    assert.match(r.note, /分不清/)
+    assert.doesNotMatch(r.note, /还没有人说话/)
+  })
+})
+
+test('what=replies：真被风控回 -412 时才提 -412', async () => {
+  await withRoot(async (root) => {
+    const dk = dateKey()
+    const { appendEvent } = await import('../lib/store.js')
+    await appendEvent({ type: 'meta', text: `comment:${dk} BV1xx411c7mD 111` }, { day: 1, stage: 1, source: 'system' }, root)
+    const c = fakeClient({ subReplies: async () => ({ ok: false, code: -412, message: '风控校验失败' }) })
+    const r = await lookOnce({ what: 'replies', root, client: c, cfg: normalizeConfig({}) })
+    assert.equal(r.ok, false)
+    assert.match(r.note, /-412/)
   })
 })

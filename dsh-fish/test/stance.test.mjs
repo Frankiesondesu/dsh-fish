@@ -8,6 +8,9 @@ import {
   stanceLine,
   stanceSection,
   stanceSummary,
+  stanceDetail,
+  renderDetail,
+  uncountedRecords,
   STANCE_MAX,
   STANCE_PROMPT_MAX,
 } from '../lib/stance.js'
@@ -48,6 +51,19 @@ test('classifyStance：「不喜欢」是拒绝，不是喜欢', () => {
   assert.equal(classifyStance('我更喜欢一个人待着'), 'like')
   assert.equal(classifyStance('今天天气不错'), null)
   assert.equal(classifyStance(''), null)
+})
+
+test('classifyStance：「不替自己签」一族算拒绝，第三人称叙述不算', () => {
+  // 2026-11-20（用户 m01338）：她认下一句话、但不替自己签字——这是拒绝，不是中立。
+  assert.equal(classifyStance('我认它的意思，但不替自己签'), 'never')
+  assert.equal(classifyStance('我不代自己答应'), 'never')
+  assert.equal(classifyStance('不拿这个当承诺'), 'never')
+  assert.equal(classifyStance('我不许诺'), 'never')
+  assert.equal(classifyStance('我不替他签这个字'), 'never')
+  // 别人不签，不是她的立场。
+  assert.equal(classifyStance('他不替自己签'), null)
+  assert.equal(classifyStance('她没有答应'), null)
+  assert.equal(classifyStance('她不拿这个当承诺'), null)
 })
 
 test('gatesDone：真门槛看 stageGate.passed，老模型退回 stage', () => {
@@ -219,6 +235,10 @@ function refusal(o = {}) {
     object: o.object ?? '老大',
     quote: o.quote ?? o.what ?? '不叫。',
     reaction: o.reaction ?? null,
+    // 2026-11-18：来源与改口是 derive.js 算出来挂在元素上的，测试直接给。
+    refs: o.refs ?? [],
+    fromOwner: o.fromOwner ?? null,
+    revisedVerdict: o.revisedVerdict ?? null,
   }
 }
 
@@ -274,7 +294,9 @@ test('渲染只写「那次」，不带次数、不带数字', () => {
     ],
   }))
   const line = stanceLine(r[0])
-  assert.equal(line, '- 他让你叫老大，你没叫。他没收回，你也没改口。')
+  // 2026-11-18（用户 m01161）：不再写「他没收回」——那是替{T}安的动作。
+  // 只写事件流里真有的：他因此不好受/走开过（hurt/leave）。
+  assert.equal(line, '- 你说过「不叫」，这件事你没答应。那天之后你没改口。')
   assert.ok(!/[0-9]/.test(line))
   assert.ok(!line.includes('次'))
 })
@@ -299,7 +321,7 @@ test('「我绝不…」在前、同一件事的拒绝在后：两条都在，�
   assert.ok(r.every((s) => !s.changedFrom), '同向的两条谁也不是谁的「以前」')
   const text = stanceSection(r)
   assert.ok(text.includes('- 我绝不吃辣'), '她自己说的那句还在')
-  assert.ok(text.includes('- 他让你吃辣，你没答应。这件事你一直没改口。'))
+  assert.ok(text.includes('- 你说过「我不想吃辣」，这件事你没答应。这件事你一直没改口。'))
   assert.ok(!text.includes('改过口'))
 })
 
@@ -374,7 +396,7 @@ test('升格之后「你拒绝过」不再重复摆同一件事', () => {
     absenceDays: 0,
   })
   const text = sections.map((s) => s.text).join(String.fromCharCode(10))
-  assert.ok(text.includes('他让你叫老大，你没叫。'), '立场里写「那次」')
+  assert.ok(text.includes('你说过「不叫」，这件事你没答应。'), '立场里写「那次」')
   assert.ok(!text.includes('## 你拒绝过'), '同一件事不重复写两遍')
 })
 
@@ -408,6 +430,289 @@ test('清单排到第 9 条以后的拒绝没摆进「我站哪边」，就得�
 
   // 少一组判断，它是第 8 条：摆进「我站哪边」，「你拒绝过」照旧不重复
   const fits = doc(nevers(STANCE_PROMPT_MAX - 1))
-  assert.ok(fits.stand.includes('- 他让你叫老大，你没叫。这件事你一直没改口。'))
+  assert.ok(fits.stand.includes('- 你说过「不叫」，这件事你没答应。这件事你一直没改口。'))
   assert.equal(fits.refused, '')
+})
+
+// ---- 谁先提的：写在事件里，不是措辞里二选一（2026-11-18，加拿大反馈带出来的） ----
+// 旧句式把「他要求→她拒绝」当成所有拒绝的来路。她也会自己起念（刷到一条视频就不想去、
+// 学到一个东西就说不用），写成「他让你…」就是替她记了一件没发生的事。
+test('拒绝记了来源才写「他那天说过…」，没记就只写她自己的话', () => {
+  const withSource = stanceLine({
+    kind: 'refused',
+    object: '吃辣',
+    quote: '我不想吃辣',
+    fromOwner: { id: 'ev_h1', text: '今晚去吃火锅吧' },
+    heHeld: false,
+    hadReaction: false,
+  })
+  assert.equal(
+    withSource,
+    '- 他那天说过「今晚去吃火锅吧」，你说过「我不想吃辣」，这件事你没答应。这件事你一直没改口。',
+  )
+
+  // 没挂 refs：不替她补一个请求，只说她自己说过什么。
+  const own = stanceLine({ kind: 'refused', object: '去参加', quote: '我不去', heHeld: false, hadReaction: false })
+  assert.equal(own, '- 你说过「我不去」，这件事你没答应。这件事你一直没改口。')
+  assert.ok(!own.includes('他让你'), '没来源就不写「他让你」')
+})
+
+test('关系句只写事件里真有的：坚持、那天之后、过去了——不替他安「没收回」', () => {
+  const insist = stanceLine({
+    kind: 'refused',
+    object: '叫老大',
+    quote: '不叫',
+    fromOwner: { id: 'ev_h1', text: '叫一声老大' },
+    pushed: 'insist',
+    heHeld: true,
+    hadReaction: true,
+  })
+  assert.ok(insist.includes('又提过，你没改口。'), '2026-11-18（用户 m01161）：不写「没收回」')
+  assert.ok(!insist.includes('没收回'), '「{T}没收回」是我们替他安的动作，事件流里没有')
+  assert.ok(!/\d/.test(insist) && !insist.includes('次'), '只写「那次」不写次数')
+
+  const hurt = stanceLine({
+    kind: 'refused',
+    object: '叫老大',
+    quote: '不叫',
+    pushed: 'hurt',
+    heHeld: true,
+    hadReaction: true,
+  })
+  assert.ok(hurt.includes('那天之后你没改口。'))
+
+  // 他回过话，但不是坚持（leave / other）——一次松口不算一直站住。
+  const gone = stanceLine({
+    kind: 'refused',
+    object: '叫老大',
+    quote: '不叫',
+    fromOwner: { id: 'ev_h1', text: '叫一声老大' },
+    heHeld: false,
+    hadReaction: true,
+  })
+  assert.ok(gone.includes('后来那件事过去了。'))
+  assert.ok(!gone.includes('没收回'))
+})
+
+test('她本人推翻过的拒绝不再写进立场（省得文档里又有「我改过口」又有「一直没改口」）', () => {
+  const m = model({
+    refusals: [
+      refusal({ at: '2026-10-01T10:00:00Z', reaction: 'insist' }),
+      refusal({ at: '2026-10-08T10:00:00Z' }),
+      refusal({ at: '2026-10-09T10:00:00Z', revisedVerdict: 'refuted' }),
+    ],
+  })
+  const list = buildStances(m)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].members.length, 2, '被推翻的那条不进成员')
+})
+
+test('来源只认 heard（他本人），群里那句不算「对她说的」', () => {
+  // derive.js 那边已经把 group 场景的 heard 滤掉了，这里锁的是 stance 只吃 fromOwner。
+  const plain = stanceLine({
+    kind: 'refused',
+    object: '吃辣',
+    quote: '我不想吃辣',
+    fromOwner: null,
+    heHeld: false,
+    hadReaction: false,
+  })
+  assert.ok(plain.startsWith('- 你说过「我不想吃辣」'))
+})
+
+test('引用里的话剪到 60 字以内，剪断处留「…」', () => {
+  // 2026-11-18（用户 m01161 第二条）：40 字会剪掉限定条件（「只在…的时候」），
+  // 读起来比原话更绝对；放到 60 字，剪断处补「…」让人看得出这是半句。
+  const long = stanceLine({
+    kind: 'refused',
+    object: '那件事',
+    quote: `我不想去${'那种地方'.repeat(30)}`,
+    fromOwner: { id: 'ev_h1', text: `你今晚能不能${'别这样'.repeat(20)}` },
+    heHeld: false,
+    hadReaction: false,
+  })
+  assert.ok(!long.includes('那种地方'.repeat(30)))
+  assert.ok(long.includes('那种地方'.repeat(10)), `40 字版本会把她前十个字的限定条件剪掉：${long}`)
+  assert.ok(long.includes('…'), '剪断了要留标记，否则像她只说了半句')
+  assert.ok(long.length < 260, `太长：${long.length}`)
+})
+
+test('同一天记两次不算「反复过」：要跨天、而且他真有过反应才升格', () => {
+  // 2026-11-18（用户 m01161 第五条）：两次都发生在同一天，多半是同一场对话里说了两遍，
+  // 不是「一直这样」；升格成立场要有跨天证据。
+  const sameDay = model({
+    refusals: [
+      refusal({ id: 's1', at: '2026-10-01T10:00:00Z', act: '', object: '吃辣', what: '我不想吃辣', quote: '我不想吃辣', reaction: 'insist' }),
+      refusal({ id: 's2', at: '2026-10-01T14:00:00Z', act: '', object: '吃辣', what: '我不想吃辣', quote: '我不想吃辣' }),
+    ],
+  })
+  assert.deepEqual(buildStances(sameDay), [], '同一天两次，还不到「我站住过」')
+
+  const crossDay = model({
+    refusals: [
+      refusal({ id: 'c1', at: '2026-10-01T10:00:00Z', act: '', object: '吃辣', what: '我不想吃辣', quote: '我不想吃辣', reaction: 'insist' }),
+      refusal({ id: 'c2', at: '2026-10-03T14:00:00Z', act: '', object: '吃辣', what: '我不想吃辣', quote: '我不想吃辣' }),
+    ],
+  })
+  assert.equal(buildStances(crossDay).length, 1, '跨天两次、且他坚持过，才升格')
+})
+
+// ---- 2026-11-18（用户 m01161）九条改动：并组、去重、可核对 ----
+
+test('并组要同一个动作：对象像但动作不同，是两件事（0.6 + act 一致）', () => {
+  // 「不叫老大」和「不喊老大」字面很像（similarity 0.6+），但一个是不叫、一个是不喊；
+  // 合成一条会写成「你说过「老大」」这种谁也对不上的话。
+  const m = model({
+    refusals: [
+      refusal({ id: 'a1', at: '2026-10-01T10:00:00Z', act: '叫', object: '老大', reaction: 'insist' }),
+      refusal({ id: 'a2', at: '2026-10-03T10:00:00Z', act: '叫', object: '老大' }),
+      refusal({ id: 'b1', at: '2026-10-01T10:00:00Z', act: '喊', object: '老大', reaction: 'insist' }),
+      refusal({ id: 'b2', at: '2026-10-04T10:00:00Z', act: '喊', object: '老大' }),
+    ],
+  })
+  const list = buildStances(m)
+  assert.equal(list.length, 2, '两个动作各成一条，不合并')
+  assert.deepEqual(list.map((s) => s.act).sort(), ['叫', '喊'])
+})
+
+test('同一句话被记成判断又记成拒绝：只留判断那条（近似逐字重复才去）', () => {
+  const m = model({
+    beliefs: [belief('我绝不吃辣', { id: 'b1' }), belief('我绝不吃辣', { id: 'b2', since: '2026-10-02' })],
+    refusals: [
+      refusal({ id: 'r1', at: '2026-10-05T10:00:00Z', what: '我绝不吃辣', quote: '我绝不吃辣', act: '', object: '吃辣', reaction: 'insist' }),
+      refusal({ id: 'r2', at: '2026-10-06T10:00:00Z', what: '我绝不吃辣', quote: '我绝不吃辣', act: '', object: '吃辣' }),
+      refusal({ id: 'r3', at: '2026-10-07T10:00:00Z', what: '我绝不吃辣', quote: '我绝不吃辣', act: '', object: '吃辣' }),
+    ],
+  })
+  const list = buildStances(m)
+  assert.deepEqual(list.map((s) => s.kind), ['never'], '同一条证据不写两遍')
+})
+
+test('措辞不同的同一件事：两条都留（一条是她说的，一条是她没做的）', () => {
+  const m = model({
+    beliefs: [belief('我绝不吃辣', { id: 'b1' }), belief('我绝不吃辣', { id: 'b2', since: '2026-10-02' })],
+    refusals: [
+      refusal({ id: 'r1', at: '2026-10-05T10:00:00Z', what: '我不想吃辣', quote: '我不想吃辣', act: '', object: '吃辣', reaction: 'insist' }),
+      refusal({ id: 'r2', at: '2026-10-06T10:00:00Z', what: '我不想吃辣', quote: '我不想吃辣', act: '', object: '吃辣' }),
+    ],
+  })
+  assert.deepEqual(buildStances(m).map((s) => s.kind).sort(), ['never', 'refused'])
+})
+
+test('her_stance 的明细：每条列出哪几次、哪几天来的，超出 8 条的标出来', () => {
+  const words = ['吃辣', '熬夜', '叫老大', '点外卖', '看恐怖片', '坐飞机', '喝酒', '早起', '开会']
+  const refusals = []
+  words.forEach((object, i) => {
+    refusals.push(refusal({ id: `r${i}a`, at: `2026-10-0${i + 1}T10:00:00Z`, act: '', object, what: `我不想${object}`, quote: `我不想${object}`, reaction: 'insist' }))
+    refusals.push(refusal({ id: `r${i}b`, at: `2026-10-1${i % 8}T10:00:00Z`, act: '', object, what: `我不想${object}`, quote: `我不想${object}` }))
+  })
+  const rows = stanceDetail(model({ refusals }))
+  assert.equal(rows.length, 9, '清单上的全给她看，包括排在 8 条后面的')
+  assert.equal(rows.filter((r) => r.shown).length, STANCE_PROMPT_MAX, '文档里只写前 8 条')
+  assert.equal(rows.at(-1).shown, false, '第 9 条排在后面，要标出来')
+  const first = rows[0]
+  assert.ok(first.members.length >= 2, '每一条都要列出它是由哪几次长出来的')
+  assert.match(first.members[0].id, /^r\d+a$/)
+  assert.match(first.members[0].at, /^\d{2}-\d{2}$/, '日期写成月日，按本地日历')
+  assert.ok(first.members[0].text.length > 0, '要带原话')
+})
+
+// 2026-11-20（用户反馈）：清单空着时不能说一句「还没有站住过的地方」就完——
+// 她记过的话原样摆出来。阈值、次数、四道门一个字都不进去（她不能读自己的设定）。
+test('her_stance 空着时：把她记过的话原样摆出来，不写阈值与阶段', () => {
+  const m = model({
+    beliefs: [
+      belief('以后十点半就睡', { id: 'ev_sleep', since: '2026-11-02T12:00:00.000Z' }),
+      belief('绝不再半夜刷手机', { id: 'ev_phone', since: '2026-10-26T12:00:00.000Z' }),
+    ],
+  })
+  const near = uncountedRecords(m)
+  assert.deepEqual(near.map((x) => x.id), ['ev_sleep', 'ev_phone'], '新的在前')
+  const text = renderDetail(stanceDetail(m), near)
+  assert.match(text, /还没有一条站住过的地方/)
+  assert.match(text, /你记过这几句/)
+  assert.match(text, /11-02　以后十点半就睡（ev_sleep）/)
+  assert.match(text, /10-26　绝不再半夜刷手机（ev_phone）/)
+  assert.ok(!/门|阶段|两次|三次|阈值|相似/.test(text), '不把内部判据写进回答')
+})
+
+test('her_stance 空着且一条都没记过：直说没记过', () => {
+  const m = model()
+  const text = renderDetail(stanceDetail(m), uncountedRecords(m))
+  assert.match(text, /还没把哪件事记下来过/)
+  assert.ok(!/门|阶段|两次/.test(text))
+})
+
+test('空清单只摆还站着的记录，最多五条', () => {
+  const beliefs = []
+  for (let i = 0; i < 7; i += 1) {
+    beliefs.push(belief(`第${i}句`, { id: `b${i}`, since: `2026-10-0${i + 1}T12:00:00.000Z` }))
+  }
+  beliefs.push(belief('这句撤了', { id: 'gone', status: 'refuted' }))
+  const near = uncountedRecords(model({ beliefs }))
+  assert.equal(near.length, 5)
+  assert.equal(near[0].id, 'b6', '按时间倒序取最近五条')
+  assert.ok(!near.some((x) => x.id === 'gone'), '被推翻的不再摆出来')
+})
+
+// ---- issue #158（2026-11-20，用户 m01094）：同一件事，她每次说法都不一样 ----
+// 报告人的 87 条判断没有一条能并进同一组：全是单条视频长出来的 100–200 字复盘，
+// 两两字面相似度上不去 0.45，mentions 恒 1，立场清单因此永远是空的。
+// 修法是加两条「同一件事」的判据：她自己打的 topic、以及拒绝那一句的「头一句」。
+const topiced = (since, topic, id) => belief('我不想再为一条没核实过的评论开口', { id, since, topic })
+
+test('同一件事说法差很远，但她打了同一个 topic、跨了天：并成一条（issue #158）', () => {
+  const r = buildStances(model({
+    beliefs: [
+      topiced('2026-10-01T10:00:00Z', '核实', 'b1'),
+      belief('我不会去替没查过的事撑腰', { id: 'b2', since: '2026-10-06T10:00:00Z', topic: '核实' }),
+    ],
+  }))
+  assert.equal(r.length, 1, '字面不像，但她说的是同一件事')
+  assert.equal(r[0].kind, 'never')
+  assert.deepEqual([...r[0].members].sort(), ['b1', 'b2'])
+})
+
+test('同一个 topic 但挤在同一天，不并（那是同一条判断的上下半句）', () => {
+  // 日期键按本地日历算：选 10Z / 14Z 这两个点，东八区与多伦多都落在 10-06 当天。
+  const r = buildStances(model({
+    beliefs: [
+      topiced('2026-10-06T10:00:00Z', '核实', 'b1'),
+      belief('我不会去替没查过的事撑腰', { id: 'b2', since: '2026-10-06T14:00:00Z', topic: '核实' }),
+    ],
+  }))
+  assert.equal(r.length, 0)
+})
+
+test('没有 topic 就还是只看字面：不因为「都是拒绝」就并成一条', () => {
+  const r = buildStances(model({
+    beliefs: [
+      belief('我不想再为一条没核实过的评论开口', { id: 'b1', since: '2026-10-01T10:00:00Z' }),
+      belief('我不会去替没查过的事撑腰', { id: 'b2', since: '2026-10-06T10:00:00Z' }),
+    ],
+  }))
+  assert.equal(r.length, 0)
+})
+
+test('同一件事拒绝了两次、第二次把话说长了：头一句认得出是同一件（issue #158）', () => {
+  const r = buildStances(model({
+    refusals: [
+      refusal({
+        at: '2026-10-01T10:00:00Z',
+        act: '',
+        object: '看你推给我的那些视频，一看就到半夜，眼睛疼',
+        what: '我不想看你推的那些视频。',
+        reaction: 'insist',
+      }),
+      refusal({
+        at: '2026-10-08T10:00:00Z',
+        act: '',
+        object: '看你推给我的那些视频看到凌晨三点',
+        what: '我不想看你推的视频。',
+      }),
+    ],
+  }))
+  assert.equal(r.length, 1, '整句只有 0.51，头一句 0.82')
+  assert.equal(r[0].kind, 'refused')
+  assert.equal(r[0].object, '看你推给我的那些视频，一看就到半夜，眼睛疼', '代表句取组里第一条的那件事')
 })

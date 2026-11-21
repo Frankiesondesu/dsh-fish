@@ -32,6 +32,7 @@ import { fishRoot as resolveFishRoot } from '../shared/root.mjs'
 import { dirname, join, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createPusher } from './push.mjs'
+import { createQueue } from './send-queue.mjs'
 import { batchWait } from './batch-wait.mjs'
 import { classifySegments, displayName, ensureExt } from './attachment.mjs'
 import { readAsrConfig, ensureServer, transcribe } from './asr.mjs'
@@ -913,24 +914,12 @@ async function reply(ev, text, { strict = false } = {}) {
 // 2026-11-08：/local/say 还在飞 = 她这一轮没跑完。这时后发的纯文字改走插话。
 let sayInFlight = 0
 
-// 一次只递一句：她那边是一轮一轮跑的，挤进去只会互相打断
-let queue = Promise.resolve()
-function enqueue(task) {
-  queue = queue.then(task).catch((err) => log('队列出错：', String(err?.message ?? err)))
-  return queue
-}
-
-/**
- * 同 enqueue，但**把失败抛给调用方**。
- *
- * 为什么要两套：enqueue 的 catch 是为了让队列不断，代价是把错误吞了。
- * 推送那边必须知道"到底发出去没有"——吞掉错误就等于把那句话弄丢。
- */
-function enqueueStrict(task) {
-  const run = queue.then(task)
-  queue = run.catch((err) => log('队列出错：', String(err?.message ?? err)))
-  return run
-}
+// 一次只递一句：她那边是一轮一轮跑的，挤进去只会互相打断。
+// 2026-11-15（用户选 A）：入站与推送分成两条队列——他的一条消息还在等她整轮
+// 结束时，her_say 不必排在后面（原来共用一条，今天实测被堵过 148 秒）。
+// 代价是两边可能同时往外发、在 QQ 里交错；这是用户明确接受的。
+const inbound = createQueue({ onError: (err) => log('队列出错：', String(err?.message ?? err)) })
+const push = createQueue({ onError: (err) => log('推送队列出错：', String(err?.message ?? err)) })
 
 /**
  * 合批（2026-11-02）：同一个人连着发的几条消息，合成一次递给她。
@@ -1035,7 +1024,7 @@ async function flush(p) {
   const only = files.length ? '（只发了文件）' : forwards.length ? '（只转了聊天记录）' : audios.length ? '（只发了语音）' : '（空消息）'
   log(`${who}: ${text.slice(0, 80) || only}${files.length ? ` [附件 ${files.length}]` : ''}${forwards.length ? ` [转发 ${forwards.length}]` : ''}${audios.length ? ` [语音 ${audios.length}]` : ''}${p.texts.length > 1 ? `（合批 ${p.texts.length} 句）` : ''}`)
 
-  return enqueue(async () => {
+  return inbound.enqueue(async () => {
     const t0 = Date.now()
     // 2026-11-06 用户定：不再按格式分流。图片、视频、文档一律走下面的「文件模式」——
     // 存本地、只报事实、她自己判断；不直传、不抽帧、不替她挑哪张。
@@ -1175,14 +1164,16 @@ const PUSH_STATE = join(HERE, 'push-state.json')
 /**
  * 把一条主动的话推给他的 QQ。
  *
- * 走 enqueueStrict 而不是 enqueue：一是要和她回话共用**同一条发送队列**
- * （两条消息在 QQ 里交错，读起来像她同时说两件事），二是推送必须知道成败——
- * 失败要留在 offset 前面等下一轮重试。
+ * 2026-11-15（用户选 A）：走**她自己的**推送队列，不再和他那条消息共用。
+ * 共用是为了「两条消息不在 QQ 里交错」，代价是 her_say 要排在一个等她整轮
+ * 结束的请求后面（今天实测被堵过 148 秒）。现在落账即发（最多 1.5 秒轮询），
+ * 可能和他刚发的回复交错——这是用户明确接受的代价。
+ * 仍用 strict：失败要留在 offset 前面等下一轮重试，不能假装成功。
  */
 function pushDeliver(item) {
   const ids = (cfg.ownerIds ?? []).map(String).filter(Boolean)
   if (!ids.length) return Promise.reject(new Error('ownerIds 是空的，不知道推给谁'))
-  return enqueueStrict(async () => {
+  return push.enqueueStrict(async () => {
     for (const uid of ids) {
       // 语音（2026-11-04）：item.text 这时是音频文件的绝对路径。
       // 段类型用 record —— LLBot 内部会 encodeSilk，给它 mp3 就行（实测 17:59 之前那条“叮”就是这条链路）。

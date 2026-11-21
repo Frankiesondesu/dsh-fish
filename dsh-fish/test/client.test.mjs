@@ -38,7 +38,7 @@ function fakeReact(initialState = {}) {
     const idx = cursor++
     const v = idx in state ? state[idx] : typeof init === 'function' ? init() : init
     queue.push(v)
-    return [v, () => {}]
+    return [v, update => { state[idx] = typeof update === 'function' ? update(v) : update }]
   }
   return {
     h,
@@ -101,6 +101,38 @@ test('client.js 能被 ModuleLoader 装载，且导出了 apply / inject', async
   assert.equal(typeof exports.FishSection, 'function')
 })
 
+
+test('设置页不再画会话压力图，压力入口挪到对话页（2026-11-17 用户 m02888）', async () => {
+  const react = fakeReact({})
+  const { exports } = await loadClient({ react })
+  const page = exports.FishSection()
+  const collect = (node, type) => [...(node?.type === type ? [node] : []),
+    ...(node?.children ?? []).flatMap(child => collect(child, type))]
+  assert.equal(collect(page, 'svg').find(node => node.props['aria-label'] === '用户已完成轮次与压力分'), undefined)
+})
+
+test('压力报表要用的 pressureScore 在客户端有定义（2026-11-18 点开胶囊消失）', async () => {
+  // 之前逐轮曲线调了服务端的 pressureScore，浏览器里没有这个函数 → ReferenceError
+  // → 整棵标题栏子树被卸载，胶囊跟着消失。
+  const src = await readFile(CLIENT, 'utf8')
+  assert.ok(src.includes('function pressureScore(tokens, threshold)'), '客户端要有自己的 pressureScore')
+})
+
+test('压力胶囊点得开：reload 三件套必须接住，弹层用固定定位（2026-11-17 真机点开空白、胶囊消失）', async () => {
+  // 现场事实：usePressure 返回 [data, failed, reload]，胶囊只解构了两个，
+  // 点开时压力主体拿到 undefined → ReferenceError → 整个标题栏子树被卸载，胶囊也一起没了。
+  // 这里钉住这两条：三件套要接住、弹层不能留在标题栏的 overflow 里。
+  const src = await readFile(CLIENT, 'utf8')
+  assert.ok(src.includes('const [data, failed, reload] = usePressure(sessionId, open)'), 'reload 必须从 usePressure 里接住')
+  assert.ok(src.includes('reload: reload'), '弹层主体必须把 reload 传进去')
+  const chip = src.slice(src.indexOf('function PressureChip(props) {'), src.indexOf('function pressureAdvice(data) {'))
+  assert.ok(chip.includes("h('dialog'"), '弹层要用原生 dialog：标题栏的祖先会裁剪普通定位的弹层')
+  assert.ok(chip.includes('showModal()'), '点开时要把 dialog 提到 top layer')
+  assert.ok(chip.includes('pressurePalette('), '面板颜色要按当前主题的明暗自己算，不能只读宿主变量')
+  assert.ok(chip.includes('--dsh-surface'), '面板要把一整套主题变量从根上传下去，浅色深色都能看清')
+  assert.ok(src.includes("::backdrop{background:transparent}"), '宿主的深色 backdrop 会把弹层盖住，要显式设透明')
+})
+
 test('apply 注册到 settings.section，id 与 label 都对', async () => {
   const react = fakeReact()
   const { exports } = await loadClient({ react })
@@ -110,8 +142,9 @@ test('apply 注册到 settings.section，id 与 label 都对', async () => {
     effect: (fn) => { fn(); return () => {} },
     slots: {
       inject(name, fn, label) {
-        assert.equal(name, 'settings.section')
-        assert.equal(label, 'dsh-fish: settings section')
+        // 2026-11-17：除了设置页，还注册了对话页的小胶囊与压力页签。
+        assert.ok(['settings.section', 'conversation.session.header.actions', 'conversation.view'].includes(name), name)
+        assert.ok(String(label).startsWith('dsh-fish:'), label)
         fn()
         return () => {}
       },
@@ -123,11 +156,12 @@ test('apply 注册到 settings.section，id 与 label 都对', async () => {
   }
   exports.apply(ctx)
 
-  assert.equal(registered.length, 1)
-  assert.equal(registered[0].meta.name, 'settings.section')
-  assert.equal(registered[0].meta.id, 'fish')
-  assert.equal(typeof registered[0].meta.label, 'function')
-  assert.equal(registered[0].meta.label(), '大肥鱼')
+  const fish = registered.find(item => item.meta.name === 'settings.section')
+  assert.ok(fish, '设置页仍要注册')
+  assert.equal(registered.length, 2)
+  assert.equal(fish.meta.id, 'fish')
+  assert.equal(typeof fish.meta.label, 'function')
+  assert.equal(fish.meta.label(), '大肥鱼')
 })
 
 test('组件在"还没有数据"时也能渲染，不抛错', async () => {
@@ -152,7 +186,7 @@ test('组件在"还没有数据"时也能渲染，不抛错', async () => {
   const atHomePage = src1.indexOf('const homePage')
   const atDiary = src1.indexOf("group('日记'", atHomePage)
   // 卡先定义成常量（在 homePage 之前），再在住所页里按「日记 → 小纸条 → 自检」的顺序摆进去。
-  const atNote = src1.indexOf("groupFull('她写的小纸条'")
+  const atNote = src1.indexOf("groupFull(S('她写的小纸条')")
   const atUse = src1.indexOf('        inboxCard,', atHomePage)
   const atCheck = src1.indexOf("group('本插件工作自检'")
   assert.ok(atNote > 0, '「她写的小纸条」卡要在')
@@ -584,7 +618,7 @@ test('状态卡把「认知矛盾」和「记得很牢」露出来（2026-10-24 
   // 提示语在 title 属性里，textOf 取不到，直接查源码
   const src = await readFile(CLIENT, 'utf8')
   assert.ok(src.includes('不能同时算数'), '要说清这是什么，不能只丢一个数字')
-  assert.ok(src.includes('可以直接问她'), '给她留一条出路：去问，而不是让她自己猜')
+  assert.ok(src.includes('可以直接问${SELF_SHE}'), '给她留一条出路：去问，而不是让她自己猜')
   assert.ok(!src.includes('这不是正确答案'), '界面不许替她裁决哪句对')
 })
 
@@ -872,7 +906,7 @@ test('时段控件下面补一行 24 小时制：00:00 不会被读成中午十�
   const txt = textOf(exports.FishSection()).join(' ')
   // 原生 time 控件跟随系统 12 小时制，00:00 会显示成「上午 12:00」；
   // 用户看到窗口 00:00–23:00 里凌晨五点醒来，很容易当成 bug（2026-11-06 反馈）。
-  assert.ok(txt.includes('每天几点醒'), '生长页得真的渲染出来（tab 下标漂了就改这里）')
+  assert.ok(txt.includes('她醒着的时间段'), '生长页得真的渲染出来（tab 下标漂了就改这里）')
   assert.ok(txt.includes('24 小时制：20:00 → 23:00'), '默认时段要按 24 小时写出来')
 })
 
@@ -880,12 +914,12 @@ test('时段控件下面补一行 24 小时制：00:00 不会被读成中午十�
 // 2026-11-08：issue #69 —— 数字框范围、提醒开关、历史天数
 // ---------------------------------------------------------------------------
 
-test('数字框的范围跟 settings.js 的 LIMITS 对齐：事件/问题能到 6，旁听间隔也在表里（issue #69）', async () => {
+test('数字框的范围跟 settings.js 的 LIMITS 对齐：事件能到 12，旁听间隔也在表里（issue #69）', async () => {
   const src = await readFile(CLIENT, 'utf8')
 
   // 0–5 会把用户选的「6」判成非法：保存按钮一直红着，却说不出是哪一项。
-  assert.ok(src.includes("['每天最多几条事件', eventsPerDay, 0, 6]"), '事件条数上限是 6')
-  assert.ok(src.includes("['每天最多几个问题', questionsPerDay, 0, 6]"), '问题条数上限是 6')
+  assert.ok(src.includes("['每天几张事件卡', eventsPerDay, 0, 12]"), '事件条数上限是 12（2026-11-15 与 wakesPerDay 同步）')
+  assert.ok(src.includes("['每天问题卡数', questionsPerDay, 0, 6]"), '问题条数上限是 6')
 
   // 这个框一直有（growPage 里那行），但不在 NUM_BOUNDS 里 —— 清空或越界时不会被拦。
   // 表标签跟控件同名（上游原来写「每几轮记一句」，越界报错会和控件对不上）。
@@ -908,4 +942,24 @@ test('回家/请神「等核对」看 tampered，不再看一个响应里根本�
   assert.ok(src.includes('(r?.tampered || r?.status === \'pending\')'), '出门要认 tampered')
   assert.ok(src.includes('r?.tampered'), '请神同一套判据')
   assert.ok(src.includes('histDaysRef.current'), '历史天数走 ref，load 的闭包读不到新 state')
+})
+
+
+test('对话页综合分：A/B/C 三种公式平均，缺了退回上下文占用（PR #148，2026-11-18）', async () => {
+  const src = await readFile(CLIENT, 'utf8')
+  const server = await readFile(CLIENT.replace(/client\.js$/, 'session-pressure.js'), 'utf8')
+
+  assert.ok(src.includes('function pressureScoreOf(data)'), '要给胶囊和报表一个统一的取分函数')
+  assert.ok(src.includes('const raw = data?.compositeAverage'), '优先用服务端算好的综合分')
+  assert.ok(src.includes('raw == null ? NaN : Number(raw)'), '空值不能当 0 分（Number(null) === 0，2026-11-18 用户报 0 分）')
+  assert.ok(src.includes('live == null ? NaN'), '上下文占用为空时也不能显示 0 分')
+  assert.ok(server.includes('const compositeValues = [currentDiagnostic?.scores?.A'), '服务端取 A/B/C 三项')
+  assert.ok(server.includes('compositeAverage, updatedAt: Date.now()'), '综合分要随响应返回')
+  // 胶囊和第一屏读同一个分数，否则点开前后两个数对不上
+  assert.equal(src.split('pressureScoreOf(data)').length - 1, 4, '定义 + 胶囊/建议/第一屏三处读取')
+})
+
+test('胶囊用轻量请求，不触发历史房间分析（2026-11-18，用户 m04207）', async () => {
+  const src = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.ok(src.includes("&light=1"), '胶囊请求要标 light=1')
 })

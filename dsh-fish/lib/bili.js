@@ -31,13 +31,13 @@
  */
 
 import { inflateRawSync, inflateSync, gunzipSync } from 'node:zlib'
-import { RISK, RISK_CODES, PACE, noteRisk, noteOk, fmtWait } from './bili-risk.js'
+import { RISK, RISK_CODES, PACE, noteRisk, noteOk, fmtWait, setRiskLog } from './bili-risk.js'
 import { mixinKey, signQuery, stripEm, fmtDur, normalizeCookie } from './bili-sign.js'
 import { parseDanmaku, sampleDanmaku } from './bili-danmaku.js'
 
 // 搬走的导出全部原样转出去：调用方与测试的 import 路径保持不变
 export {
-  setPacing, getPacing, resetRisk, inCooldown, cooldownLeft, memoryCooldown,
+  setPacing, getPacing, resetRisk, inCooldown, cooldownLeft, memoryCooldown, setRiskLog,
 } from './bili-risk.js'
 export { mixinKey, signQuery, unescapeHtml, stripEm, fmtDur, normalizeCookie } from './bili-sign.js'
 export { parseDanmaku, sampleDanmaku } from './bili-danmaku.js'
@@ -50,6 +50,50 @@ const API = 'https://api.bilibili.com'
 // issue #67：排队状态提到模块级。翻视频、查回复、看画面各自 new 一个 client，
 // 原来各排各的，等于没排队；现在共用一条链。
 const PACE_STATE = { lastReq: 0, chain: Promise.resolve() }
+/**
+ * 消息中心「@ 我的」一条 → 内部形状。
+ *
+ * 2026-11-19 实打 `/x/msgfeed/at` 核对过的字段（用户反馈「@ 了看不见正文、也回不了」）：
+ * - 正文在 `item.source_content`；`item.desc` 现在不给了，`item.title` 是视频标题。
+ * - `item.uri` 已经是 https 视频链接，BV 号从这里取；`item.subject_id` 是 aid。
+ * - `item.native_uri` 形如 `bilibili://video/<aid>?page=0&comment_root_id=<楼根>[&comment_secondary_id=<楼中楼>]`：
+ *   顶层评论里 @ 时只有 root，且等于 `source_id`；楼中楼里 @ 时 root 是楼根、secondary 是 `source_id`。
+ * - `item.business` 是**本地化文案**（中文「评论」），不能拿来判断类型；`item.type` 才是稳定的 `reply`。
+ *
+ * 单独抽成函数是为了能直接拿一份真实形状喂单测，不用起假服务器。
+ */
+export function mapMentionItem(it = {}) {
+  const item = it?.item ?? {}
+  const native = String(item?.native_uri ?? '').trim()
+  const q = (name) => {
+    const m = new RegExp(`[?&]${name}=(\\d+)`).exec(native)
+    return m ? Number(m[1]) : 0
+  }
+  const sourceId = Number(item?.source_id) || 0
+  const secondary = q('comment_secondary_id')
+  const uri = String(item?.uri ?? '').trim()
+  const bvid = (/\/video\/(BV[0-9A-Za-z]+)/.exec(uri) ?? [])[1] ?? ''
+  return {
+    id: String(it?.id ?? ''),
+    mid: Number(it?.user?.mid) || 0,
+    uname: String(it?.user?.nickname ?? it?.user?.uname ?? '').trim(),
+    title: String(item?.title ?? '').trim(),
+    desc: String(item?.desc ?? '').trim(),
+    sourceContent: String(item?.source_content ?? '').trim(),
+    type: String(item?.type ?? ''),
+    business: String(item?.business ?? '').trim(),
+    uri,
+    nativeUri: native,
+    bvid,
+    aid: Number(item?.subject_id) || 0,
+    // 被 @ 的那条评论：顶层评论里 @ → root == parent；楼中楼里 @ → root 是楼根、parent 是楼中楼那条。
+    rootRpid: q('comment_root_id') || (secondary ? 0 : sourceId),
+    parentRpid: secondary || sourceId,
+    hideReplyButton: item?.hide_reply_button === true,
+    atTime: Number(it?.at_time) || 0,
+  }
+}
+
 /**
  * 建一个客户端。fetch 可注入（单测不打真网）。
  */
@@ -72,6 +116,11 @@ export function createClient(opts = {}) {
   const rnd = opts.random ?? Math.random
   const timeoutMs = opts.timeoutMs ?? 12_000
   const logger = opts.log ?? (() => {})
+  // 2026-11-20（用户 m02056，A+B 日志体检）：以前 api()/apiPost() 里
+  // BAD_JSON / NETWORK / 非风控的失败码都是「静默 return」，上层只看到
+  // 「查不到」，日志里一行都没有——真机上「评论发不出去」查了半天就是卡在这。
+  // 现在这些失败各记一行；风控码本来就有专门一行，不重复。
+  const warnLog = (...a) => (typeof logger.warn === 'function' ? logger.warn : logger)(...a)
 
   let cookie = normalizeCookie(opts.cookie)
   let buvid = ''
@@ -95,9 +144,34 @@ export function createClient(opts = {}) {
     return run
   }
 
+  /**
+   * cookie 里的字段名（小写）。用来避免同一名字发两遍：
+   * 浏览器不会给同一个域名同时带两个 `buvid3`，服务端取第一个——
+   * 把匿名 buvid 排在用户 cookie 前面，登录态就被匿名设备顶掉了。
+   */
+  function cookieNames(s) {
+    const set = new Set()
+    for (const part of String(s ?? '').split(';')) {
+      const k = part.split('=')[0].trim()
+      if (k) set.add(k.toLowerCase())
+    }
+    return set
+  }
+
   function cookieHeader() {
-    const parts = []
-    if (buvid) parts.push(buvid)
+    // 2026-11-13（外部反馈 BUG-bili-sub-NO_SUB）：以前这里是
+    // `buvid3=<匿名>; buvid4=<匿名>; <用户 cookie>`，用户 cookie 里本来就带 buvid3，
+    // 于是请求里出现两个 buvid3，服务端认的是排在前面的匿名那个——登录有效，
+    // 但字幕这类"要登录才给"的接口仍按未登录处理（need_login_subtitle: true）。
+    // 现在只补用户 cookie 里没有的那几个。
+    const mine = cookieNames(cookie)
+    const anon = buvid
+      ? buvid
+          .split(';')
+          .map((p) => p.trim())
+          .filter((p) => p && !mine.has(p.split('=')[0].trim().toLowerCase()))
+      : []
+    const parts = [...anon]
     if (cookie) parts.push(cookie)
     return parts.join('; ')
   }
@@ -157,18 +231,22 @@ export function createClient(opts = {}) {
       try {
         j = JSON.parse(text)
       } catch {
+        warnLog('bili 写接口回了非 JSON', path, `HTTP ${r.status}`)
         return { ok: false, code: 'BAD_JSON', message: `非 JSON（HTTP ${r.status}）`, data: null }
       }
       if (j?.code !== 0) {
         if (RISK_CODES.has(j?.code)) {
           const ms = noteRisk('write', now())
           logger(`写操作风控 ${j?.code}，${fmtWait(ms)}后再试`)
+        } else {
+          warnLog('bili 写接口被拒', path, `code ${j?.code}`, String(j?.message ?? '').slice(0, 80))
         }
         return { ok: false, code: j?.code, message: j?.message ?? String(j?.code), data: null }
       }
       noteOk('write')
       return { ok: true, code: 0, message: 'OK', data: j?.data ?? null }
     } catch (err) {
+      warnLog('bili 写接口连不上', path, String(err?.message ?? err).slice(0, 120))
       return { ok: false, code: 'NETWORK', message: String(err?.message ?? err), data: null }
     }
   }
@@ -176,6 +254,12 @@ export function createClient(opts = {}) {
   /** 拿 buvid3/buvid4（不带它搜索容易被 -412） */
   async function ensureBuvid() {
     if (buvid) return true
+    // 用户 cookie 里已经带了完整的设备指纹，就不要再拿一份匿名的：
+    // 两份 buvid3 同时发出去，登录态会被排在前面的匿名设备顶掉（见 cookieHeader）。
+    // 2026-11-13：只带 buvid3 不够——浏览器发的是 buvid3 + buvid4，两个都缺时才补。
+    const has3 = /buvid3=/.test(cookie)
+    const has4 = /buvid4=/.test(cookie)
+    if (has3 && has4) return true
     // 拿不到就 10 分钟内别再试：普通接口每次请求前都会走到这里，失败不能让请求数翻倍
     if (buvidFailAt && now() - buvidFailAt < 10 * 60_000) return false
     try {
@@ -250,6 +334,7 @@ export function createClient(opts = {}) {
       try {
         j = JSON.parse(text)
       } catch {
+        warnLog('bili 读接口回了非 JSON', path, `HTTP ${r.status}`)
         return { ok: false, code: 'BAD_JSON', message: `非 JSON（HTTP ${r.status}）`, data: null }
       }
       const code = j?.code
@@ -267,12 +352,16 @@ export function createClient(opts = {}) {
           }
           const ms = noteRisk('read', now())
           logger(`风控代码 ${code}，${fmtWait(ms)}内不再请求`)
+        } else {
+          // 不是风控、也不是正常返回：以前这里静默 return，上层只知道「没有数据」。
+          warnLog('bili 读接口失败', path, `code ${code}`, String(j?.message ?? '').slice(0, 80))
         }
         return { ok: false, code, message: j?.message ?? String(code), data: null }
       }
       noteOk('read')
       return { ok: true, code: 0, message: 'OK', data: j?.data ?? null }
     } catch (err) {
+      warnLog('bili 读接口连不上', path, String(err?.message ?? err).slice(0, 120))
       return { ok: false, code: 'NETWORK', message: String(err?.message ?? err), data: null }
     }
   }
@@ -345,20 +434,35 @@ export function createClient(opts = {}) {
   /**
    * 评论。sort=1 按时间，sort=2 按热度。
    * 注意：oid 要传 **aid**（数字），传 bvid 会 -404「啥都木有」。
+   *
+   * sort=2 是 B 站自己的热度序，**不是赞数序**（实测赞数是 30/55/44/348…，
+   * 不单调。issue #135，2026-11-13）。调用方要按赞排就自己排，别照着顺序当赞数。
+   *
+   * 置顶评论不走 `replies`：它在 `data.top` / `data.upper.top` 里。不读的话
+   * 她看到的那组热评和网页上的不是同一组，置顶那条她永远看不见。
    */
   async function replies(aid, { sort = 2, ps = 10, pn = 1 } = {}) {
     const r = await api('/x/v2/reply', { type: 1, oid: aid, sort, ps: Math.min(20, ps), pn })
-    if (!r.ok) return { ...r, data: [] }
-    const list = (r.data?.replies ?? []).map((x) => ({
-      rpid: Number(x.rpid) || 0,
-      mid: Number(x.mid) || 0,
-      like: Number(x.like) || 0,
-      user: x.member?.uname ?? '',
-      text: String(x.content?.message ?? ''),
-      replies: Number(x.rcount) || 0,
-      ctime: Number(x.ctime) || 0,
-    }))
-    return { ...r, data: list, total: r.data?.page?.count ?? 0 }
+    if (!r.ok) return { ...r, data: [], top: [] }
+    const one = (x) => {
+      if (!x || typeof x !== 'object') return null
+      return {
+        rpid: Number(x.rpid) || 0,
+        mid: Number(x.mid) || 0,
+        like: Number(x.like) || 0,
+        user: x.member?.uname ?? '',
+        text: String(x.content?.message ?? ''),
+        replies: Number(x.rcount) || 0,
+        ctime: Number(x.ctime) || 0,
+      }
+    }
+    const list = (r.data?.replies ?? []).map(one).filter(Boolean)
+    const top = []
+    for (const t of [r.data?.top, r.data?.upper?.top]) {
+      const c = one(t)
+      if (c && c.text && !list.some((x) => x.rpid === c.rpid)) top.push({ ...c, pinned: true })
+    }
+    return { ...r, data: list, top, total: r.data?.page?.count ?? 0 }
   }
 
   /**
@@ -417,20 +521,85 @@ export function createClient(opts = {}) {
   }
 
   /**
+   * 字幕轨的偏好顺序：**人工中文 CC 最准**，其次人工英文/繁体，最后才是 AI 识别。
+   * 2026-11-14（issue #138）：原来把 `ai-zh` 排第一，人工轨永远轮不到；而 AI 轨的错字
+   * 会直接进她的引用——实测「蛋鸡存栏」被识别成「氮气存栏」、「红原鸡」成「无烟机」。
+   * 这条工具给的是可以核对的一级材料，宁可读人工 CC 的短轨，也不读错字更多的 AI 长轨。
+   */
+  const SUB_LAN_ORDER = ['zh-CN', 'zh-Hans', 'zh', 'zh-TW', 'ai-zh', 'en', 'en-US', 'ai-en', 'ai-ja', 'ja']
+
+  /**
+   * 字幕地址可能是协议相对的（`//aisubtitle.hdslb.com/...`，issue #33 的原样返回）。
+   * 以前只收 `http` 开头，这种地址会被直接跳过 → 轨道明明有、正文一条没拉到，
+   * 对外还说「这条没有字幕轨」。补成 https 再取。
+   */
+  function absSubUrl(url) {
+    const u = String(url ?? '')
+    if (u.startsWith('//')) return `https:${u}`
+    if (u.startsWith('http://')) return `https://${u.slice(7)}`
+    return u
+  }
+
+  function trackUrl(s) {
+    return absSubUrl(s?.subtitle_url || s?.subtitle_url_v2)
+  }
+
+  function pickSubTracks(subs) {
+    const rank = (s) => {
+      const i = SUB_LAN_ORDER.indexOf(String(s?.lan ?? ''))
+      return i < 0 ? SUB_LAN_ORDER.length : i
+    }
+    return subs
+      .filter((s) => trackUrl(s).startsWith('http'))
+      .sort((a, b) => rank(a) - rank(b))
+      .slice(0, 2)
+  }
+
+  /**
    * 字幕（需要登录）。P2 不依赖它，但保留：一旦用户把有效 cookie 填进来，
    * 她就能读到官方/AI 字幕，比弹幕扎实得多。
+   *
+   * 三种「没有」必须分开（2026-11-13 外部反馈 BUG-bili-sub-NO_SUB）：
+   *   NO_SUB      接口说这条视频没有字幕轨
+   *   NEED_LOGIN  接口说「要登录才给」（`need_login_subtitle: true`）——
+   *               cookie 无效、或者登录有效但这台机器的指纹/风控没被放行
+   *   SUB_FETCH   轨道地址拿到了，正文没拉下来（地址带 token，会过期）
+   * 以前三种都写成「这条没有字幕轨（或需要登录）」，用户看到只会以为自己没开字幕。
+   *
+   * referer 用视频页（浏览器播播放器就是这么发的），比固定首页更像真人。
    */
   async function subtitle(bvid, cid) {
-    const r = await api('/x/player/wbi/v2', { bvid, cid }, { signed: true })
+    const page = `https://www.bilibili.com/video/${bvid}`
+    const ask = () => api('/x/player/wbi/v2', { bvid, cid }, { signed: true, referer: page })
+    let r = await ask()
     if (!r.ok) return { ...r, data: [] }
-    const subs = r.data?.subtitle?.subtitles ?? []
-    if (!subs.length) return { ok: false, code: 'NO_SUB', message: '这条没有字幕轨（或需要登录）', data: [] }
+    let box = r.data?.subtitle ?? {}
+    let subs = Array.isArray(box.subtitles) ? box.subtitles : []
+    // 轨道空的时候重问一次（2026-11-14 issue #138）：外部反馈实测同一接口约 1/4 概率
+    // 偶发返回空数组；另外「带凭据、接口却说 need_login_subtitle」也走这里——换一把
+    // wbi 钥匙（签名跟钥匙绑，旧钥匙是这条路上唯一可能"看起来不对"的东西）。
+    // 手里没凭据就不重问：匿名重问多少次都是空，只是白花一次请求。
+    if (!subs.length && cookie) {
+      logger(`字幕：轨道 0，换钥匙重问一次（${bvid} / ${cid}，need_login=${r.data?.need_login_subtitle === true}）`)
+      if (await ensureMk(true)) {
+        r = await ask()
+        if (!r.ok) return { ...r, data: [] }
+        box = r.data?.subtitle ?? {}
+        subs = Array.isArray(box.subtitles) ? box.subtitles : []
+      }
+    }
+    if (!subs.length) {
+      const needLogin = r.data?.need_login_subtitle === true
+      logger(`字幕：轨道 0，need_login_subtitle=${needLogin}（${bvid} / ${cid}，lan=${String(box.lan ?? '')}）`)
+      return needLogin
+        ? { ok: false, code: 'NEED_LOGIN', message: 'B站要登录才给这条的字幕轨', data: [] }
+        : { ok: false, code: 'NO_SUB', message: '这条没有字幕轨', data: [] }
+    }
     const out = []
-    for (const s of subs.slice(0, 2)) {
-      const url = String(s.subtitle_url ?? '')
-      if (!url.startsWith('http')) continue
+    for (const s of pickSubTracks(subs)) {
+      const url = trackUrl(s)
       try {
-        const rr = await throttle(() => raw(url))
+        const rr = await throttle(() => raw(url, { referer: page }))
         const j = await rr.json()
         for (const line of j?.body ?? []) {
           out.push({ t: Number(line.from) || 0, text: String(line.content ?? '').trim() })
@@ -442,7 +611,7 @@ export function createClient(opts = {}) {
     }
     return out.length
       ? { ok: true, code: 0, message: 'OK', data: out }
-      : { ok: false, code: 'NO_SUB', message: '字幕拉取失败', data: [] }
+      : { ok: false, code: 'SUB_FETCH', message: `${subs.length} 条字幕轨的正文都没拉下来`, data: [] }
   }
 
   /** 是否登录（只用于观测台显示"能不能读字幕"，不参与 persona） */
@@ -513,19 +682,7 @@ export function createClient(opts = {}) {
       code: 0,
       message: 'OK',
       data: {
-        items: items.map((it) => {
-          const item = it?.item ?? {}
-          return {
-            id: String(it?.id ?? ''),
-            mid: Number(it?.user?.mid) || 0,
-            uname: String(it?.user?.nickname ?? it?.user?.uname ?? '').trim(),
-            title: String(item?.title ?? '').trim(),
-            desc: String(item?.desc ?? '').trim(),
-            type: String(item?.type ?? ''),
-            uri: String(item?.uri ?? '').trim(),
-            atTime: Number(it?.at_time) || 0,
-          }
-        }).filter((m) => m.id && m.mid),
+        items: items.map(mapMentionItem).filter((m) => m.id && m.mid),
       },
     }
   }
@@ -540,8 +697,10 @@ export function createClient(opts = {}) {
   /**
    * 取播放地址。**只用来抽几帧看画面**，不下载整段视频。
    * fnval=16 → DASH（视频轨与音频轨分开），我们只要视频轨，音频一点都不要。
-   * 返回的 url 带有效期（约两小时），并且需要 Referer + UA + cookie 才拉得动——
-   * 这三样由调用方（video.js）拼进 ffmpeg 的 -headers。
+   * 返回的 url 带有效期（约两小时），拉的时候要带 Referer + UA。
+   * **不要带 cookie**（2026-11-16）：ffmpeg 的 -headers 会原样发给这个 url 指向的主机，
+   * 而它可能是第三方 CDN、证书又不校验，整串登录态塞进去等于送人；实测只带 Referer + UA 就够。
+   * 这两样由调用方（video.js 的 headersFor）拼进 ffmpeg 的 -headers。
    */
   async function playurl(bvid, cid, o = {}) {
     if (!bvid || !cid) return { ok: false, code: 'BAD_ARG', message: '缺 bvid 或 cid', data: null }

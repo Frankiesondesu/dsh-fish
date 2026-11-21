@@ -17,6 +17,7 @@
  * 请神结束 / 回家结算这两条主流程。
  */
 import { readJson, writeAtomic, mutateJson } from './store.js'
+import { clipText } from './clip.js'
 import { join } from 'node:path'
 
 /** 排队文件放在她屋子根下（与 home.json 同级，重启不丢）。 */
@@ -91,8 +92,11 @@ export function appendNote(agent, text, { now = Date.now() } = {}) {
       {
         id: noteId(now),
         role: 'user',
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: body.slice(0, 800) }],
+        // 2026-11-14（issue #136）：kind 必须留 'user'——前端只有它画成用户气泡，
+        // 换成别的 kind 会折叠成回合触发条，@ 正文默认看不见。来源另用插件自己的
+        // 标记 `fish:'note'`，由 turns.js 的 classifyMessage 认出来（不算他来过）。
+        source: { kind: 'user', fish: 'note' },
+        content: [{ type: 'text', text: clipText(body, 800, '') }],
       },
       { surfaceOp: 'append' },
     )
@@ -139,7 +143,7 @@ export async function queueNote(root, text, { sessionId = '' } = {}) {
       const list = await readNotes(file)
       // 带上目标会话（2026-10-30）：出门结束的交接句属于外面那条会话，
       // 不带 sessionId 的话会被投到家里那条会话里，成了莫名其妙的噪音。
-      list.push({ at: new Date().toISOString(), text: body.slice(0, 800), ...(sessionId ? { sessionId: String(sessionId) } : {}) })
+      list.push({ at: new Date().toISOString(), text: clipText(body, 800, ''), ...(sessionId ? { sessionId: String(sessionId) } : {}) })
       const notes = list.slice(-NOTES_MAX)
       await writeNotes(file, notes)
       return { ok: true, queued: notes.length }
@@ -168,18 +172,22 @@ export async function takeNotes(root) {
  * 只把 append 成功的那几句去掉再写回。没投进去的原样留着，下次再试；
  * 两条会话同时起来时一个一个来，后一个读到的是前一个写回之后的文件。
  * 最坏的情况从「丢一句」变成「写回之前进程没了（或写回失败），下次重投一句」。
- * @returns {Promise<{ok:boolean, delivered:number}>}
+ * @returns {Promise<{ok:boolean, delivered:number, stuck:number}>}
+ *   `stuck` 是「本来该投给这条会话、却没投进去」的句数（2026-11-20，用户 m03134 第 12 轮）：
+ *   以前这里只有 `delivered`，调用方分不清「队列本来就空」和「该投的没投进去」，
+ *   于是一律 `.catch(() => {})` 吞掉，日志里看不出递话失败过。
  */
 export async function deliverQueued(agent, root, { home = false } = {}) {
   const file = notesPath(root)
   return mutateJson(file, async () => {
     let all = []
     try { all = await readNotes(file) } catch { all = [] }
-    if (!all.length) return { ok: true, delivered: 0 }
+    if (!all.length) return { ok: true, delivered: 0, stuck: 0 }
     const sid = String(agent?.session?.header?.id ?? agent?.session?.id ?? '').replace(/^session-/, '')
     const same = (a) => Boolean(sid) && String(a ?? '').replace(/^session-/, '') === sid
     const keep = []
     let delivered = 0
+    let stuck = 0
     for (const n of all) {
       // 空白的投不出去，留着只占位置（和以前取走时滤掉一样）。
       if (!hasText(n)) continue
@@ -187,9 +195,12 @@ export async function deliverQueued(agent, root, { home = false } = {}) {
       // 只投给家里的会话——它讲的是家里的事，投到外面那条会话里就成了错位的噪音。
       const hit = n?.sessionId ? same(n.sessionId) : home
       if (hit && appendNote(agent, n.text).ok) delivered += 1
-      else keep.push(n)
+      else {
+        if (hit) stuck += 1
+        keep.push(n)
+      }
     }
     if (keep.length !== all.length) await writeNotes(file, keep).catch(() => null)
-    return { ok: true, delivered }
+    return { ok: true, delivered, stuck }
   })
 }

@@ -18,7 +18,9 @@ const OBSERVE = join(HERE, '..', 'lib', 'observe.js')
 
 test('数字框：打字超范围后离开输入框会收敛回上下限', async () => {
   const src = await readFile(CLIENT, 'utf8')
-  assert.ok(src.includes("onBlur: (e) => o.onChange(clamp(e.target.value))"), '要有一个 onBlur 收敛')
+  // 2026-11-15：收敛时还要把「你填的数超出范围、已按 X 算」说出来，所以 onBlur 成了多行函数。
+  assert.ok(src.includes('const fixed = clamp(raw)'), '要有一个 onBlur 收敛')
+  assert.ok(src.includes('原来那个数没有保存'), '收敛时要告诉用户原数没存进去')
   assert.ok(src.includes('Number.isFinite(v) ? v : o.min'), '清空/非数字要落到下限，不能显示 NaN')
 })
 
@@ -69,11 +71,11 @@ test('关于卡：GitHub 商标小图 + 「GitHub」文字（2026-10-25 用户�
   assert.ok(src.includes("viewBox: '0 0 16 16'"), '商标用官方 16×16 视框')
   // 图标必须内联、不引外链：设置页不该为一个图标等网络，也不该一打开就往外发请求。
   assert.ok(!/src:\s*['"]https?:/.test(src), '图标不能是远程图片')
-  assert.ok(!src.includes('github.com/ssamurias/dsh-fish/logo'), '不要引远程 logo')
+  assert.ok(!src.includes('github.com/mochi-fish/dsh-fish/logo'), '不要引远程 logo')
   // 文字必须恰好是 GitHub（大小写按用户说的）
   assert.ok(/ghMark,\s*'GitHub'/.test(src), '图标后面要跟「GitHub」这几个字')
   // 链接指向仓库，新窗口打开且带 noopener
-  assert.ok(src.includes('https://github.com/ssamurias/dsh-fish'), '要指向仓库地址')
+  assert.ok(src.includes('https://github.com/mochi-fish/dsh-fish'), '要指向仓库地址')
   assert.ok(src.includes("rel: 'noopener noreferrer'"), '外链必须带 noopener')
 })
 
@@ -128,8 +130,10 @@ test('反馈页：开发者 QQ + 群二维码都自带，不引外链（2026-10-
   // 二维码必须走插件自己的 /media 路由。群图挂在第三方图床上，图挂了这页就没用了。
   assert.ok(src.includes("src: `${API}/media/feedback-qr.jpg`"), '二维码要走 /media 路由')
   assert.ok(src.includes('1264518494'), '开发者 QQ 号要在页面上')
-  // 2026-11-02：1 群满了，换成新建的 2 群（781084960）。
-  assert.ok(src.includes('781084960'), '群号要在页面上（二维码扫不出来时的兜底）')
+  // 2026-11-17：换到 3 群。这个群没开「搜群号进群」，页面上就不能再写群号
+  // （写了等于让人去搜一个搜不到的东西），只能提示扫码。
+  assert.ok(!src.includes('781084960'), '页面上不许再写旧的 2 群群号')
+  assert.ok(src.includes('只能扫码进群'), '要说明这个群只能扫码')
   assert.ok(!/feedback-qr[^`'"]*https?:\/\//.test(src), '二维码不许改成外链')
   // 页签必须真的挂进渲染树，否则源码里有、界面上点不到。
   assert.ok(/showTab\('feedback'\) \? feedbackPage : null/.test(src), '反馈页要挂进渲染树')

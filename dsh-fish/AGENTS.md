@@ -22,6 +22,7 @@
 - 人格只能**通过事件长出来**。任何让用户直接写「你是一个温柔的…」的入口，等于把产品变回角色扮演，直接违反本项目的立项前提。
 - 判断标准很简单：如果加了之后用户能**直接指定**她是什么样的人，就是错的。
 - **但「怎么称呼用户」不是人格开关（0.9.9 起，issue #127）**：`owner.pronoun`（`他` / `她` / `TA`，默认 `他`）与 `ask_pronoun` 工具只换「给她看的文本里指你的那个字」，不换性格、不影响她怎么说话、不动界面文案。它进 `/config` 白名单、用户能改，都不算违反本节。
+- **同理，「旁观者怎么称她」也不是人格开关（1.0.1 起，issue #139）**：`self.pronoun`（`他` / `她` / `祂`，默认 `她`）只换设置页/状态卡/报告/自检这类**旁观者视角固定文案**里的那个字，不写进她的身份提示词、不改她说过的话/日记/事件流、不动产品名「大肥鱼」和数据文件名、设置页不放控件。它同样只进 `/config` 白名单，用户自己改配置才会生效。
 
 **唯一例外：导入别人养过的那一位（0.5.3）**。用户 m03170 明确要「尊重别人的想法」——对方已经在别处养出了样子，接过来是**继承一份既成事实**，不是由用户在这里凭空指定性格。这条通道的三条边界，越界就等于变回角色扮演：
 
@@ -71,7 +72,7 @@
 node --test
 ```
 
-当前基线 **2480 个**，独立进程跑 `node --test` 应全绿。任何一条红都不许提交——包括看起来"不是我弄的"那条。
+当前基线 **3093 个**，独立进程跑 `node --test` 应全绿。任何一条红都不许提交——包括看起来"不是我弄的"那条。
 
 按环境挑跑法：
 
@@ -83,6 +84,10 @@ node --test
 - **`test/media.test.mjs` 的 `detectFfmpeg` 依赖 spawn**，在禁 spawn 的环境里会红（`spawnSync ... EPERM`）。这是环境限制，不是代码问题——但**不许**为了让它变绿而删掉那条断言。
 
 CI 也跑同一套（`.github/workflows/test.yml`，Node 20 / 22 / 24 各跑一遍）。
+
+**动人格段之后，先看 `test/persona-golden.test.mjs`。** 它把 `persona.assemble()` 的产出在 14 个固定场景（刚醒、有称呼、三条判断、被打脸、想不起来、两面并排、有疤、六天没出现、换成「她」、开了八股锚、第四阶段、换过房、紧预算、带任务）下存成快照，跑测试会逐字比对。这里红**不一定**是错——但一定要停下看清「她对自己的说法被换成了什么」再决定。确认这次就是要改，`$env:UPDATE_GOLDEN='1'; node --test test/persona-golden.test.mjs` 重生成，然后 review 一遍 diff 再提交；**不许为了让快照变绿去改断言**。
+
+## 6.9 会话压力取数：胶囊带 `light=1` 只算当前房间；`composite=1`（弹层）才算历史。历史对照的样本来自别的房间，不能要求胶囊也付这份成本。
 
 ## 7. 桥接不内置，靠 HTTP 投递 + 白名单放行
 
@@ -129,6 +134,10 @@ POST /dsh-fish/say
 
 **群房会轮换。** 默认一间群房用满 **7 天**换新的（`config.rooms.groupRotateDays`，`0` = 不换）：旧房改名成「… YYYY-MM-DD 之前」留在侧栏，新房从当天重新算天数。200 条上下文对热闹的群不够用，所以按天而不是按轮数。
 
+**`channel` 的名字要稳定。** 同一个群、同一个人每次都传同一个名字（`qq-group:<群号>`、`qq:dm:<QQ号>` 这种），**别带消息 id、时间戳、序号**——名字变了就是另一间房，插件会老老实实再建一间。插件把名字截到 **120 字**（`lib/channels.js` 的 `KEY_MAX`）；如果桥把一整段 JSON 当名字，两条只在 120 字之后不同的渠道会被并成同一间。
+
+**同时挂很多群时。** `channels.json` 最多记 **200 间房**（`CHANNELS_MAX`），并且**只回收闲置超过 30 天的记录**——平时不按说话多少砍人。真的超过 200 条时按「最久没说话」丢掉旧的，那个群下次说话就会重新建一间房、多发一次唤醒。群特别多时，把不常看的群并进书房（`room: 'house'`）比调这个上限有效。
+
 
 启动前可以先探一句：
 
@@ -139,6 +148,29 @@ GET /dsh-fish/whoami
 
 `writable: false` 表示这个数据目录已被另一个插件实例占着——桥看到就该停手，不要再起进程。`root` 用来判断"是不是同一个家"。
 
+**⚠️ 外部进程直接打 `/dsh-fish/*` 会被挡（2026-11-19 实测确认）。**上面那个口子挂在宿主的 webServer 上，每条路由都过 `connection.requestRejection()`：
+
+- 它第一关看 Host 头（回环地址或 App 登记的地址才放行）；
+- 第二关要一枚**用本次启动的 secret 签名**的 cookie。那枚 cookie 是桌面端进程内 `GET /connect?token=<launchToken>` 换出来、只贴在自己窗口请求上的（`app.asar` 的 `lib/main.js` 里 `set-cookie` 之后 `headers.set("cookie", …)`），launchToken 是进程级随机值，**外部进程拿不到**；
+- 所以一个不在 App 里跑的桥，每个请求都是 **401**（1.0.5 及更早的插件把它错写成 403 + `forbidden`，看起来像"被禁"，其实只是"没认出来"）。
+
+外部桥有两条路，**推荐第二条**：
+
+**(a) 打开插件自带的本机投递口（推荐）。** 把 `config.bridge.port` 设成一个端口（`0` = 关，**默认就是关**），插件会在 `127.0.0.1:<port>` 上另起一个小服务，把同一份 `/say`、`/whoami` 挂上去，**不经过宿主的任何一条路由**：
+
+```
+GET  http://127.0.0.1:<port>/whoami   → 同上的字段，另加 bridge（现取的投递口地址，没开是空串）
+POST http://127.0.0.1:<port>/say      → 字段与 POST /dsh-fish/say 完全一样
+```
+
+它自己守四条边：绑 `127.0.0.1`（外网连不进来）、**校验 Host 头**（挡 DNS rebinding）、**只认本机程序、不认浏览器**（带 `Origin` 头的一律 403，`Sec-Fetch-Site` 是 `cross-site`/`same-site` 也拒；写入类请求必须 `content-type: application/json`，不让 `text/plain` 那种「简单请求」连预检都省掉——不加这几条，任何网页都能直接 fetch 到这个端口，以他的名义跟她说话）、只有那两条路（其余 404）。**没有认证**：够得着这个端口的本机程序照样能说话，所以默认关着，谁接桥谁自己开。
+
+开了之后在设置页「上网」那一页最上面能看到当前地址（`GET http://127.0.0.1:<port>/whoami` 也回 `bridge` 字段），改端口存完就生效，不用重启。
+
+**(b) 自己带 cookie 打宿主端口。** 读 `~/.dsh/.credentials.yaml` 里 `client-connection/browser-session` 的 `payload.secret`，按 `base64url(sha256(authority))` 拼出 cookie 名 `dsh-auth-<...>`，值是 `v1.<base64url(payload)>.<base64url(hmac-sha256(secret, body))>`，`payload` 形如 `{version:1, authority:'127.0.0.1:<port>', issuedAt, expiresAt}`。这条路实测能通（2026-11-19 验过），但它依赖宿主的密钥布局，宿主换个存法就断——**能跑，但别推荐**。
+
+不管走哪条：**不要用浏览器直接打开 `http://127.0.0.1:<App 端口>/dsh-fish`**，那里永远是 401/403，跟插件本身好不好没有关系。
+
 **桥那边怎么实现是桥的事**；我们这边只保证上面这几个字段能收、能落到正确的地方。
 
 ### 7.2 五个配套约定（改桥之后的正确性全押在这五条上）
@@ -147,7 +179,7 @@ GET /dsh-fish/whoami
 2. **外客不动生命体征**。`seen:`、`bumpTurns`、会话轮换只由 desk/private 且非 `guest` 触发；群聊与群友私聊一条都不写。否则群里一天几百句，冷落检测永远不会触发——他一周没露面，面板还显示"今天聊过"。`heard` 分两种：私聊/书房那条算「他来过」，群聊那条（`scene:'group'`）**不算**——`lib/schema.js` 的 `isContactEvent` 已经把群聊的 `heard` 排除掉了（2026-11-08）。**「他来过」也只认她自己的房间**（2026-11-11）：客户端亲手打的字（`source.kind:'user'` 且带 `clientTimeZone`）只有落在她住的那条会话、或 `channels.json` 里登记过的房间才写 `seen:`；本机别的 DSH 会话里他跟其他 agent 说话，不再清零冷落钟（用户报「好几天没回她还不算冷落」就是这条）。桥注入的消息（`kind` 不是 `user`、或没有 `clientTimeZone`）照旧算——QQ 私聊那条路不能断（issue #18）。
 3. **外来场次必须带说话人前缀**。`lib/say.js` 对 `group` 与 `guest` 都用 `speaker` 拼 `某某在群里说：…` / `某某说：…`。不拼的话，群里三个人的话在她看来跟一个人连说三句一模一样，她会把三个人的观点拼成一个"他"。外来文本统一过 `lib/guard.js` 的 `sanitizeForeign`。
 4. **桥不要用宿主的 `source.form`**。`snapshot`、`notice`、`catalog`、`instructions`、`recall` 是宿主前端的保留词表，`classifyMessage` 见到就当上下文，不算人（`MACHINE_FORMS`）。转述人说的话，要么不带 `form`，要么用 `relay`。
-5. **走宿主 prompt 的桥，`rpcId` 就是记号**。`sessionController.prompt()` 把 `kind` 写死成 `user`，把调用方的 `requestId` 写进 `source.rpcId`，桥传不进自己的 `source`；`clientTimeZone` 是可选字段，忘了不会报错。2026-11-08 起 `classifyMessage` 把「带 rpcId 的 user 消息」也认作人：我们自己的 prompt 用 `PLUGIN_RPC` 前缀先挡掉，`lib/possess.js` / `lib/sessionnote.js` 的 append 没有 rpcId，仍留 unknown。桥仍应带 `clientTimeZone`——`dsh-time-context` 只认「kind user + rpcId + 时区」三者齐全的 source。正文末尾的 `[渠道：…]` / `[Channel: …]` 独立段落只影响记账（`lib/turns.js` 的 `stripChannelNote` 会裁掉），会话原文不动；只有提示的那条不算他来过。
+5. **走宿主 prompt 的桥，`rpcId` 就是记号**。`sessionController.prompt()` 把 `kind` 写死成 `user`，把调用方的 `requestId` 写进 `source.rpcId`，桥传不进自己的 `source`；`clientTimeZone` 是可选字段，忘了不会报错。2026-11-08 起 `classifyMessage` 把「带 rpcId 的 user 消息」也认作人：我们自己的 prompt 用 `PLUGIN_RPC` 前缀先挡掉，`lib/possess.js` 的交接句没有 rpcId，仍留 unknown；`lib/sessionnote.js` 的便条卡片用 `source.fish:'note'` 标出来，归 plugin（1.0.2 起，issue #136）。桥仍应带 `clientTimeZone`——`dsh-time-context` 只认「kind user + rpcId + 时区」三者齐全的 source。正文末尾的 `[渠道：…]` / `[Channel: …]` 独立段落只影响记账（`lib/turns.js` 的 `stripChannelNote` 会裁掉），会话原文不动；只有提示的那条不算他来过。
 6. **走 `prompt()` 的桥，发之前先登记这一轮是什么**（2026-11-09，issue #96）。上一条的「带 rpcId 就算人」把群聊、群友私聊、桥自己的定时提醒也一起算成了他本人：涨轮数、换会话、写 `seen:`、记「他说」、撤掉叫醒。桥在调 `sessionController.prompt()` 之前发一条即可：
 
    ```js
@@ -246,7 +278,7 @@ qq_send_message, qq_get_unread_messages, qq_reply
 落地链路：`lib/contract.js` 的 `coerceMaterial()` → `lib/sources.js` 的 `sourceMaterial()`（内置来源优先，设置里同名覆盖不了 B 站的分级）→ `renderMaterialText()` 渲染（只标「谁写的」，不给她看等级数字）→ 记账 `meta mat:<source>:<key>` → `her_recall` 翻得到，`quote_one`、判断冲突、八股统计可用。
 
 - **得到什么**：她以后能翻到这句话（60 天内、最多 30 条），能引原句，能进八股统计。
-- **得不到什么**：不占身份文档 2400 字预算、不进 beliefs/stance、不算成长。契约管**质量**不管**频率**——它保证拿到的东西可核对，管不了她会不会去调。
+- **得不到什么**：不占身份文档 2800 字预算、不进 beliefs/stance、不算成长。契约管**质量**不管**频率**——它保证拿到的东西可核对，管不了她会不会去调。
 - **明确不做**：不开通用 `read_source` 入口。每个来源的清洗规则不同，通用口只能保证「进得来」、保证不了「好进」。没按契约返回的第三方内容，就当普通工具结果。
 
 参考：`docs/素材契约.md`（给第三方看的完整说明）、`lib/contract.js`（实现）、`test/contract.test.mjs`（14 条）。
@@ -286,7 +318,7 @@ qq_send_message, qq_get_unread_messages, qq_reply
 - [ ] 没有新增人格设置入口
 - [ ] 新输入口都过了 `lib/guard.js`
 - [ ] 加 / 改名 / 删了工具，`test/toolmap.test.mjs` 的 `MAP`（或 `lib/toolreg.js` 的 `SCENE_TOOLS`）跟着改了（见 §8）
-- [ ] `node --test` 2480 全绿
+- [ ] `node --test` 3093 全绿
 - [ ] 界面文案没有「他」「四道门」「三道门」；给她看的文本里指主人的字写的是 `{T}` 而不是写死「他」（见 §4）
 - [ ] 改了 `EVENT_SCHEMA_VERSION` 的话，`CHANGELOG.md` 里写了迁移说明
 - [ ] 没动包名；真要动，先看下面「包名与装法」那节

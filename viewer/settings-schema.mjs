@@ -24,31 +24,74 @@ import { join } from 'node:path'
  *   window 两个 HH:MM
  *   list   逗号分隔的字符串数组
  *   text   单行文本
+ *   select 下拉（options: [[值, 显示名], ...]）
  * danger=true 的项，改了会明显改变她的世界，前端会多问一句。
  */
 
+/**
+ * edge-tts 的中文音色候选（2026-11-18 从微软服务实测拉取）。
+ * 下拉的真源放这里，plugin 侧只校验 voice 的 ID 形态、不存名单——
+ * 所以上新音色只改这一处。值必须匹配 lib/voice.js 的 validVoice 形态。
+ */
+export const TTS_VOICES = [
+  ['zh-CN-YunxiNeural', '云希 · 男（现在的声音）'],
+  ['zh-CN-YunjianNeural', '云健 · 男'],
+  ['zh-CN-YunyangNeural', '云扬 · 男'],
+  ['zh-CN-YunxiaNeural', '云夏 · 男'],
+  ['zh-CN-XiaoxiaoNeural', '晓晓 · 女'],
+  ['zh-CN-XiaoyiNeural', '晓伊 · 女'],
+  ['zh-CN-liaoning-XiaobeiNeural', '晓北 · 女（东北话）'],
+  ['zh-CN-shaanxi-XiaoniNeural', '晓妮 · 女（陕西话）'],
+]
+
 export const SETTINGS = [
   { group: '成长节奏', key: 'growthDays', label: '成长天数', kind: 'num', min: 7, max: 180, step: 1, hint: '走完四个阶段用多少天' },
-  { group: '成长节奏', key: 'wakesPerDay', label: '每天醒来几次', kind: 'num', min: 0, max: 4, step: 1, hint: '0 = 只在你找她的时候才在' },
+  { group: '成长节奏', key: 'wakesPerDay', label: '每天醒来几次', kind: 'num', min: 0, max: 12, step: 1, hint: '0 = 只在你找她的时候才在' },
   { group: '成长节奏', key: 'window', label: '她醒着的时间', kind: 'window', hint: '之外不叫她、不主动说话' },
 
-  { group: '每日配额', key: 'daily.events', label: '每天推几条成长事件', kind: 'num', min: 0, max: 6, step: 1 },
+  { group: '每日配额', key: 'daily.events', label: '每天推几条成长事件', kind: 'num', min: 0, max: 12, step: 1 },
   { group: '每日配额', key: 'daily.questions', label: '其中她向你提问几条', kind: 'num', min: 0, max: 6, step: 1, hint: '防退化成问答机器' },
+  { group: '每日配额', key: 'daily.quietMin', label: '对话热窗（分钟）', kind: 'num', min: 0, max: 60, step: 1, hint: '1.0.1（用户 m00829）：他刚说完话的这几分钟里不自己叫醒她——话没说完就插一轮，两边都堵。0 = 不拦' },
 
   { group: '外面', key: 'world.city', label: '你在的城市', kind: 'text', hint: 'her_world 查天气用的坐标——是**你这台机器**在的城市，她住在文件里，没有地理位置。中文城市名（比如「杭州」）；空 = 查不了天气，date 不受影响' },
 
   { group: '她主动说话', key: 'proactive.enabled', label: '开着', kind: 'bool', hint: '关掉她就只在被叫醒时才能开口' },
-  { group: '她主动说话', key: 'proactive.maxPerDay', label: '一天最多开几次空手回合', kind: 'num', min: 0, max: 20, step: 1, hint: '只管「自己攒劲儿开一轮」的次数；her_say 发消息不受这个数管（2026-11-07 起没有闸）' },
+  { group: '她主动说话', key: 'proactive.maxPerDay', label: '一天最多开几次空手回合', kind: 'num', min: 0, max: 12, step: 1, hint: '只管「自己攒劲儿开一轮」的次数；her_say 发消息不受这个数管（2026-11-07 起没有闸）' },
   { group: '她主动说话', key: 'proactive.minIdleHours', label: '多久没人说话才够格', kind: 'num', min: 1, max: 24, step: 0.5, hint: '小时。上游 issue #69 把下限钉在 1：写 0 等于「永远够格」，会把安静判定整个关掉' },
   { group: '她主动说话', key: 'proactive.cooldownHours', label: '两次之间至少隔多久', kind: 'num', min: 0, max: 48, step: 0.5, hint: '小时' },
   { group: '她主动说话', key: 'proactive.rollsPerHour', label: '每小时最多查几次', kind: 'num', min: 1, max: 12, step: 1, hint: '只决定多叫她几次，说不说仍由她（0.9.6 起不掷骰：开口由攒劲儿决定，概率三键已退役）' },
   { group: '她主动说话', key: 'proactive.sendTools', label: '靠哪些工具算开口', kind: 'list', hint: '0.9.1（PR #44）。2026-11-07 统一后正文永远不会发到 QQ，只有 her_say 会发；这个名单决定调成功哪些工具才算「她开了口」。逗号分隔，留空 = 只认 her_say' },
   { group: '她主动说话', key: 'proactive.foldSilent', label: '没开口就把这轮折掉', kind: 'bool', hint: '0.9.1：静默回合在模型看到的历史里折成一行，人类对话记录不动' },
   { group: '她主动说话', key: 'proactive.idleCountsSeen', label: '「他来过」打断安静', kind: 'bool', hint: '0.9.1：seen: 也计入空闲判定' },
+  { group: '她主动说话', key: 'proactive.allowDoing', label: '动手回合', kind: 'bool', hint: '1.0.2（用户 m01237）：空手回合里多一个「自己动手做一件」的出口，做出来的东西用 her_make 留在家里。默认关；不新增定时器、不占开口额度' },
+  { group: '她主动说话', key: 'proactive.interestGate', label: '兴趣门', kind: 'bool', hint: '1.0.4（用户 m04366）：同一件事反复出现、七天没因它起过，劲儿到 0.9 时可以为它单独起一轮；一天最多一次（consumePerDay）。默认关' },
+  { group: '她主动说话', key: 'proactive.consumePerDay', label: '兴趣门一天最多起几次', kind: 'num', min: 0, max: 12, step: 1 },
+  { group: '她主动说话', key: 'proactive.itemCooldownDays', label: '同一件事的兴趣冷却', kind: 'num', min: 0, max: 60, step: 1, hint: '天；起过一轮之后，几天内不为同一件再起' },
+  { group: '她主动说话', key: 'proactive.bingeLimit', label: '连续几天后歇一歇', kind: 'num', min: 0, max: 60, step: 1, hint: '同一件事连续起了这么多轮，就进入休息期（防钻牛角尖）' },
+  { group: '她主动说话', key: 'proactive.bingeRestDays', label: '休息几天', kind: 'num', min: 0, max: 60, step: 1, hint: '天' },
 
   { group: '她自己的三件事', key: 'drive.enabled', label: '主动性（攒劲儿）', kind: 'bool', hint: '0.9.0 起：关掉她不会自己攒劲儿开一轮，日程唤醒与手动叫醒照样能用' },
   { group: '她自己的三件事', key: 'interest.enabled', label: '兴趣（摆到桌上的那几行）', kind: 'bool' },
   { group: '她自己的三件事', key: 'dream.enabled', label: '梦', kind: 'bool', hint: '关掉只是「以后不再记」，已经记的一条不删' },
+
+  // 她的声音（2026-11-18，用户要自己调 TTS）：这是「平时的样子」，
+  // 她每句仍可在 her_voice 调用里传 rate/pitch 临时覆盖（fork.55）。
+  { group: '她的声音', key: 'tts.voice', label: '音色', kind: 'select', options: TTS_VOICES, hint: 'edge-tts 的中文音色，从微软服务实测的候选。云希是 11-04 她听十条挑的；换的是嗓子，不是换一个人' },
+  { group: '她的声音', key: 'tts.rate', label: '平时语速', kind: 'num', min: -50, max: 50, step: 1, hint: '百分比，负数慢、正数快；0 = 原速。她每句还能自己临时调' },
+  { group: '她的声音', key: 'tts.pitch', label: '平时音高', kind: 'num', min: -20, max: 20, step: 1, hint: 'Hz，负数低、正数高；0 = 原调。她每句还能自己临时调' },
+  { group: '她的声音', key: 'tts.volume', label: '音量', kind: 'num', min: 0, max: 100, step: 1, hint: '百分比，100 = 原音量' },
+
+  // 她的手（2026-11-20，用户「执行」）：操作备用手机的屏幕（lib/device.js）。
+  // 安全闸是双名单：硬禁区写在 device.js 里（设置改不动），操作区是这里的 allowApps。
+  { group: '她的手', key: 'device.enabled', label: '允许操作手机屏幕', kind: 'bool', danger: true, hint: '默认关。这是唯一能碰到物理设备的工具：走 adb 结构化动作（截图/点/滑/打字/开名单里的 app），不给裸 shell，root 不在她的路径里' },
+  { group: '她的手', key: 'device.allowApps', label: '操作区名单', kind: 'list', hint: '包名，逗号分隔。只有前台或目标在名单里才动手；建议从 tv.danmaku.bili（B 站）起步。名单外她会 ask_owner 来问你' },
+  { group: '她的手', key: 'device.denyApps', label: '追加禁区', kind: 'list', hint: '包名，逗号分隔。与硬禁区（设置/安装器/电话/短信/微信/QQ/支付宝）合并生效，硬禁区永远赢' },
+  { group: '她的手', key: 'device.adbTarget', label: 'adb 目标', kind: 'text', hint: '手机端 127.0.0.1:5555；PC 端填 手机IP:5555（root 钉常驻后免配对，首次要在手机上授权一次）' },
+  { group: '她的手', key: 'device.adbPath', label: 'adb 路径', kind: 'text', hint: '默认 adb。手机容器里装 android-tools；PC 端填 platform-tools 里 adb.exe 的完整路径' },
+
+  // 1.0.6（用户 m00805）：给外部桥用的本机投递口，默认关。与主仓 fish/bridge/（QQ 桥，
+  // 独立进程）是两回事——这个是宿主插件内那条 /dsh-fish/say 之外的备用口子。
+  { group: '桥接投递口', key: 'bridge.port', label: '投递口端口', kind: 'num', min: 0, max: 65535, step: 1, hint: '0 = 不开（默认）。开了只绑 127.0.0.1，给外部 IM 桥投递消息用；接 QQ 用主仓的桥，不走这里' },
 
   { group: '日记', key: 'diary.enabled', label: '她每天写日记', kind: 'bool' },
   { group: '日记', key: 'diary.visible', label: '日记给你看', kind: 'bool', hint: '默认关——这是她的本子' },
@@ -61,7 +104,7 @@ export const SETTINGS = [
   { group: '冷落', key: 'absenceAfterDays', label: '你多久不出现算冷落', kind: 'num', min: 1, max: 30, step: 1, hint: '天' },
 
   { group: '刷站', key: 'browse.enabled', label: '她能上网', kind: 'bool' },
-  { group: '刷站', key: 'browse.perDay', label: '每天刷几次', kind: 'num', min: 0, max: 4, step: 1 },
+  { group: '刷站', key: 'browse.perDay', label: '每天刷几次', kind: 'num', min: 0, max: 10, step: 1 },
   { group: '刷站', key: 'browse.topN', label: '一次看几条', kind: 'num', min: 1, max: 20, step: 1 },
   { group: '刷站', key: 'browse.rankingTids', label: '一次轮换几个分区', kind: 'num', min: 1, max: 10, step: 1, hint: '首批别只吃固定片单' },
   { group: '刷站', key: 'browse.deepRead', label: '每条深读几条热评', kind: 'num', min: 0, max: 20, step: 1 },
@@ -78,6 +121,12 @@ export const SETTINGS = [
 
   { group: 'B 站总闸', key: 'bili.sub', label: '允许她读字幕', kind: 'bool', hint: '上游 1.0：关掉只是 bili_sub 用不了；看标题、看画面、已经查过的记录都不动。想读完整要她自己一页页翻' },
 
+  // 1.0.7（issue #155）：字幕一次读多少由设置定，语义真身在 lib/sub.js 的 readMode()
+  { group: 'B 站总闸', key: 'bili.read', label: '她一次读多少字幕', kind: 'select', options: [['page', '一页一页读（每次 2800 字上下，读完可续）'], ['whole', '整条一次给全']], hint: 'page 适合长视频：读完一页她自己决定要不要往下翻。whole 会把整条字幕一次塞给她——短条方便，长条很占她的上下文。默认 page' },
+
+  // 1.0.7（cue 三路给分）：他这句话碰到她的旧判断时，摆不摆那一行
+  { group: '旧话回引', key: 'cue.enabled', label: '说到旧话时，摆一块给她看', kind: 'bool', hint: '你说到某件事、她自己以前对这件事说过一句判断时，那一轮把旧话摆到她眼前。关掉之后不再摆；她已经记下的判断不动' },
+
   { group: '请求节奏', key: 'bili.minIntervalMs', label: '两次 B 站请求至少间隔', kind: 'num', min: 200, max: 120000, step: 100, hint: '毫秒；机房 IP 要放慢（服务端最少 200）' },
   { group: '请求节奏', key: 'bili.jitterMs', label: '在间隔上再随机多等', kind: 'num', min: 0, max: 60000, step: 100, hint: '毫秒' },
 
@@ -88,7 +137,7 @@ export const SETTINGS = [
   { group: '看画面', key: 'video.hotword', label: '听写热词', kind: 'text', hint: '空格分开，提高专有名词识别率；空 = 不用' },
 
   { group: '评论区', key: 'comment.enabled', label: '她能在 B 站说话', kind: 'bool', danger: true, hint: '唯一会改动她账号上东西的功能：发评论留痕、别人能看见。默认关' },
-  { group: '评论区', key: 'comment.perDay', label: '每天最多发几条', kind: 'num', min: 0, max: 5, step: 1 },
+  { group: '评论区', key: 'comment.perDay', label: '每天最多发几条', kind: 'num', min: 0, max: 10, step: 1, hint: '1.0.1 放宽到 10：评论是打 B 站接口的对外动作，同一天发太多容易被限流，建议仍 1–3 条' },
   { group: '评论区', key: 'comment.replyPerDay', label: '每天最多回几条楼中楼', kind: 'num', min: 0, max: 10, step: 1 },
   { group: '评论区', key: 'comment.replyToReplies', label: '有人回她时允许回一句', kind: 'bool' },
   { group: '评论区', key: 'comment.scanEveryMin', label: '多久看一眼有没有人回她', kind: 'num', min: 5, max: 720, step: 5, hint: '分钟' },
@@ -109,7 +158,7 @@ export const SETTINGS = [
 
   { group: '房间', key: 'rooms.groupRotateDays', label: '群房用几天换新', kind: 'num', min: 0, max: 365, step: 1, hint: '0 = 不换；书房按 chat.rotateAfter 的轮数换' },
 
-  { group: '记忆与上下文', key: 'memory.docBudget', label: '身份文档字数预算', kind: 'num', min: 600, max: 4000, step: 100, hint: '超了按优先级丢可选段，「你是谁」永不丢；2400 实测一段不丢' },
+  { group: '记忆与上下文', key: 'memory.docBudget', label: '身份文档字数预算', kind: 'num', min: 1800, max: 8000, step: 100, hint: '超了按优先级丢可选段，「你是谁」永不丢；1.0.1 上游范围改 1800–8000（1800 以下装不下现在的段）' },
   { group: '记忆与上下文', key: 'memory.echo', label: '身份段末尾摆一句她自己说过的话', kind: 'bool', hint: '0.9.7 T1：开着她能在身份文档末尾看到自己的一句旧话；关掉就不摆' },
   { group: '记忆与上下文', key: 'memory.sleepEveryDays', label: '每几天让她想一想', kind: 'num', min: 0, max: 60, step: 1, hint: '0 = 不主动想' },
   { group: '记忆与上下文', key: 'memory.selfWake', label: '空醒时自己找事做', kind: 'bool', hint: '0.9.0：醒来没派活、桌上也没东西时' },
@@ -131,6 +180,21 @@ export const SETTINGS = [
   { group: '工具面', key: 'tools.preset', label: '会话 preset', kind: 'text', hint: '宿主按 preset 收窄工具；宿主那侧没打通前留空（写了也不生效，别写一个假装生效的名字）' },
   { group: '工具面', key: 'tools.allow', label: '额外放行的工具', kind: 'list', hint: '宿主工具名白名单（如 schedule_create、bring_back），逗号分隔；空 = 只给她自己的那些' },
   { group: '工具面', key: 'tools.restrict', label: '工具面收窄', kind: 'bool', danger: true, hint: '关掉她会看到宿主的全部工具，会开始做很多她本来不做的事' },
+
+  // 自动备份（1.0.1 上游，用户 m00002）：到点自己存一份。目标列表/口令在数据页管，
+  // 这里只放节奏开关。lastAt / extras 是运行时状态，不做成旋钮（见测试里的 INTERNAL）。
+  { group: '自动备份', key: 'backup.enabled', label: '到点自动备份', kind: 'bool', hint: '1.0.1：每天到点存一份，不用人记得。本地 backups/ 目录' },
+  { group: '自动备份', key: 'backup.everyDays', label: '隔几天存一份', kind: 'num', min: 1, max: 30, step: 1 },
+  { group: '自动备份', key: 'backup.keep', label: '留几份', kind: 'num', min: 1, max: 60, step: 1, hint: '多的从旧往新删。2 份够回退一次，又不占地方' },
+  { group: '自动备份', key: 'backup.coreOnly', label: '只存核心数据', kind: 'bool', hint: '1.0.2（PR #142）：只带人格与记忆的数据面，媒体等二进制整目录拷即可；extras 里的可选目录照带' },
+  { group: '自动备份', key: 'backup.skipAttachments', label: '不带桥接附件', kind: 'bool', hint: '1.0.2（用户 m01641）：图片/电子书能把包撑到几十兆；关掉才带' },
+  { group: '自动备份', key: 'backup.withSecrets', label: '带凭据', kind: 'bool', danger: true, hint: '1.0.2（用户 m00712）：自动备份与云端默认擦掉 B 站 cookie 和云端目标的密码类字段（fork 的 local.key 与云端口令永远不进包）。打开 = 无人值守的备份文件里明文带着账号，还会被网盘同步走' },
+
+  // 云端备份（1.0.2 上游，用户 m01090）：本地照存，再往远处推一份。目标列表在数据页管。
+  { group: '云端备份', key: 'cloud.enabled', label: '往云端送一份', kind: 'bool', hint: '默认关：不知道你有没有云端、要不要传，不替你决定' },
+  { group: '云端备份', key: 'cloud.everyDays', label: '隔几天推一次', kind: 'num', min: 1, max: 30, step: 1, hint: '跟着历史档的节奏' },
+  { group: '云端备份', key: 'cloud.keep', label: '云端留几份', kind: 'num', min: 1, max: 60, step: 1, hint: '云端空间比本地贵，默认比本地少' },
+  { group: '云端备份', key: 'cloud.encrypt', label: '云端加密', kind: 'bool', danger: true, hint: '默认开。关掉 = 明文上云，界面上要说清后果再动手；口令只存在这台机器上、不进任何备份' },
 ]
 
 /** 按 "a.b" 取/设嵌套值 */
@@ -149,7 +213,12 @@ export const UNIT = {
   'growthDays': '天', 'wakesPerDay': '次', 'daily.events': '条', 'daily.questions': '条',
   'diary.keepDays': '天', 'recall.oldDays': '天', 'absenceAfterDays': '天',
   'proactive.maxPerDay': '次', 'proactive.minIdleHours': '小时', 'proactive.cooldownHours': '小时',
-  'proactive.rollsPerHour': '次', 'browse.perDay': '次', 'browse.topN': '条',
+  'proactive.rollsPerHour': '次', 'proactive.consumePerDay': '次', 'proactive.itemCooldownDays': '天',
+  'proactive.bingeLimit': '轮', 'proactive.bingeRestDays': '天',
+  'daily.quietMin': '分钟',
+  'backup.everyDays': '天', 'backup.keep': '份',
+  'cloud.everyDays': '天', 'cloud.keep': '份',
+  'browse.perDay': '次', 'browse.topN': '条',
   'browse.rankingTids': '个', 'browse.deepRead': '条', 'browse.danmaku': '条',
   'avoid.minDuration': '秒', 'bili.minIntervalMs': 'ms', 'bili.jitterMs': 'ms',
   'video.perDay': '条', 'video.offPeakPerDay': '条',
@@ -159,7 +228,27 @@ export const UNIT = {
   'memory.docBudget': '字', 'memory.sleepEveryDays': '天', 'memory.sleepKeep': '条',
   'memory.beliefsShown': '条', 'memory.hearEvery': '轮',
   'rules.holdDays': '天', 'rules.cooldownDays': '天',
+  'tts.rate': '%', 'tts.pitch': 'Hz', 'tts.volume': '%',
 }
+
+/**
+ * 设置页的大类分组（2026-11-18，用户拍板：左侧大类折叠 + 建议的 5 类）。
+ *
+ * 为什么放在这里（而不是写死在前端）：这是唯一的真源——/api/config 把它和 schema
+ * 一起下发给查看器，前端只接收、不重抄。viewer/test/settings-schema.test.mjs
+ * 直接从 SETTINGS 反查，钉死「每个 group 恰好落进一个大类、不重不漏」；
+ * 以后上游加新 group，测试会当场红，逼人在这里归位，不会悄悄漏进左侧栏。
+ *
+ * 顺序即左侧栏与右侧内容的显示顺序。名字是 SETTINGS 里 group 的原样字符串
+ * （含空格，如「B 站总闸」「有人 @ 她」），改名要两边一起改，测试会兜住。
+ */
+export const CATEGORY_GROUPS = [
+  ['她与成长', ['成长节奏', '每日配额', '她自己的三件事', '她的声音', '冷落', '旧话回引', '规则与申请']],
+  ['B 站与上网', ['刷站', '避雷', 'B 站总闸', '请求节奏', '看画面', '评论区', '有人 @ 她']],
+  ['记忆与自述', ['回忆与遗忘', '记忆与上下文', '日记']],
+  ['对话与日常', ['她主动说话', '对话', '房间', '外面', '询问', '出门', '桌面提醒']],
+  ['工具与数据', ['工具面', '自动备份', '云端备份', '她的手', '桥接投递口']],
+]
 
 /** 从插件读默认值；读不到就用空对象（页面会显示「读不到默认值」）。 */
 export async function readDefaults(fishDir) {

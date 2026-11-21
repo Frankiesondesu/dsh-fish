@@ -22,7 +22,8 @@ import { dateKey } from './settings.js'
 import { recordVoice } from './voices.js'
 // 素材旁边的那一行钩子（2026-11-09，0.9.6 S2）：把她以前说过的话挂在对得上的那一条上。
 import { buildHooks, hookStats } from './hook.js'
-// 争议取法（2026-11-10，0.9.8 / M3）：热评按赞排，等于只给同意的声音；这里挑反例。
+// 争议取法（2026-11-10，0.9.8 / M3）：热评只有同意的那一面；这里挑反例。
+// （2026-11-13 issue #135：热评是 B 站热度序，不是按赞排，别按位置取尾部。）
 import { materialIndexLine, indexedMaterialKeys, pickDisputes, toMaterial } from './material.js'
 import { fillOwner } from './pronoun.js'
 
@@ -122,23 +123,56 @@ export function rankVideos(list, cfg, o = {}) {
   // 被「看过」摘掉几条（issue #16 第一半）：调用方要能分清
   // 「平台这次没给」和「翻到的都看过了」。传了 stats 就往里累加，返回值形状不变。
   const stats = o.stats && typeof o.stats === 'object' ? o.stats : null
-  if (stats && !Number.isFinite(stats.hiddenSeen)) stats.hiddenSeen = 0
-  for (const v of Array.isArray(list) ? list : []) {
+  if (stats) {
+    for (const k of ['total', 'hiddenSeen', 'hiddenShort', 'hiddenAvoid', 'hiddenDup']) {
+      if (!Number.isFinite(stats[k])) stats[k] = 0
+    }
+  }
+  const all = Array.isArray(list) ? list : []
+  if (stats) stats.total = all.length
+  for (const v of all) {
     if (!v?.bvid) continue
     if (seen.has(v.bvid)) {
       if (stats) stats.hiddenSeen += 1
       continue
     }
-    if (usedBvid.has(v.bvid)) continue
+    if (usedBvid.has(v.bvid)) {
+      if (stats) stats.hiddenDup += 1
+      continue
+    }
     const dur = Number(v.duration ?? 0)
-    if (minDur > 0 && dur > 0 && dur < minDur) continue
-    if (avoidHit(v, cfg)) continue
+    if (minDur > 0 && dur > 0 && dur < minDur) {
+      if (stats) stats.hiddenShort += 1
+      continue
+    }
+    if (avoidHit(v, cfg)) {
+      if (stats) stats.hiddenAvoid += 1
+      continue
+    }
     usedBvid.add(v.bvid)
     out.push({ v, score: scoreOf(v) })
   }
   out.sort((a, b) => b.score - a.score)
   const limit = Math.max(1, Math.min(20, Number(o.limit ?? 5)))
   return out.slice(0, limit).map((x) => x.v)
+}
+
+/**
+ * 一趟刷站的过滤账（2026-11-17，用户 1.0.3 报告第 2 条）。
+ *
+ * 以前只记 `hiddenSeen`，时长不够、关键词命中、列表内重复都静默跳过；
+ * 用户那边看到「topN=10，实际 8/7/6/5」，却不知道少的几条去了哪里。
+ * 这一行只在日志里给排障用，不摆到她面前。
+ */
+export function browseStatsLine(stats, shown = 0) {
+  const s = stats && typeof stats === 'object' ? stats : {}
+  const bits = [`候选 ${Number(s.total) || 0}`]
+  for (const [k, label] of [['hiddenSeen', '看过'], ['hiddenShort', '太短'], ['hiddenAvoid', '关键词'], ['hiddenDup', '重复']]) {
+    const n = Number(s[k]) || 0
+    if (n > 0) bits.push(`${label} ${n}`)
+  }
+  bits.push(`实际 ${Number(shown) || 0}`)
+  return bits.join(' → ')
 }
 
 /** 播放量中文：12.3万 / 1.2亿 / 3456 */
@@ -160,6 +194,8 @@ export async function absorb(client, v, cfg, o = {}) {
     pubdate: null,
     tags: [],
     comments: [],
+    pinned: [],
+    disputes: [],
     danmaku: [],
     cid: null,
     aid: Number(v?.aid) || 0,
@@ -169,7 +205,8 @@ export async function absorb(client, v, cfg, o = {}) {
     // 调用方已经把详情取回来了就不再取一次（what=video 那条路要两次请求变一次）
     const d = o.view ?? await client.view(v.bvid)
     if (d?.ok && d.data) {
-      out.desc = String(d.data.desc ?? '').replace(/\s+/g, ' ').trim().slice(0, 400)
+      // issue #141：截断必须按字符边界退，不能把 emoji / 数学花体字劈成半个代理项。
+      out.desc = clipText(String(d.data.desc ?? '').replace(/\s+/g, ' ').trim(), 400, '')
       out.pubdate = d.data.pubdate ?? null
       out.cid = d.data.cid ?? null
       out.aid = Number(d.data.aid) || out.aid
@@ -190,18 +227,21 @@ export async function absorb(client, v, cfg, o = {}) {
   const nComments = Math.max(0, Math.min(20, Number(cfg?.browse?.deepRead ?? 0)))
   if (nComments > 0 && out.aid) {
     try {
-      // 多要 6 条：前 nComments 条是热评（按赞排，等于只给同意的声音），
-      // 后面这些用来找「不同意见」——0.9.8 / M3 的争议取法。
+      // 2026-11-13（issue #135）：多要 6 条不是为了「按赞排的前 N 条」——
+      // sort=2 是 B 站热度序，赞数并不单调。多要的这 6 条只用来找反例。
       const r = await client.replies(out.aid, { sort: 2, ps: nComments + 6 })
       if (r?.ok) {
-        const all = (r.data ?? [])
-          .map((c) => ({
-            text: clipText(String(c.text ?? '').replace(/\s+/g, ' ').trim(), 200),
-            like: Number(c.like) || 0,
-          }))
-          .filter((c) => c.text)
+        const one = (c, pinned = false) => ({
+          text: clipText(String(c?.text ?? '').replace(/\s+/g, ' ').trim(), 200),
+          like: Number(c?.like) || 0,
+          ...(pinned ? { pinned: true } : {}),
+        })
+        const all = (r.data ?? []).map((c) => one(c)).filter((c) => c.text)
+        out.pinned = (r.top ?? []).map((c) => one(c, true)).filter((c) => c.text).slice(0, 2)
         out.comments = all.slice(0, nComments)
-        out.disputes = pickDisputes(all.slice(nComments))
+        // 反例从「还没摆到她眼前的那几条」里挑，不按位置切尾部（位置在热度序里没有含义）。
+        const shown = new Set([...out.pinned, ...out.comments].map((c) => c.text))
+        out.disputes = pickDisputes(all.filter((c) => !shown.has(c.text)))
       }
     } catch { /* ignore */ }
   }
@@ -240,10 +280,19 @@ export function renderItem(p, i) {
   // 正文里的原话统一走 material.js 的规范化结果：出处与「是谁写的」都在那里定，
   // 以后接新来源（帖子/小说）时，渲染这一段不用跟着改。
   for (const q of toMaterial(p).quotes) {
+    // issue #140：赞数可能缺（不是每类原话都有赞这个概念，比如弹幕）。
+    // 缺了就不打印数字；绝不能把 undefined 当成一个赞数递给她。
+    const likes = typeof q.like === 'number' && Number.isFinite(q.like) ? q.like : null
+    const likeText = likes === null ? '' : ` ${likes} 赞`
     if (q.kind === 'desc') lines.push(`     简介（UP 主自己写的）：${cleanText(q.text)}`)
-    else if (q.kind === 'comment') lines.push(`     [热评 ${q.like}] ${cleanText(q.text)}`)
-    else if (q.kind === 'dissent') lines.push(`     [不同意见 ${q.like}] ${cleanText(q.text)}`)
+    // 2026-11-13（issue #135）：原来是 `[热评 ${like}]`——「热评」暗示了排序，
+    // 而这里的顺序是 B 站热度序。她会照着唯一的那个数字判「热评第一」，判错。
+    else if (q.kind === 'comment') lines.push(`     [评论${likeText}] ${cleanText(q.text)}`)
+    else if (q.kind === 'pinned') lines.push(`     [置顶评论${likeText}] ${cleanText(q.text)}`)
+    else if (q.kind === 'dissent') lines.push(`     [不同意见${likes === null ? '' : ` ${likes}`}] ${cleanText(q.text)}`)
   }
+  // 顺序说清楚：说清了她才不会拿赞数去推位置；不说，赞数就是唯一读得通的依据。
+  if ((p.comments?.length ?? 0) > 0) lines.push('     （这些评论按 B 站的热度排，不是按赞数排）')
   if (p.danmaku.length) {
     // issue #67：弹幕是按时间均匀抽的，这里再截前 8 条就只剩开头；等距挑 8 条。
     const all = p.danmaku
@@ -274,9 +323,10 @@ export function renderMaterial(packs, o = {}) {
     : String(o.head)
   const text = debrief(body, 'B站')
   let out = head ? `${head}\n\n${text}` : text
-  if (out.length > MAX_MATERIAL_CHARS) {
-    out = out.slice(0, MAX_MATERIAL_CHARS) + '\n\n（后面的内容太长，没加载完。）'
-  }
+  // issue #141：这块素材会进她的提示词。按 UTF-16 单元硬切会把数学花体字 /
+  // emoji 劈成孤立代理项，之后每次请求都因这段非法 JSON 被整份拒绝。
+  // clipText 的 tail 也计入上限，切点会退到字符边界。
+  out = clipText(out, MAX_MATERIAL_CHARS, '\n\n（后面的内容太长，没加载完。）')
   return fillOwner(out)
 }
 
@@ -385,9 +435,12 @@ export function lastBrowseAt(events = []) {
  * 一天刷 4 次不等于 08:00 连着刷 4 回：把 12 小时按次数摊开，最少 30 分钟。
  * 配额（perDay）仍然是硬上限，这里只管节奏。
  */
-export function browseGapMs(perDay = 1) {
+export function browseGapMs(perDay = 1, windowMinutes = 12 * 60) {
   const n = Math.max(1, Math.min(24, Number(perDay) || 1))
-  return Math.max(30, Math.floor((12 * 60) / n)) * 60_000
+  // 2026-11-17（用户 1.0.3 报告第 4 条）：原来写死 12 小时，17 小时的窗口
+  // 一天 4 次会全挤在前 9 小时里。现在按实际醒着窗口摊，仍然保留 30 分钟下限。
+  const span = Math.max(30, Math.min(24 * 60, Number(windowMinutes) || 12 * 60))
+  return Math.max(30, Math.floor(span / n)) * 60_000
 }
 
 /**
@@ -506,6 +559,66 @@ export async function recordBrowse(root, dk, picks, model) {
 }
 
 /**
+ * 这一趟用哪几个搜索词（2026-11-17，用户）。
+ *
+ * 以前是 `slice(0, 3)`：用户设了九个词，后面的永远轮不到。
+ * 现在按「今天第几趟」转着取三个——六趟一天，九个词一天半轮完一遍。
+ *
+ * @param {string[]} list 配置里的 browse.keywords
+ * @param {number} round 今天第几趟（0 起）
+ * @param {number} n 一趟取几个
+ * @returns {string[]}
+ */
+export function pickKeywords(list, round = 0, n = 3) {
+  const kw = (Array.isArray(list) ? list : [])
+    .map((x) => String(x ?? '').trim())
+    .filter(Boolean)
+  if (!kw.length) return []
+  const count = Math.min(Math.max(1, Number(n) || 3), kw.length)
+  const start = ((Number(round) || 0) * count) % kw.length
+  const out = []
+  for (let i = 0; i < count; i += 1) out.push(kw[(start + i) % kw.length])
+  return out
+}
+
+/**
+ * 按分数取前 want 条，但给「搜索词来的 / 兴趣来的」留保底名额（2026-11-17，用户）。
+ *
+ * 为什么不是「混进去就行」：热门榜那批分本来就高（2.0 上下），搜出来的短片常常
+ * 1.2 就顶天了，只混不保底等于永远排不进去——用户第一轮就卡在这儿。
+ * 所以先按分数取，再拿后面同来源的补位，被换掉的是「不是搜来的」那几条。
+ *
+ * @param {object[]} ranked 已经过滤并排序的候选（带 __via）
+ * @param {number} want 要几条
+ * @param {Record<string, number>} need 每种来源至少几条，比如 { kw: 2, interest: 1 }
+ * @returns {object[]}
+ */
+export function pickWithGuarantees(ranked, want, need = {}) {
+  const list = Array.isArray(ranked) ? ranked : []
+  const cap = Math.max(0, Math.floor(Number(want) || 0))
+  const picked = list.slice(0, cap)
+  for (const [via, n] of Object.entries(need ?? {})) {
+    const wantN = Math.min(cap, Math.max(0, Math.floor(Number(n) || 0)))
+    if (!wantN) continue
+    let have = picked.filter((v) => v.__via === via).length
+    if (have >= wantN) continue
+    const extra = list.filter((v) => v.__via === via && !picked.includes(v))
+    while (have < wantN && extra.length) {
+      const cand = extra.shift()
+      if (picked.length < cap) { picked.push(cand); have += 1; continue }
+      if (!picked.length) break
+      // 优先换掉最后一条「不是搜来的」；都被占了才换最后一条
+      let idx = -1
+      for (let i = picked.length - 1; i >= 0; i -= 1) if (!picked[i].__via) { idx = i; break }
+      if (idx < 0) idx = picked.length - 1
+      picked.splice(idx, 1, cand)
+      have += 1
+    }
+  }
+  return picked
+}
+
+/**
  * 找一批候选视频。多来源混合后统一排序，避免只吃一个榜单。
  * 任何一路失败都只让候选变少，不让整件事失败。
  */
@@ -527,7 +640,7 @@ export async function candidates(client, model, cfg, o = {}) {
     } else expanded.push(src)
   }
 
-  const lists = []
+  const hotLists = []
   for (const src of expanded) {
     try {
       const r = src === 'popular'
@@ -537,20 +650,81 @@ export async function candidates(client, model, cfg, o = {}) {
           : src.startsWith('tid:')
             ? await client.ranking(Number(src.slice(4)), 'all')
             : await client.precious(want * 3)
-      if (r?.ok && Array.isArray(r.data)) lists.push(...r.data)
+      if (r?.ok && Array.isArray(r.data)) hotLists.push(...r.data)
     } catch { /* 单路失败忽略 */ }
   }
 
-  // 额外关键词（环境变量性质：用户想看她的世界里有这类东西，不是给她设性格）
-  for (const kw of (cfg?.browse?.keywords ?? []).slice(0, 3)) {
+  // 搜索来的先单独按 BV 记账：同一个视频也可能出现在热门里，打散后谁先谁后不定，
+  // 所以「是不是搜来的」不能挂在对象上，只能按 BV 认（2026-11-17）。
+  const kwBvids = new Set()
+  const interestBvids = new Set()
+  // 搜索来的也单独放一摞：两批要分开排序。rankVideos 一次只给前 20 条，
+  // 热门的分高（1.5–2.2），搜出来的短片子常在 1 分上下，混在一起排根本进不了前 20，
+  // 也就谈不上保底——2026-11-17 实测，第一版就是这么被吃掉的。
+  const searchLists = []
+
+  // 额外关键词（环境变量性质：用户想看她的世界里有这类东西，不是给她设性格）。
+  // 2026-11-17（用户）：词多了以后一轮固定取前三个，后面的永远轮不到——改成按趟轮换。
+  const kws = pickKeywords(cfg?.browse?.keywords, o.round)
+  for (const kw of kws) {
     try {
       const r = await client.search(kw, { pageSize: want * 2 })
-      if (r?.ok && Array.isArray(r.data)) lists.push(...r.data)
+      if (r?.ok && Array.isArray(r.data)) {
+        for (const v of r.data) if (v?.bvid) kwBvids.add(v.bvid)
+        searchLists.push(...r.data)
+      }
+    } catch { /* 单个词失败不影响别的来源 */ }
+  }
+
+  // 兴趣词（她最近总说到的那件事）：由调用方算好递进来——
+  // browse.js 不认识 derive/interest，在这里 import 会把引脚成环（2026-11-17）。
+  const interestWords = (Array.isArray(o.interests) ? o.interests : [])
+    .map((w) => String(w ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 2)
+  for (const w of interestWords) {
+    try {
+      const r = await client.search(w, { pageSize: want * 2 })
+      if (r?.ok && Array.isArray(r.data)) {
+        for (const v of r.data) if (v?.bvid) interestBvids.add(v.bvid)
+        searchLists.push(...r.data)
+      }
     } catch { /* ignore */ }
   }
 
-  // 先打散再排序：分数不同的照旧按分数，并列的先后不再固定成接口顺序。
-  return rankVideos(shuffle(lists, rand), cfg, { seen, limit: want, stats: o.stats })
+  // 两批分开排：rankVideos 只给前 20 条，热门分高，搜索来的混在一起就永远进不了榜。
+  const hotStats = {}
+  const searchStats = {}
+  const hot = rankVideos(shuffle(hotLists, rand), cfg, { seen, limit: 20, stats: hotStats })
+  const search = rankVideos(shuffle(searchLists, rand), cfg, { seen, limit: 20, stats: searchStats })
+  // 1.0.4 的过滤账有四项（看过 / 太短 / 关键词 / 重复），两批都算进去，日志才对得上。
+  if (o.stats && typeof o.stats === 'object') {
+    // 候选数按 BV 算一次：热门和搜索撞上同一条时，两边各记一次会把数报大（2026-11-18）。
+    const candBv = new Set()
+    let noBv = 0
+    for (const x of [...hotLists, ...searchLists]) {
+      if (x?.bvid) candBv.add(x.bvid)
+      else noBv += 1
+    }
+    o.stats.total = candBv.size + noBv
+    for (const k of ['hiddenSeen', 'hiddenShort', 'hiddenAvoid', 'hiddenDup']) {
+      o.stats[k] = (Number(hotStats[k]) || 0) + (Number(searchStats[k]) || 0)
+    }
+  }
+  // 合并按 BV 去重；热门在前、搜索来的在后——保底用的就是后面这批。
+  const ranked = []
+  const used = new Set()
+  for (const v of [...hot, ...search]) {
+    if (!v?.bvid || used.has(v.bvid)) continue
+    used.add(v.bvid)
+    v.__via = interestBvids.has(v.bvid) ? 'interest' : kwBvids.has(v.bvid) ? 'kw' : ''
+    ranked.push(v)
+  }
+  // 保底：用户设的词占 2 条、兴趣占 1 条（有词、有结果才占）
+  return pickWithGuarantees(ranked, want, {
+    kw: Math.min(2, kws.length),
+    interest: Math.min(1, interestWords.length),
+  })
 }
 
 /**
@@ -567,17 +741,31 @@ export async function gather(client, model, cfg, o = {}) {
     const seen = o.seen ?? (mark === 'browsed'
       ? new Set([...seenBvids(events), ...browsedBvids(events)])
       : seenBvids(events))
-    const stats = { hiddenSeen: 0 }
-    const list = await candidates(client, model, cfg, { seen, sources: o.sources, stats })
+    const stats = { total: 0, hiddenSeen: 0, hiddenShort: 0, hiddenAvoid: 0, hiddenDup: 0 }
+    const list = await candidates(client, model, cfg, {
+      seen,
+      sources: o.sources,
+      stats,
+      // 2026-11-17（用户）：搜索词按趟轮换、她最近总说到的那件事也参与选片。
+      round: o.round,
+      interests: o.interests,
+    })
     if (!list.length) {
       // 2026-11-01（issue #16 第一半）：原来只会说「都是看过的或被过滤了」，
       // 把「看过」和「被过滤」混成一句 —— 前者是她自己走过的路，后者是别人的判断。
-      const n = Number(stats.hiddenSeen ?? 0)
+      const bits = []
+      if (stats.hiddenSeen) bits.push(`看过 ${stats.hiddenSeen}`)
+      if (stats.hiddenShort) bits.push(`太短 ${stats.hiddenShort}`)
+      if (stats.hiddenAvoid) bits.push(`关键词 ${stats.hiddenAvoid}`)
+      if (stats.hiddenDup) bits.push(`重复 ${stats.hiddenDup}`)
       return {
         ok: false,
         text: '',
         picks: [],
-        note: n > 0 ? `翻到的 ${n} 条都看过了。想看哪条，把号给我。` : '没有可看的（平台这会儿没给）',
+        note: bits.length
+          ? `翻到的 ${stats.total} 条都被过滤了，没有可看的（${bits.join('、')}）。`
+          : '没有可看的（平台这会儿没给）',
+        stats,
       }
     }
 
@@ -591,7 +779,7 @@ export async function gather(client, model, cfg, o = {}) {
         note.push(`${v.bvid} 深读失败：${String(err?.message ?? err).slice(0, 60)}`)
       }
     }
-    if (!packs.length) return { ok: false, text: '', picks: [], note: note.join('；') || '没有可看的' }
+    if (!packs.length) return { ok: false, text: '', picks: [], note: note.join('；') || '没有可看的', stats }
 
     // 记账，下次不再推同一条（只在真正拼进素材时才算）。`browsed:` 是自动刷自己的账：
     // 它挡住的只有别的自动刷，不挡她自己去看（见 seenBvids / browsedBvids）。
@@ -658,6 +846,7 @@ export async function gather(client, model, cfg, o = {}) {
         pic: String(p.video.pic ?? ''),
       })),
       note: note.join('；'),
+      stats,
       dk,
     }
   } catch (err) {

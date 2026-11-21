@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeConfig, DEFAULTS, inWindow, dateKey, pickWakeTime, updateConfig, loadConfig, biliOn, CARRY_MAX } from '../lib/settings.js'
+import { normalizeConfig, DEFAULTS, inWindow, dateKey, wakeDayKey, windowProblem, pickWakeTime, updateConfig, loadConfig, biliOn, CARRY_MAX } from '../lib/settings.js'
 import { mkdtemp, rm, readFile, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -35,17 +35,18 @@ test('越界值被夹到合法区间', () => {
   const c = normalizeConfig({ growthDays: 9999, wakesPerDay: -5, daily: { events: 99 } })
   assert.equal(c.growthDays, 180)
   assert.equal(c.wakesPerDay, 0)
-  assert.equal(c.daily.events, 6)
+  assert.equal(c.daily.events, 12) // 2026-11-15：与 wakesPerDay 同步放宽到 12
 })
 
 // 2026-11-11（外部用户反馈）：换会话带几轮原话要能调，上限跟 talkmem 的落盘上限是同一个数。
-test('换会话带几轮原话：默认 4，夹在 0..CARRY_MAX', () => {
-  assert.equal(normalizeConfig({}).chat.carry, 4)
+// 2026-11-17（用户 m04639）：默认从 4 改成 3，设置页改用 0/3/6/12 档。
+test('换会话带几轮原话：默认 3，夹在 0..CARRY_MAX', () => {
+  assert.equal(normalizeConfig({}).chat.carry, 3)
   assert.equal(normalizeConfig({ chat: { carry: 99 } }).chat.carry, CARRY_MAX)
   assert.equal(normalizeConfig({ chat: { carry: -1 } }).chat.carry, 0)
   assert.equal(normalizeConfig({ chat: { carry: 7 } }).chat.carry, 7)
   // 写坏了不崩，回默认
-  assert.equal(normalizeConfig({ chat: { carry: 'abc' } }).chat.carry, 4)
+  assert.equal(normalizeConfig({ chat: { carry: 'abc' } }).chat.carry, 3)
 })
 
 test('非法时间窗回落到默认，不抛错', () => {
@@ -79,6 +80,30 @@ test('pickWakeTime 落在窗内', () => {
     const t = pickWakeTime(cfg, s)
     assert.ok(t >= 20 * 60 && t <= 23 * 60, `${t}`)
   }
+})
+
+test('windowProblem：合法时段返回空，起止相同说清要全天怎么写', () => {
+  assert.equal(windowProblem(['20:00', '23:00']), '')
+  assert.equal(windowProblem(['22:00', '02:00']), '')
+  assert.match(windowProblem(['08:00', '08:00']), /同一时刻/)
+  assert.match(windowProblem(['08:00', '08:00']), /00:00–23:59/)
+  assert.match(windowProblem(['8:00', '22:00']), /HH:MM/)
+  assert.match(windowProblem(['20:00']), /两个时间/)
+  assert.match(windowProblem('20:00–23:00'), /两个时间/)
+})
+
+test('wakeDayKey：普通窗口按当天，跨零点的凌晨归前一天', () => {
+  const day = { window: ['20:00', '23:00'] }
+  assert.equal(wakeDayKey(day, new Date(2026, 9, 22, 22, 0)), '2026-10-22')
+  assert.equal(wakeDayKey(day, new Date(2026, 9, 23, 0, 30)), '2026-10-23')
+
+  const night = { window: ['22:00', '02:00'] }
+  assert.equal(wakeDayKey(night, new Date(2026, 9, 22, 23, 0)), '2026-10-22')
+  assert.equal(wakeDayKey(night, new Date(2026, 9, 23, 1, 30)), '2026-10-22', '凌晨这一段属于前一天')
+  assert.equal(wakeDayKey(night, new Date(2026, 9, 23, 2, 0)), '2026-10-22', '结束点也算前一天')
+  assert.equal(wakeDayKey(night, new Date(2026, 9, 23, 12, 0)), '2026-10-23')
+
+  assert.equal(wakeDayKey({ window: ['bad'] }, new Date(2026, 9, 23, 1, 30)), '2026-10-23', '坏窗口回退到日历日')
 })
 
 test('dateKey 用本地时区', () => {
@@ -186,4 +211,14 @@ test('biliOn：只有 bili.enabled 明确为 false 才算断网（issue #62）',
   // 别的开关不参与这个判断：它们各管一摊，在 biliOn 之后
   assert.equal(biliOn({ browse: { enabled: false } }), true)
   assert.equal(biliOn({ comment: { enabled: false } }), true)
+})
+
+test('她一次读多少字幕：只认 page / whole，坏值退回 page（issue #155）', () => {
+  assert.equal(DEFAULTS.bili.read, 'page', '默认是最省的那档')
+  assert.equal(normalizeConfig({}).bili.read, 'page', '老配置没有这一项 = 一页')
+  assert.equal(normalizeConfig({ bili: { read: 'whole' } }).bili.read, 'whole')
+  assert.equal(normalizeConfig({ bili: { read: 'page' } }).bili.read, 'page')
+  // 认不出来就按一页算：宁可她多翻几页，也别一次把几万 token 塞进上下文。
+  assert.equal(normalizeConfig({ bili: { read: 'all' } }).bili.read, 'page')
+  assert.equal(normalizeConfig({ bili: { read: '' } }).bili.read, 'page')
 })

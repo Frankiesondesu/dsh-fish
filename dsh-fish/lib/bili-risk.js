@@ -33,6 +33,21 @@ function freshRisk() {
 export const RISK = { read: freshRisk(), write: freshRisk() }
 
 /**
+ * 熔断的日志出口（上游 1.0.7，2026-11-20 用户 m03134 第 12 轮）。
+ *
+ * 熔断发生在模块层、早于 createClient，所以拿不到任何 logger：一次 -412 之后
+ * 「读接口关了 60 秒」在日志里一个字都没有，用户只看到「她今天没动静」，
+ * 和「她不想说话」「设置没开」长得一样。这里留一个可注入的出口，
+ * 由 index.js 启动时接一次（bili.js 原样转出）。
+ */
+let riskLog = () => {}
+
+/** 接上熔断的日志出口：`fn(level, message)`，level 为 'warn' | 'info'。 */
+export function setRiskLog(fn) {
+  riskLog = typeof fn === 'function' ? fn : () => {}
+}
+
+/**
  * 请求节奏（issue #5 第二条诉求：间隔可配置）。
  *
  * 放在模块级而不是 createClient 的参数里：客户端被 look / watch / scheduler /
@@ -81,14 +96,20 @@ export function noteRisk(kind, now) {
   const cap = k === 'write' ? RISK_WRITE_MAX_MS : RISK_READ_MAX_MS
   const ms = Math.min(cap, base * 2 ** (r.streak - 1))
   r.until = now + ms
+  // 上游 1.0.7：这一行以前没有——命中风控后所有读/写都被静默挡在门外，
+  // 日志里看不出「刚才被挡过、什么时候恢复」。
+  riskLog('warn', `${k === 'write' ? '写' : '读'}接口被风控（连击 ${r.streak} 次），暂停 ${fmtWait(ms)}`)
   return ms
 }
 
 /** 一次成功就说明已经恢复，连击清零 */
 export function noteOk(kind) {
   const r = RISK[kind === 'write' ? 'write' : 'read']
+  const wasBlocked = r.streak > 0 || r.until > 0
   r.streak = 0
   r.until = 0
+  // 只在真的从冷却里回来时记一行：正常请求每一次都记会把日志刷满。
+  if (wasBlocked) riskLog('info', `${kind === 'write' ? '写' : '读'}接口恢复了`)
 }
 
 /** 冷却多久（给日志/提示用，0 = 没在冷却） */

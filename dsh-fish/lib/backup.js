@@ -7,7 +7,10 @@
  * 三条设计约束：
  *   ① 单文件。一个 `.json`，双击能看、能发微信、能塞进网盘。不做 zip——
  *      不引依赖，也省掉「你解压到哪了」这类问题。
- *      注意包里原样带着 `owner.json`（主人身份和 B 站登录 cookie），设置页的备份卡要照实说。
+ *      凭据默认**不进包**（2026-11-16，用户 m00605）：`owner.json` 的 B 站 cookie、
+ *      `config.json` 里云端目标的令牌 / 密码 / 请求头会被擦成空值。开关 `backup.withSecrets`
+ *      只管自动备份与云端（用户 m00712）；手动「备份成一份文件」是当场按下的一次性动作，仍然是全量。
+ *      设置页的备份卡要照实说。
  *   ② 恢复不是「覆盖」而是「先封存再放回」。现在的档一律改名搬到
  *      `dsh-fish-backups/pre-restore-<时间戳>/`（一个字节都不删），
  *      再把备份写进原位置。这样恢复错了还能再换回来。
@@ -15,10 +18,12 @@
  *      format 不是本版本认识的 → 直接拒；schema 比程序新 → 拒（旧程序读新事件会静默丢字段）；
  *      schema 比程序旧 → 放行，读的时候按旧版兼容（见 `store.readEvents`）。
  *
- * 不搬的东西：`logs/`（现场日志，和他这台机器绑定，装回去只会误导排障）、
+ * 不搬的东西：`logs/`（会话压力观测文件除外）、
  * `backups/`（备份里再套备份，体积会炸）。这两类列在 `excluded` 里，不静默丢；
  * 目录名在任何一层都认（她房间里叫 backups、node_modules 的文件夹也不带），
  * 所以设置页的导出回执要把顶层以外的那几个单独说出来。
+ * 自动备份另外还会跳过 `out/covers/`（见 collectBackup 的 alsoSkip）：B 站封面缓存，
+ * 实测占包体六成，丢了下次打开那条视频会重新下。手动备份仍按全量走，口径不变。
  * `skipped` 只放真没装进去的文件（超限、读不到），设置页要把它们一个个说出来。
  * 0.9.5 及以前的包把这两类也写进了 `skipped`（「…（不搬：logs）」），恢复时认得出来、不当成丢了。
  *
@@ -33,12 +38,14 @@
  */
 
 import { promises as fs } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
-import { rootDir } from './store.js'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { rootDir, writeAtomic } from './store.js'
 import { EVENT_SCHEMA_VERSION } from './schema.js'
+import { logLine } from './log.js'
 
 /** 备份文件里写的格式标记。改字段结构就换它。 */
 export const BACKUP_FORMAT = 'dsh-fish-backup/1'
+export const PRESSURE_OBSERVATIONS = 'logs/session-pressure/samples.json'
 
 /** 不搬的目录（相对状态库根）。 */
 const SKIP_DIRS = new Set(['logs', 'backups', 'dsh-fish-backups', 'node_modules'])
@@ -51,9 +58,65 @@ const SKIP_DIRS = new Set(['logs', 'backups', 'dsh-fish-backups', 'node_modules'
  *                         instanceId，正在跑的实例心跳对不上，会把自己当成被接管、从此只读。
  *  · .talk-session.lock   建会话的那把锁（home.js）。导出时正好有人拿着，放回去就是一把没人会放的锁。
  *  · .instance.lock       认领占用声明的那把锁（tenant.js 的 claimRoot），同上。
+ *  · cloud-key.txt        云端备份的加密口令（cloudcrypto.js，1.0.1 上游）。口令若跟着备份走，
+ *                         拿到任何一份本地备份的人都能解开云端那几十份——与 local.key 同理
+ *                         永远不搬，代价是换机器恢复要先重新填一次口令。
  * 老包里有它们：恢复时同样不放回（restoreBackup）。跳过原因在 skipped 里写明。
  */
-const SKIP_FILES = new Set(['local.key', 'instance.json', '.talk-session.lock', '.instance.lock'])
+const SKIP_FILES = new Set(['local.key', 'instance.json', '.talk-session.lock', '.instance.lock', 'cloud-key.txt'])
+
+/**
+ * 备份里默认擦掉的凭据（2026-11-16，用户 m00605）。
+ *
+ * 备份是一个「双击能看、能发微信、能塞网盘」的单文件；它要能换机器接着养，
+ * 但不该顺手把账号也交出去。擦的是两处（都在数据文件夹顶层）：
+ *   owner.json   —— B 站整串 cookie（SESSDATA / bili_jct / buvid3 / DedeUserID / sid）。
+ *                   这些键能直接发评论、看私信，而抽帧、看视频根本不需要它们。
+ *   config.json  —— 云端备份目标里的密码类字段：git 令牌、WebDAV 应用密码、邮箱授权码，
+ *                   以及自定义 HTTP 的请求头（那一格常常就是 `Authorization: Bearer …`）。
+ * 昵称、领养人、房间、日记、事件流照旧带——那些才是「她还是她」的部分。
+ *
+ * 开关是 `backup.withSecrets`，默认 **false**（不带）。打开之后原样装进包。
+ * 擦掉之后恢复也能用：owner.json 里 cookie 为空就是「还没登录」，设置页重新贴一次即可；
+ * 云端目标少了密码，界面会显示没填，重新填一轮就好。
+ */
+const SCRUB_FILES = new Set(['owner.json', 'config.json'])
+/** 云端目标里算凭据的字段。`headers` 不在 KINDS 的 pass 类型里，但实际常放令牌，一样擦。 */
+export const SECRET_TARGET_FIELDS = ['token', 'pass', 'headers']
+
+/**
+ * 擦一份文本文件里的凭据。只认 owner.json / config.json。
+ * @returns {null | { text?: string, broken?: true }} null = 不用动；{ text } = 擦过的新内容；
+ *   { broken } = 结构读不出来——调用方不给它进包（宁可缺这个文件，也不赌它里面没有凭据）。
+ */
+function scrubSecrets(rel, text) {
+  if (!SCRUB_FILES.has(rel)) return null
+  let obj
+  try {
+    obj = JSON.parse(text)
+  } catch {
+    return { broken: true }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { broken: true }
+  let changed = false
+  if (rel === 'owner.json' && String(obj.cookie ?? '')) {
+    obj.cookie = ''
+    changed = true
+  }
+  if (rel === 'config.json' && Array.isArray(obj?.cloud?.targets)) {
+    for (const t of obj.cloud.targets) {
+      if (!t || typeof t !== 'object' || Array.isArray(t)) continue
+      for (const k of SECRET_TARGET_FIELDS) {
+        if (String(t[k] ?? '')) {
+          t[k] = ''
+          changed = true
+        }
+      }
+    }
+  }
+  // 和 store.js 写配置同一个排版：双击打开是人读的，不是给机器看的。
+  return changed ? { text: JSON.stringify(obj, null, 2) } : null
+}
 
 /** 单个文件上限：8MB（头像 2MB 够用，日记再长也不该破这个数）。 */
 const MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -61,6 +124,31 @@ const MAX_FILE_BYTES = 8 * 1024 * 1024
 const ALWAYS_INCLUDE = new Set(['events.jsonl'])
 /** 备份总量上限：64MB。超了就别往一个 json 里塞了。事件流不算在里面（见 collectBackup）。 */
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024
+
+/**
+ * 自动备份默认不带的「附件」（2026-11-15，用户 m01641）。
+ *
+ * 接了微信 / QQ 桥之后，桥把收到的图片、电子书原样存在数据文件夹里，几份备份就是
+ * 90MB——邮箱目标一次只收得下十几兆，等于这条备份链在最需要它的时候断掉。这些文件
+ * 的共同点是**拿得回来**：图片是别人发来的，电子书本来就在别处；它们不是她长出来的
+ * 东西。手动「备份成一份文件」仍然是全量：那是用户主动要带走的一整份，宁可大也不能缺。
+ *
+ * 判定分三层：目录（桥的收件箱、媒体、更新包）、扩展名（图片 / 电子书 / 压缩包 /
+ * 音视频 / 办公文档），外加 4MB 以上的单文件兜底（有些桥自己起名，不看扩展名）。
+ * `collectBackup` 默认不带这些，只有自动备份传 `skipAttachments: true` 才生效。
+ */
+const ATTACHMENT_DIRS = ['media', 'updates', 'home/.dsh-im']
+const ATTACHMENT_EXT = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.heic', '.tiff',
+  '.epub', '.mobi', '.azw3', '.pdf',
+  '.zip', '.7z', '.rar', '.tar', '.gz', '.iso', '.dmg', '.exe',
+  '.mp4', '.mkv', '.mov', '.avi', '.webm', '.mp3', '.m4a', '.wav', '.flac',
+  '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+])
+/** 单个文件超过这个大小，自动备份就不带了（不看扩展名）。 */
+const ATTACHMENT_MAX_FILE_BYTES = 4 * 1024 * 1024
+/** 头像永远带：它是最容易被误判成「一张图片」的那一个。 */
+const KEEP_ALWAYS = /^avatar\.(png|jpe?g|webp|gif)$/i
 
 /**
  * 恢复接口一次收多少字节（observe.js 的 `/backup/restore`）。
@@ -155,17 +243,20 @@ function reserveOf(rel) {
 }
 
 /** 她自己写的、带回来的东西所在的子目录。 */
-const HER_DIRS = new Set(['diary', 'home', 'keepsakes'])
+const HER_DIRS = new Set(['diary', 'home', 'keepsakes', 'works'])
 
 /**
  * 额度紧的时候谁先进包，数小的先。看的是丢了能不能找回来，不是在第几层：
  *   0 顶层找不回来的文件：owner.json（主人身份和登录）、config.json、头像、各种台账
- *   1 她自己写的、带回来的：diary/、home/、keepsakes/
+ *   1 她自己写的、带回来的：diary/、home/、keepsakes/、works/（1.0.5 起）
  *   2 别的子目录：out/（每日报告）、media/（只留几天的画面和图）……
  *   3 丢了也找得回来的：state.json（由事件流重算的派生快照，见 store.js）、各处的 .log（现场记录）
  * skipped 里的说明行也按这个排，要紧的在前。
+ * works/ 里的图/声音/影像跟着自动备份的附件口径走：自动备份不带、手动备份带；
+ * 正文 .md 两份都带——自动备份不会被她画的图撑爆。
  */
 function packRank(rel) {
+  if (rel === PRESSURE_OBSERVATIONS) return 0
   if (rel === 'state.json' || rel.toLowerCase().endsWith('.log')) return 3
   const i = rel.indexOf('/')
   if (i < 0) return 0
@@ -208,10 +299,22 @@ function stamp(now) {
 /**
  * 把状态库装进内存对象。
  * @param {string} root
- * @param {{ now?: Date, restoreLimit?: number }} [opts] restoreLimit：恢复接口一次收多少字节（单测会调小）
+ * @param {{ now?: Date, restoreLimit?: number, alsoSkip?: string[], include?: string[], withSecrets?: boolean }} [opts]
+ *   include：只收这些相对路径及其子路径；省略则保持原范围。
+ *   skipAttachments：不带桥接附件与媒体（图片 / 电子书 / 音视频 / 更新包等）。
+ *     **只有自动备份传它**；手动备份保持全量。传了也不影响 include 里明确勾选的路径。
+ *   restoreLimit：恢复接口一次收多少字节（单测会调小）。
+ *   alsoSkip：这一次另外不带的目录（相对根，如 `out/covers`）。**只有自动备份用**——
+ *     它每半小时可能就写一份，`out/` 下的封面缓存占了包体六成，纯属可重建的东西，
+ *     不值得反复搬。手动「备份成一份文件」不传它，口径一个字不动。
+ *   withSecrets：包里带不带凭据，默认 **false**（不带，见 scrubSecrets）。开关在
+ *     `backup.withSecrets`，**只管自动备份与云端**（云端推的就是自动备份写出的那一份文件）；
+ *     手动「备份成一份文件」是用户当场按下的一次性动作，不受它管，由调用方显式传 true
+ *     （用户 m00712：一个开关管两条无人值守的渠道，手动另外算）。
  * @returns {Promise<object>} `{ format, schema, createdAt, files, skipped, skippedUnlisted, excluded, bytes }`
  *   skipped 是真没装进去的文件（带原因）；skippedUnlisted 是也没装进去、但包里写不下名字的个数
- *   （只在事件流顶到恢复上限附近时才会有）；excluded 是照规矩不带的目录（logs/、backups/ 这些）。
+ *   （只在事件流顶到恢复上限附近时才会有）；excluded 是照规矩不带的目录（logs/、backups/ 这些，
+ *   以及 alsoSkip 那几个），落在里面的会跟着包走，读的人看得出这份包少拿了什么。
  */
 /*
  * 核心包清单（2026-11-08，查看器「一键备份」用）：人格与记忆的数据面——
@@ -226,7 +329,15 @@ const CORE_DIRS = new Set(['diary'])
 const isCorePath = (rel) =>
   CORE_FILES.has(rel) || CORE_DIRS.has(rel.split('/')[0]) || rel === 'home/她的身份.md'
 
-export async function collectBackup(root = rootDir(), { now = new Date(), core = false, restoreLimit = RESTORE_MAX_BYTES } = {}) {
+export async function collectBackup(
+  root = rootDir(),
+  { now = new Date(), core = false, restoreLimit = RESTORE_MAX_BYTES, alsoSkip = [], include, skipAttachments = false, withSecrets = false } = {},
+) {
+  const extra = new Set(
+    (Array.isArray(alsoSkip) ? alsoSkip : [])
+      .map((x) => String(x ?? '').replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, ''))
+      .filter(Boolean),
+  )
   const found = []
   // 没装进去的文件：{ rel, why }。说明行最后统一写进 skipped（见「说明行」）。
   const out = []
@@ -236,22 +347,46 @@ export async function collectBackup(root = rootDir(), { now = new Date(), core =
   const nonUtf8 = []
 
   // 先只看不读：要装哪些、各多大。读和挑放在后面，挑的顺序不跟 readdir 走。
-  const walk = async (dir) => {
+  const walk = async (dir, pressureOnly = false) => {
     let names
     try {
       names = await fs.readdir(dir, { withFileTypes: true })
-    } catch {
+    } catch (err) {
+      // 2026-11-20（用户 m03134）：这里静默 return 意味着「整个目录的文件在备份里凭空消失」，
+      // 而回执上只会少几个文件，没有一行线索。收不到某一个子目录时至少要留痕。
+      logLine('warn', ['备份：这个目录读不进来，里面的文件这次不装', relative(root, dir).split(sep).join('/'), String(err?.message ?? err).slice(0, 120)], root)
       return
     }
     for (const e of names) {
       const full = join(dir, e.name)
       const rel = relative(root, full).split(sep).join('/')
+      if (pressureOnly && rel !== PRESSURE_OBSERVATIONS
+        && !(e.isDirectory() && PRESSURE_OBSERVATIONS.startsWith(rel + '/'))) {
+        excluded.push(e.isDirectory() ? rel + '/' : rel)
+        continue
+      }
+      if (extra.has(rel) || (include && !include.some((prefix) =>
+        rel === prefix || rel.startsWith(prefix + '/') || (e.isDirectory() && prefix.startsWith(rel + '/'))
+      ))) {
+        // 可选范围跳过的路径也记进 excluded。
+        excluded.push(e.isDirectory() ? `${rel}/` : rel)
+        continue
+      }
       if (e.isDirectory()) {
         if (SKIP_DIRS.has(e.name)) {
+          const sampleDir = join(full, 'session-pressure')
+          const hasSamples = rel === 'logs' && (await fs.lstat(sampleDir).catch(() => null))?.isDirectory()
+            && (await fs.lstat(join(sampleDir, 'samples.json')).catch(() => null))?.isFile()
+          if (hasSamples) await walk(full, true)
+          else excluded.push(`${rel}/`)
+          continue
+        }
+        // 自动备份默认不带附件目录（桥的收件箱、媒体、更新包）；手动备份不传这个开关。
+        if (skipAttachments && !include && ATTACHMENT_DIRS.some((d) => rel === d || rel.startsWith(`${d}/`))) {
           excluded.push(`${rel}/`)
           continue
         }
-        await walk(full)
+        await walk(full, pressureOnly)
         continue
       }
       if (!e.isFile()) {
@@ -259,9 +394,12 @@ export async function collectBackup(root = rootDir(), { now = new Date(), core =
         continue
       }
       if (SKIP_FILES.has(rel)) {
-        // fork 的钥匙要写进 skipped（人要看得见为什么没进包）；
-        // 上游 1.0.0 的运行态占用声明与锁不算「没装进去」，静默跳过即可。
+        // 两把钥匙要写进 skipped（人要看得见为什么没进包）：local.key 是 fork 定案，
+        // cloud-key.txt 是 1.0.1 上游新加的云端口令——性质同 local.key，跟着包走等于
+        // 把「谁能解开云端备份」一起打包；上游 1.0.0 的运行态占用声明与锁不算
+        // 「没装进去」，静默跳过即可。
         if (rel === 'local.key') out.push({ rel, why: '不搬：本机钥匙，首次启动自动再生成' })
+        if (rel === 'cloud-key.txt') out.push({ rel, why: '不搬：云端备份口令，恢复后重新填一次' })
         continue
       }
       if (core && !isCorePath(rel)) {
@@ -271,13 +409,28 @@ export async function collectBackup(root = rootDir(), { now = new Date(), core =
       let st
       try {
         st = await fs.stat(full)
-      } catch {
+      } catch (err) {
+        // 2026-11-20（用户 m03134）：这一条以前只写进包里的 skipped 列表，日志里没有。
+        // 「备份里少了几个文件」是用户会专门来问的事，留一行够定位。
+        logLine('warn', ['备份：这个文件 stat 不到，按读不到处理', rel, String(err?.message ?? err).slice(0, 120)], root)
         out.push({ rel, why: '读不到' })
         continue
       }
       if (!ALWAYS_INCLUDE.has(rel) && st.size > MAX_FILE_BYTES) {
         out.push({ rel, why: `${Math.round(st.size / 1024 / 1024)}MB，超过单文件上限` })
         continue
+      }
+      // 自动备份默认不带附件文件：图片 / 电子书 / 压缩包 / 音视频 / 办公文档，
+      // 以及 4MB 以上的单文件（有些桥自己起名）。手动备份不传这个开关，口径不变。
+      if (skipAttachments && !include && !ALWAYS_INCLUDE.has(rel) && rel !== PRESSURE_OBSERVATIONS && !KEEP_ALWAYS.test(rel)) {
+        if (ATTACHMENT_EXT.has(extname(e.name).toLowerCase())) {
+          excluded.push(rel)
+          continue
+        }
+        if (st.size > ATTACHMENT_MAX_FILE_BYTES) {
+          out.push({ rel, why: `${Math.round(st.size / 1024 / 1024)}MB，自动备份不带附件` })
+          continue
+        }
       }
       found.push({ rel, full, name: e.name, size: st.size })
     }
@@ -294,7 +447,20 @@ export async function collectBackup(root = rootDir(), { now = new Date(), core =
     // 否则按原字节装成 base64，并带上 `text: true` 这个标记（说它本来是文本）。
     const text = buf.toString('utf8')
     if (Buffer.from(text, 'utf8').equals(buf)) {
-      return { path: f.rel, size: buf.length, enc: 'utf8', data: text }
+      // 凭据默认不进包（2026-11-16，用户 m00605）：擦完的字节数才是它在包里的体积，
+      // 后面的 64MB / 恢复上限都按这个数算，不能拿原始文件大小顶替。
+      let data = text
+      if (!withSecrets) {
+        const scrubbed = scrubSecrets(f.rel, text)
+        // 结构读不出来就不装这个文件：宁可包里缺 owner.json（恢复后重新登录一次），
+        // 也不赌一份解析不了的文本里没有凭据。skipped 里会照实写一行。
+        if (scrubbed?.broken) {
+          out.push({ rel: f.rel, why: '结构读不出来，凭据擦不干净，没装进包' })
+          return null
+        }
+        if (scrubbed?.text != null) data = scrubbed.text
+      }
+      return { path: f.rel, size: Buffer.byteLength(data, 'utf8'), enc: 'utf8', data }
     }
     nonUtf8.push(f.rel)
     return { path: f.rel, size: buf.length, enc: 'base64', data: buf.toString('base64'), text: true }
@@ -311,10 +477,12 @@ export async function collectBackup(root = rootDir(), { now = new Date(), core =
     let entry
     try {
       entry = await read(f)
-    } catch {
+    } catch (err) {
+      logLine('warn', ['备份：这个文件读不出来，这次不装', f.rel, String(err?.message ?? err).slice(0, 120)], root)
       out.push({ rel: f.rel, why: '读失败' })
       continue
     }
+    if (!entry) continue
     first.push(entry)
     total += entry.size
     wire += entryBytes(entry)
@@ -356,10 +524,12 @@ export async function collectBackup(root = rootDir(), { now = new Date(), core =
     let entry
     try {
       entry = await read(f)
-    } catch {
+    } catch (err) {
+      logLine('warn', ['备份：这个文件读不出来，这次不装', f.rel, String(err?.message ?? err).slice(0, 120)], root)
       out.push({ rel: f.rel, why: '读失败' })
       continue
     }
+    if (!entry) continue
     const cost = entryBytes(entry)
     if (guard && wire + cost + after > restoreLimit) {
       out.push({ rel: f.rel, why: WHY_RESTORE })
@@ -490,6 +660,46 @@ export function badTextFiles(bundle) {
   return bad.sort(byPath)
 }
 
+async function preservePressureObservations(quarantined, root) {
+  const read = async path => fs.readFile(path, 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+  const before = await read(join(quarantined, PRESSURE_OBSERVATIONS))
+  if (before == null) return
+  const dest = join(root, PRESSURE_OBSERVATIONS)
+  const restored = await read(dest)
+  if (restored === before) return
+  if (restored == null) {
+    await writeAtomic(dest, before)
+    return
+  }
+  // 观测文件坏掉不该让整次恢复失败：旧档还在 quarantined 里，恢复出来的新档照常留着。
+  let local
+  let incoming
+  try {
+    local = JSON.parse(before)
+    incoming = JSON.parse(restored)
+  } catch {
+    return
+  }
+  if (!local || typeof local !== 'object' || !incoming || typeof incoming !== 'object') return
+  const mergeBySession = (left = {}, right = {}, canonicalize = rows => rows) =>
+    Object.fromEntries([...new Set([...Object.keys(left), ...Object.keys(right)])]
+      .map(id => [id, { ...canonicalize(left[id]), ...canonicalize(right[id]) }]))
+  const bySeq = rows => Object.fromEntries(Object.entries(rows ?? {}).map(([key, row]) =>
+    [Number.isSafeInteger(row?.seq) ? row.seq : key, row]))
+  const dates = [local.observedSince, incoming.observedSince].filter(Number.isFinite)
+  await writeAtomic(dest, JSON.stringify({
+    ...incoming, ...local,
+    ...(dates.length ? { observedSince: Math.min(...dates) } : {}),
+    records: mergeBySession(incoming.records, local.records, bySeq),
+    compactionPairs: mergeBySession(incoming.compactionPairs, local.compactionPairs),
+    compactions: { ...incoming.compactions, ...local.compactions },
+    rotations: { ...incoming.rotations, ...local.rotations },
+  }))
+}
+
 /**
  * 恢复。顺序：校验 → 旧档改名 → 建新库 → 写文件。
  * @param {{ skipBad?: boolean }} [opts] skipBad：包里那些「读出来是碎字」的文本已经给人看过、
@@ -533,6 +743,8 @@ export async function restoreBackup(bundle, root = rootDir(), { now = new Date()
       await fs.rename(root, quarantined)
     } catch (err) {
       // 跨盘 / 被占用：不部分搬走，直接如实报错
+      // 2026-11-20（用户 m03134）：恢复失败是用户最慌的一类事，日志里必须留一行。
+      logLine('warn', ['恢复：旧档搬不动，这次恢复中止', root, '→', quarantined, String(err?.code ?? err)], root)
       return {
         ok: false,
         why: `旧档搬不动（${String(err?.code ?? err)}），这次恢复什么都没改`,
@@ -550,7 +762,9 @@ export async function restoreBackup(bundle, root = rootDir(), { now = new Date()
         encoding: f.enc === 'base64' ? undefined : 'utf8',
       })
     }
+    if (hadOld) await preservePressureObservations(quarantined, root)
   } catch (err) {
+    logLine('warn', ['恢复：写到一半失败，旧档还完好', '旧档', quarantined, '写不动的是', root, String(err?.message ?? err).slice(0, 160)], root)
     return {
       ok: false,
       why: `写到一半失败：${String(err?.message ?? err)}。旧档完好，在 ${quarantined}（如果它不是空的）`,

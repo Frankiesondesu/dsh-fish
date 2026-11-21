@@ -37,6 +37,40 @@ export function stamp(sec) {
 }
 
 /**
+ * 字幕没取到时要说的那句话（2026-11-13，外部反馈 BUG-bili-sub-NO_SUB）。
+ *
+ * 以前三种原因合成一句「这条可能本来没有字幕，也可能 B 站登录过期了」：
+ * 追踪的人看到这句，只会去查自己是不是没设对，查不出接口到底回了什么。
+ * 现在按 `code` 分开说：
+ *   NEED_LOGIN  接口说「要登录才给」——登录还有效，就是设备指纹/风控没放行；
+ *               登录失效就是 cookie 过期。两者都告诉她，别让她以为视频没字幕。
+ *   SUB_FETCH   轨道地址拿到了，正文没拉下来（地址带 token，会过期）。
+ *   NO_SUB      接口这次没给字幕轨（可能是本来没有，也可能只是这次没拿到）。
+ * 认不出 code 的老形状（测试、外部注入的假客户端）退回原来那句。
+ */
+export function subtitleFailNote(s, { loggedIn = null } = {}) {
+  const code = String(s?.code ?? '')
+  if (code === 'NEED_LOGIN') {
+    if (loggedIn === false) {
+      return '没取到字幕：B 站登录过期了（cookie 还在，但已经不认了）。这次没拿到；重新登录或过一阵再试，别猜它说了什么。'
+    }
+    if (loggedIn === true) {
+      return '没取到字幕：登录是有效的，但 B 站没把这条的字幕轨给这次请求（设备指纹/风控没放行）。这次没拿到；过一阵可以再试，别猜它说了什么。'
+    }
+    return '没取到字幕：B 站要登录才给这条的字幕轨，这次请求没被认成登录。这次没拿到；确认登录后再试，别猜它说了什么。'
+  }
+  if (code === 'SUB_FETCH') {
+    return '没取到字幕：B 站给了字幕轨的地址，正文没拉下来（地址会过期）。这次没拿到；过一阵可以再试，别猜它说了什么。'
+  }
+  if (code === 'NO_SUB') {
+    // 2026-11-17（用户 1.0.3 报告第 3 条）：B 站偶尔会先给空轨道、过一阵又能拿到，
+    // 所以「这次没取到」不等于「这条本来没有」。别把不确定说成确定。
+    return '这次没取到字幕：B 站没给这条的字幕轨。可能是本来就没有，也可能是这会儿没拿到——过一阵可以再试一次；别猜它说了什么。'
+  }
+  return '没取到字幕：这次没拿到（原因不确定）；别猜它说了什么。'
+}
+
+/**
  * 字幕轨是碎句（一句常常只有几个字）。先按标点拼成整句，
  * 没有标点的长句再按上限切。返回 [{ t, text }]。
  */
@@ -98,9 +132,23 @@ export function pickSnippets(sentences, query = '', { max = SUB_MAX } = {}) {
   return picked.filter((v, i, a) => a.indexOf(v) === i)
 }
 
-/** 想把一整条读下去时，一页给几句（约 300–600 字，读完为止）。 */
-export const SUB_PAGE = 12
-export const SUB_PAGE_CHARS = 700
+/** 想把一整条读下去时，一页给几句、多少字。
+ *  2026-11-21（用户 m01706 / m01746 / issue #155）：从 12 句 / 700 字提到 24 句 / 2800 字——
+ *  一小时的视频从三十多页降到十页上下，翻页带来的往返（每页还要两个 B 站请求）跟着降一个量级。 */
+export const SUB_PAGE = 24
+export const SUB_PAGE_CHARS = 2800
+/** 整条一次给的字符上限；超过就不硬灌，退回一页页读。 */
+export const SUB_WHOLE_MAX = 30000
+
+/**
+ * 设置里「一次读多少」的两档（2026-11-21，用户 m01746）：
+ *   page  —— 一页（默认）：按 SUB_PAGE / SUB_PAGE_CHARS 给一页，往后读用 from；
+ *   whole —— 整篇：一次把整条字幕排给她，超过 SUB_WHOLE_MAX 时退回一页。
+ * 认不出来（老配置、手改坏）一律按 page，那是更省、也更不容易把整条台词灌进去的一档。
+ */
+export function readMode(cfg) {
+  return String(cfg?.bili?.read ?? '') === 'whole' ? 'whole' : 'page'
+}
 
 /** "mm:ss" / "h:mm:ss" / 秒数 → 秒；认不出来返回 null。 */
 export function parseFrom(v) {
@@ -151,6 +199,20 @@ export function renderPage({ page = [], next = null, done = true }, { title = ''
   for (const s of page) lines.push(`${stamp(s.t)} ${s.text}`)
   if (!done && next !== null) lines.push(`（还没完。想接着读，就再调一次，from 填 ${stamp(next)}。）`)
   else lines.push('（到这里就是最后一句了。）')
+  return lines.join('\n')
+}
+
+/**
+ * 整条一次给她（设置里选了「一次读完」）。
+ * 逐句按时间排，页尾把「读字幕 ≠ 看过」说清楚——设置省的是往返，不是把引用纪律也省掉。
+ */
+export function renderWhole(sentences, { title = '', auto = true } = {}) {
+  const say = auto ? '字幕（自动识别的，可能有错字）' : '字幕'
+  const list = Array.isArray(sentences) ? sentences : []
+  const chars = list.reduce((n, s) => n + String(s.text ?? '').length, 0)
+  const lines = [`${title ? `《${title}》` : '这条'}的${say}整篇，共 ${list.length} 句、约 ${chars} 字：`]
+  for (const s of list) lines.push(`${stamp(s.t)} ${s.text}`)
+  lines.push('（这是整篇。读完不等于看过：画面和语气只有 bili_watch 的几张图看得见一点；引用时说清楚是「字幕（自动）」。）')
   return lines.join('\n')
 }
 
@@ -247,12 +309,17 @@ export async function subOnce(o = {}) {
     return { ok: false, text: '', note: `字幕没取到：${String(err?.message ?? err).slice(0, 80)}`, snippets: [] }
   }
   if (!s?.ok || !Array.isArray(s.data) || !s.data.length) {
-    return {
-      ok: false,
-      text: '',
-      note: '没取到字幕：这条可能本来没有字幕，也可能 B 站登录过期了。没有就是没有，别猜它说了什么。',
-      snippets: [],
+    // 只有「接口说要登录」时再问一次登录状态：失败路径才多这一请求，正常取到字幕不会问。
+    let loggedIn = null
+    if (String(s?.code ?? '') === 'NEED_LOGIN' && typeof client.whoami === 'function') {
+      try {
+        const w = await client.whoami()
+        loggedIn = w?.ok ? Boolean(w.isLogin) : null
+      } catch {
+        loggedIn = null
+      }
     }
+    return { ok: false, text: '', note: subtitleFailNote(s, { loggedIn }), snippets: [] }
   }
 
   const sentences = mergeLines(s.data)
@@ -263,6 +330,7 @@ export async function subOnce(o = {}) {
   let picked
   let page = null
   let note = ''
+  let whole = false
   if (wantFrom !== null && query) {
     // 从这一秒往后找对得上的句子：她想找"后半段讲价格的那句"，不用从头翻十页。
     const rest = sentences.filter((s) => Number(s.t) >= wantFrom)
@@ -288,9 +356,28 @@ export async function subOnce(o = {}) {
       }
       picked = page.page
       text = renderPage(page, { title })
-    } else {
+    } else if (query) {
+      // 带词但不带 from：这是「找那一句」，不是「读多少」，两档设置都照旧只挑三句。
       picked = pickSnippets(sentences, query)
       text = renderSnippets(picked, { title })
+    } else if (readMode(cfg) === 'whole') {
+      const chars = sentences.reduce((n, s) => n + String(s.text ?? '').length, 0)
+      if (chars > SUB_WHOLE_MAX) {
+        // 太长就不硬灌：先给一页，页尾会告诉她怎么接着读。
+        page = pickPage(sentences, 0)
+        picked = page.page
+        text = renderPage(page, { title })
+        note = `这条整篇约 ${chars} 字，一次给不完（上限 ${SUB_WHOLE_MAX} 字），先给这一页；想接着读就把页尾那句的时间填进 from。`
+      } else {
+        whole = true
+        picked = sentences
+        text = renderWhole(sentences, { title })
+      }
+    } else {
+      // 默认档：给一页。想读更远，她自己带 from 接着要。
+      page = pickPage(sentences, 0)
+      picked = page.page
+      text = renderPage(page, { title })
     }
   }
 
@@ -310,7 +397,9 @@ export async function subOnce(o = {}) {
   const pages = pagesRead(seen, bvid)
   const index = page
     ? `subs:${bvid} page=${pages + 1} done=${page.done ? 1 : 0}${title ? ` ${title}` : ''}`
-    : `subs:${bvid}${title ? ` ${title}` : ''}`
+    : whole
+      ? `subs:${bvid} whole=1${title ? ` ${title}` : ''}`
+      : `subs:${bvid}${title ? ` ${title}` : ''}`
   await appendEvent({ type: 'meta', text: index }, who, root).catch(() => {})
 
   if (!page && !note && query && picked.length && !picked.some((p) => overlap(query, p.text) > 0)) {
@@ -328,24 +417,24 @@ export function registerSub(ctx, deps = {}) {
       name: 'bili_sub',
       description:
         '你只看了标题、简介或画面，却想知道这条视频里到底说了哪几句的时候，用这个。' +
-        '给它一个视频号（BV 号或链接），它去取字幕，按句切好、带上时间点给你；' +
-        '可以再带一个词（query），只要和这个词对得上的句子。一次最多三句，是片段，不是整篇。' +
-        '想知道这一整条到底讲了什么，就一页页读：先要一句几句，想接着读，把上一页最后那句的时间填进 from，' +
-        '每次十来句，读到它说「最后一句了」为止——别一次就把整篇要过来。' +
+        '给它一个视频号（BV 号或链接），它去取字幕，按句切好、带上时间点给你。' +
+        '一次给你多少由这台机器的设置定：要么一页（约 2800 字，想往后读就把上一页最后那句的时间填进 from），' +
+        '要么整条一次给全（很长的一条会先给一页，告诉你怎么接着读）。' +
+        '也可以带一个词（query），只要和这个词对得上的几句（最多三句）——那是找原句，不是把整篇要过来。' +
         '字幕是平台自动识别的，可能有错字，引用的时候要说清楚是「字幕（自动）」。' +
         '它说没有字幕，就是这条没有，别猜内容；几句话拼不出前因后果，就说拼不出来，别硬凑一个总结。' +
-        '不用它也可以。',
+        '读完字幕不等于看过这条视频。不用它也可以。',
       parameters: toJsonSchema({
         bvid: { type: 'string', required: true, description: '哪条视频（形如 BV1xx411c7mD，或{T}递过来的链接）。' },
         query: {
           type: 'string',
           required: false,
-          description: '可选：你想知道的那件事的一个词或一小句（比如「定价」「为什么退出」）。不带就给你开头、中间、靠后各一句。',
+          description: '可选：你想知道的那件事的一个词或一小句（比如「定价」「为什么退出」）。带上它只挑对得上的几句（最多三句），不受「一次读多少」那档设置影响。',
         },
         from: {
           type: 'string',
           required: false,
-          description: '可选：从第几分钟接着读（比如 "03:20"）。填了它就按顺序给你这一页，不再挑三句；上一页最后那句的时间就是它。',
+          description: '可选：从第几分钟接着读（比如 "03:20"）。填了它就按顺序给你这一页；上一页最后那句的时间就是它。',
         },
       }),
       output: {

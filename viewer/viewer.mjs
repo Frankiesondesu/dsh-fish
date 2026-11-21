@@ -185,7 +185,7 @@ function userSaidOf(recs) {
  * 那边要被防漂移测试单独 import（viewer.mjs 一 import 就会占 7788 端口）。
  * 这里只留引用，字段定义见 settings-schema.mjs 的头注释。
  */
-import { SETTINGS, getPath, setPath, readDefaults, UNIT } from './settings-schema.mjs'
+import { SETTINGS, CATEGORY_GROUPS, getPath, setPath, readDefaults, UNIT } from './settings-schema.mjs'
 
 async function buildData() {
   const events = readEvents()
@@ -263,6 +263,10 @@ async function buildData() {
       .sort((a, b) => b.mtime - a.mtime)
   } catch { /* ignore */ }
 
+  // 两路「她说的话」各算一次：spoke=窗口正文，qq=账本里 her_say 那几条。
+  const spoke = spokenOf(recs)
+  const qq = qqSaidOf(events)
+
   return {
     now: Date.now(),
     home,
@@ -274,10 +278,14 @@ async function buildData() {
     // 浏览器也要跟着解析一次）。只留条数供指纹；事件流页自己拉 /api/events。
     eventsCount: events.length,
     actions: actionsOf(recs),
-    spoken: spokenOf(recs),
+    spoken: spoke,
     // 她经 her_say 发到 QQ 的话（账本里带推送标记的那几条）——用户主要用 QQ，
     // 「她说的话」不收这些就等于漏了大半
-    qqSaid: qqSaidOf(events),
+    qqSaid: qq,
+    // 2026-11-18：两路并好的时间线**在服务端算好下发**。页面脚本里没有 mergeSaid
+    // （它只活在 Node 侧的 said.mjs），以前页面直接调它 → 一点「她说的话」就
+    // ReferenceError 白屏。合并只留一份实现，页面只渲染。
+    said: mergeSaid(spoke, qq),
     userSaid: userSaidOf(recs),
   }
 }
@@ -339,7 +347,7 @@ async function buildStatus() {
   const ts = ms => ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : ''
   return {
     at: Date.now(),
-    plugin: { version: pkg.version || '?', processVersion: inst.version || '', upstream: 'v0.9.8（12 提交，11-11 合入）' },
+    plugin: { version: pkg.version || '?', processVersion: inst.version || '', upstream: 'v1.0.7（47 提交，11-21 合入）' },
     dsh: { bootAt: ts(bootAt), running: !!bootAt },
     restartNeeded,
     restartWhy: restartNeeded
@@ -461,6 +469,18 @@ const PAGE = String.raw`<!doctype html>
   .st-nav a:hover{background:var(--panel);color:var(--fg)}
   .st-nav a.on{background:#1c2634;color:var(--fg);border-color:rgba(127,180,255,.35)}
   .st-nav a .n{font-size:11px;opacity:.65}
+  /* 设置页大类折叠（2026-11-18）：左侧只列 5 个大类，点开展本类的 group */
+  .st-cat{margin-bottom:2px}
+  .st-cat-h{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:8px;color:var(--fg);font-size:12.5px;font-weight:600;cursor:pointer;border:1px solid transparent;user-select:none}
+  .st-cat-h:hover{background:var(--panel)}
+  .st-cat-h .arw{display:inline-block;margin-right:6px;color:var(--dim);font-size:10px;transition:transform .15s}
+  .st-cat.open .st-cat-h .arw{transform:rotate(90deg)}
+  .st-cat-h .cn{font-size:11px;opacity:.55;font-weight:400}
+  .st-cat-b{display:none;padding:2px 0 4px}
+  .st-cat.open .st-cat-b{display:flex;flex-direction:column;gap:2px}
+  .st-cat-b a{padding:6px 10px 6px 21px;font-size:12.5px}
+  .st-catsec{margin:20px 2px 6px;padding-bottom:6px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim);letter-spacing:.06em}
+  .st-catsec:first-child{margin-top:2px}
   .st-head{margin:2px 0 16px}
   .st-head h2{font-size:18px;margin:0 0 4px;font-weight:600}
   .st-head p{margin:0;color:var(--dim);font-size:13px}
@@ -480,6 +500,7 @@ const PAGE = String.raw`<!doctype html>
   .st-field.dirty .st-dot{visibility:visible}
   .st-in{background:#151820;border:1px solid var(--line);color:var(--fg);border-radius:7px;padding:6px 9px;font:13px system-ui;outline:none;width:100%}
   .st-in:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(127,180,255,.12)}
+  select.st-sel{cursor:pointer;padding-right:8px;max-width:230px}
   input.st-num{width:104px;text-align:right}
   .st-unit{color:var(--dim);font-size:12px;white-space:nowrap}
   .st-win{display:flex;align-items:center;gap:7px}
@@ -638,8 +659,10 @@ function render(){
   }
 
   if(tab==='said'){
-    // 窗口正文（会话日志）+ 她发到 QQ 的话（her_say 落的账本），并成一条时间线
-    const a = mergeSaid(D.spoken||[], D.qqSaid||[]);
+    // 窗口正文（会话日志）+ 她发到 QQ 的话（her_say 落的账本），并成一条时间线。
+    // 合并发生在服务端（buildData 的 said 字段）——页面里没有 mergeSaid 这个函数，
+    // 在这里直接调它是 ReferenceError（2026-11-18 修）。
+    const a = D.said||[];
     el.innerHTML = sec('她说的话 · '+a.length+' 条（含发到 QQ 的）') + (a.length
       ? '<div class="timeline">'+a.map(s=>
           '<div class="tl-item"><div class="tl-meta">'+
@@ -1051,7 +1074,7 @@ function renderData(el){
 
 // ---------------- 设置页（2026-11-04，现代布局）----------------
 // 这段跑在模板字符串里，不能写美元花括号插值，全部用字符串拼接。
-let SCHEMA=null, CFG=null, DEFS=null, UNIT={}, SAVED='{}';
+let SCHEMA=null, CFG=null, DEFS=null, UNIT={}, CATS=[], SAVED='{}';
 const fid = k => 'f_'+k.replace(/[^a-zA-Z0-9]/g,'_');
 const getIn = (o,p) => p.split('.').reduce((a,k)=>(a==null?undefined:a[k]),o);
 const setIn = (o,p,v) => { const ks=p.split('.'); const last=ks.pop(); let t=o; for(const k of ks){ if(!t[k]) t[k]={}; t=t[k] } t[last]=v };
@@ -1075,6 +1098,15 @@ function fieldHTML(s){
     ctl = '<input class="st-in st-list" id="'+id+'" data-key="'+key+'" data-kind="list" value="'+esc((cur||[]).join('，'))+'">';
   } else if(s.kind==='text'){
     ctl = '<input class="st-in" id="'+id+'" data-key="'+key+'" data-kind="text" value="'+esc(cur==null?'':cur)+'" style="width:220px">';
+  } else if(s.kind==='select'){
+    // 下拉候选来自 schema 的 options（真源在 settings-schema.mjs）；
+    // cur 不在候选里（老配置/自定义 voice）时补一项，免得静默保存成别的。
+    const opts = s.options||[];
+    let found = opts.some(o=>o[0]===cur);
+    ctl = '<select class="st-in st-sel" id="'+id+'" data-key="'+key+'" data-kind="select">'+
+      (found?'': '<option value="'+esc(cur==null?'':cur)+'" selected>'+esc(cur==null?'（未设）':cur)+'</option>')+
+      opts.map(o=>'<option value="'+esc(o[0])+'"'+(o[0]===cur?' selected':'')+'>'+esc(o[1])+'</option>').join('')+
+      '</select>';
   } else {
     ctl = '<input type="number" class="st-in st-num" id="'+id+'" data-key="'+key+'" data-kind="num" value="'+(cur==null?'':cur)+'"'+
           (s.min!=null?' min="'+s.min+'"':'')+(s.max!=null?' max="'+s.max+'"':'')+
@@ -1099,6 +1131,7 @@ function collect(){
     else if(s.kind==='window') v = [ns[0].value, ns[1].value];
     else if(s.kind==='list') v = ns[0].value.split(/[，,]/).map(x=>x.trim()).filter(Boolean);
     else if(s.kind==='text') v = String(ns[0].value).trim();
+    else if(s.kind==='select') v = String(ns[0].value).trim();
     else v = Number(ns[0].value);
     if(v==null || (Array.isArray(v) && (!v[0]||!v[1])) || (typeof v==='number' && !Number.isFinite(v))) continue;
     setIn(patch, s.key, v);
@@ -1463,17 +1496,43 @@ async function renderSettings(el){
     if(!SCHEMA){
       const r = await fetch('/api/config', {cache:'no-store'});
       const d = await r.json();
-      SCHEMA=d.schema||[]; CFG=d.config||{}; DEFS=d.defaults||{}; UNIT=d.unit||{};
+      SCHEMA=d.schema||[]; CFG=d.config||{}; DEFS=d.defaults||{}; UNIT=d.unit||{}; CATS=d.categories||[];
     }
   }catch(e){ el.innerHTML='<p class="err">读不到配置：'+esc(e.message)+'</p>'; return }
   SAVED = JSON.stringify(CFG);
   const groups=[];
   for(const s of SCHEMA) if(!groups.includes(s.group)) groups.push(s.group);
   const gid = g => 'g_'+groups.indexOf(g);
-  const nav = groups.map((g,i)=>'<a data-go="'+gid(g)+'" class="'+(i===0?'on':'')+'">'+esc(g)+'<span class="n">'+SCHEMA.filter(s=>s.group===g).length+'</span></a>').join('');
-  const cards = groups.map(g=>
-    '<section class="st-group" id="'+gid(g)+'"><h3>'+esc(g)+'<small>'+SCHEMA.filter(s=>s.group===g).length+' 项</small></h3>'+
-    SCHEMA.filter(s=>s.group===g).map(fieldHTML).join('')+'</section>').join('');
+  const count = g => SCHEMA.filter(s=>s.group===g).length;
+  // 大类顺序来自 /api/config 下发的 CATEGORY_GROUPS（唯一真源在 settings-schema.mjs）。
+  // 两端都可能落后一版：CATS 空 = 老服务端，没归类的 group = 上游新加的大类，
+  // 都兜底到「其他」，保证任何设置项都不会在分类改造里凭空消失。
+  const assigned = {};
+  const cats = [];
+  for(const c of CATS){
+    const gs = (c[1]||[]).filter(g=>groups.includes(g));
+    for(const g of gs) assigned[g]=true;
+    cats.push([c[0], gs]);
+  }
+  const leftovers = groups.filter(g=>!assigned[g]);
+  if(leftovers.length) cats.push(['其他', leftovers]);
+  // 左侧：大类标题可点折叠；子项是原来的 group 锚点。
+  const nav = cats.map((c,i)=>
+    '<div class="st-cat'+(i===0?' open':'')+'" data-cat="'+i+'">'+
+      '<div class="st-cat-h"><span><span class="arw">&#9654;</span>'+esc(c[0])+'</span>'+
+      '<span class="cn">'+c[1].reduce((n,g)=>n+count(g),0)+'</span></div>'+
+      '<div class="st-cat-b">'+c[1].map(g=>
+        '<a data-go="'+gid(g)+'" class="'+(i===0&&g===c[1][0]?'on':'')+'">'+esc(g)+'<span class="n">'+count(g)+'</span></a>'
+      ).join('')+'</div></div>'
+  ).join('');
+  // 右侧：每个大类一个标题，底下是该类 group 的卡片（顺序与左侧一致）。
+  const cards = cats.map(c=>
+    '<div class="st-catsec">'+esc(c[0])+'</div>'+
+    c[1].map(g=>
+      '<section class="st-group" id="'+gid(g)+'"><h3>'+esc(g)+'<small>'+count(g)+' 项</small></h3>'+
+      SCHEMA.filter(s=>s.group===g).map(fieldHTML).join('')+'</section>'
+    ).join('')
+  ).join('');
   el.innerHTML =
     '<div class="st-head"><h2>设置</h2><p>改完立刻写进 config.json。多数项下一分钟生效，不用重启。</p></div>'+
     '<div class="st-wrap"><nav class="st-nav" id="stnav">'+nav+'</nav><div>'+cards+
@@ -1488,11 +1547,16 @@ async function renderSettings(el){
   document.getElementById('cfgsave').onclick = saveConfig;
   document.getElementById('cfgreset').onclick = ()=>{ CFG=JSON.parse(SAVED); renderSettings(el) };
   document.getElementById('stnav').onclick = (ev)=>{
+    // 点大类标题：展开/折叠，不动右侧内容。
+    const h = ev.target.closest('.st-cat-h');
+    if(h){ h.parentNode.classList.toggle('open'); return; }
+    // 点子项：展开所属大类 + 高亮 + 滚到对应卡片。
     const a = ev.target.closest('a[data-go]'); if(!a) return;
+    const box = a.parentNode; if(box) box.classList.add('open');
     document.querySelectorAll('#stnav a').forEach(x=>x.classList.remove('on'));
     a.classList.add('on');
-    const box = document.getElementById(a.dataset.go);
-    if(box) box.scrollIntoView({behavior:'smooth', block:'start'});
+    const target = document.getElementById(a.dataset.go);
+    if(target) target.scrollIntoView({behavior:'smooth', block:'start'});
   };
 }
 
@@ -1729,7 +1793,7 @@ createServer(async (req, res) => {
       const config = readJson(join(ROOT, 'config.json'), {})
       const defaults = await readDefaults(FISH)
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      return res.end(JSON.stringify({ config, defaults, schema: SETTINGS, unit: UNIT }))
+      return res.end(JSON.stringify({ config, defaults, schema: SETTINGS, categories: CATEGORY_GROUPS, unit: UNIT }))
     }
     // 写配置：走插件自己的 updateConfig（合并 + 归一化 + 写盘 + 清缓存），
     // 不自己拼 JSON——那边已经有一整套上下限夹紧，重复实现只会两边不一致。

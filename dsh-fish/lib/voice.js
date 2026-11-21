@@ -38,10 +38,38 @@ import { detectFfmpeg } from './media.js'
 
 const run = promisify(execFile)
 
-/** 她的声音。换音色只改这三行。 */
+/** 她的声音：配置缺失时的兜底。平时从 config.tts 读（查看器设置页可改，2026-11-18）。 */
 const VOICE = 'zh-CN-YunxiNeural'
-const RATE = '-14%'
-const PITCH = '-8Hz'
+const RATE = -14
+const PITCH = -8
+const VOLUME = 100
+
+/**
+ * edge-tts 的 voice ID 形态校验（2026-11-18）。
+ * 只认微软语音的命名形状，不写死具体名单——edge-tts 上新音色不用改代码。
+ * 这一道是安全闸：voice 会进 execFile 的参数，不能让用户填任意字符串进去。
+ */
+export function validVoice(v) {
+  // 各段纯字母、连字符分隔、Neural 结尾；段数不限（方言音色有四段）。
+  return typeof v === 'string' && /^[A-Za-z]+(?:-[A-Za-z]+)+Neural$/.test(v)
+}
+
+/** 她的声音设置：配置给默认，她每句传的 rate/pitch 优先（fork.55）。 */
+export function resolveVoice(config, args = {}) {
+  const t = config?.tts ?? {}
+  const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d)
+  const clamp = (v, lo, hi, d) => Math.max(lo, Math.min(hi, num(v, d)))
+  const tone = voiceTone(
+    args.rate != null ? args.rate : clamp(t.rate, -50, 50, RATE),
+    args.pitch != null ? args.pitch : clamp(t.pitch, -20, 20, PITCH),
+  )
+  return {
+    voice: validVoice(t.voice) ? t.voice : VOICE,
+    rate: tone.rate,
+    pitch: tone.pitch,
+    volume: clamp(t.volume, 0, 100, VOLUME),
+  }
+}
 
 /** 一次最多说多少字（约 200 字 ≈ 一分钟，再长没人听） */
 const MAX_CHARS = 200
@@ -104,13 +132,14 @@ export function splitForSpeech(text, { maxParts = 4, minChars = 8 } = {}) {
   return parts
 }
 
-/** 合成一段。失败就抛，由调用方决定回退。 */
-async function tts(text, file, tone = {}) {
-  const r = tone.rate ?? RATE
-  const q = tone.pitch ?? PITCH
+/** 合成一段。失败就抛，由调用方决定回退。voice/rate/pitch/volume 由 resolveVoice 算好。 */
+async function tts(text, file, v) {
+  const r = v.rate ?? `${RATE}%`
+  const q = v.pitch ?? `${PITCH}Hz`
+  const vol = v.volume ?? VOLUME
   await run(
     pythonExe(),
-    ['-m', 'edge_tts', '--voice', VOICE, `--rate=${r}`, `--pitch=${q}`, '--text', text, '--write-media', file],
+    ['-m', 'edge_tts', '--voice', v.voice ?? VOICE, `--rate=${r}`, `--pitch=${q}`, `--volume=${vol}%`, '--text', text, '--write-media', file],
     { timeout: 90_000, windowsHide: true },
   )
 }
@@ -172,7 +201,7 @@ export function registerVoice(ctx, deps = {}) {
     defineTool({
       name: 'her_voice',
       description:
-        '把一句话说成声音，发到他手机上的 QQ。只说声音，不带文字；想同时留字就再调一次 her_say。' +
+        '把一句话说成声音，发到{T}手机上的 QQ。只说声音，不带文字；想同时留字就再调一次 her_say。' +
         '200 字以内。',
       parameters: toJsonSchema({
         text: {
@@ -212,14 +241,17 @@ export function registerVoice(ctx, deps = {}) {
           return { ok: false, seconds: 0, note: `太长了（${text.length} 字），一次说 ${MAX_CHARS} 字以内。` }
         }
 
+        // 声音设置：config.tts 给默认，她每句传的 rate/pitch 覆盖（设置页改的是平时的样子）。
+        const { config } = await loadConfig(root)
+        const voiceCfg = resolveVoice(config, args)
+
         const dir = join(root, 'voice')
         try { mkdirSync(dir, { recursive: true }) } catch { /* 已存在 */ }
         const stamp = new Date().toISOString().replace(/[:.]/g, '-')
         const file = join(dir, `v-${stamp}.mp3`)
 
-        // fork.55：语速/音高她自己调（急了快一点，懒了慢一点）。
-        // 音色还是那一副——能调的是这一副嗓子当时的劲儿，不是换一个人。
-        const tone = voiceTone(args?.rate, args?.pitch)
+        // fork.55 + 2026-11-18：语速/音高她自己可调（急了快一点，懒了慢一点）；
+        // 音色与音量只有设置页能改。能调的是这一副嗓子当时的劲儿，不是换一个人。
         // fork.51：分句并发合成，再拼回一条。首声从「整段合成完」提前到
         // 「最长那一句合成完」。任何一步失败都退回整段——不做没验证过的花活。
         // 说话还是**一条**语音：分成好几条发，等于替她决定了几句话。
@@ -231,7 +263,7 @@ export function registerVoice(ctx, deps = {}) {
             const base = `v-${stamp}`
             const names = parts.map((_, i) => `${base}-${i}.mp3`)
             try {
-              await Promise.all(parts.map((p, i) => tts(p, join(dir, names[i]), tone)))
+              await Promise.all(parts.map((p, i) => tts(p, join(dir, names[i]), voiceCfg)))
               await concatMp3(dir, names, `${base}.mp3`, ff.bin)
               made = existsSync(file) && statSync(file).size > 0
             } catch { /* 下面退回整段 */ }
@@ -244,7 +276,7 @@ export function registerVoice(ctx, deps = {}) {
         }
         if (!made) {
           try {
-            await tts(text, file, tone)
+            await tts(text, file, voiceCfg)
           } catch (err) {
             try { if (existsSync(file)) unlinkSync(file) } catch { /* ignore */ }
             const why = String(err?.stderr ?? err?.message ?? err).slice(0, 120)
@@ -252,7 +284,6 @@ export function registerVoice(ctx, deps = {}) {
           }
         }
 
-        const { config } = await loadConfig(root)
         const { events } = await readEvents(root)
         const model = deriveSelfCached(events, { growthDays: config.growthDays })
         // meta 的正文只是给她自己回看用的（her_recall 翻得到），桥只认路径那一段

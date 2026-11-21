@@ -25,7 +25,17 @@ test('client.js 里每个 setXxx 调用都必须有 useState 的定义', async (
   const src = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
   // 前面不能是 `.` 或标识符字符（排除 obj.setFoo( 与 mysetFoo( ）
   const calls = new Set([...src.matchAll(/(?<![.\w$])(set[A-Z]\w*)\s*\(/g)].map((m) => m[1]))
-  const defs = new Set([...src.matchAll(/,\s*(set[A-Z]\w*)\s*\]/g)].map((m) => m[1]))
+  // 1.0.1 上游的云端/备份页引入了几类合法的非 useState 定义，也要认：
+  //   function setCloudPassword()   —— 声明式
+  //   const setParams = (…) => …    —— 局部组合 setter
+  //   patchBackup(patch, setLocal) / cloudField(f, draft, setField) —— 从参数传进来的
+  // 这三条只是放宽「定义」的识别，没有放宽「调用必须有定义」这道闸。
+  const defs = new Set([
+    ...[...src.matchAll(/,\s*(set[A-Z]\w*)\s*\]/g)].map((m) => m[1]),
+    ...[...src.matchAll(/\bfunction\s+(set[A-Z]\w*)\s*\(/g)].map((m) => m[1]),
+    ...[...src.matchAll(/\bconst\s+(set[A-Z]\w*)\s*=/g)].map((m) => m[1]),
+    ...[...src.matchAll(/[(,]\s*(set[A-Z]\w*)\s*[,)]/g)].map((m) => m[1]),
+  ])
 
   assert.ok(calls.size > 50, `只扫到 ${calls.size} 个 setter，正则大概失效了`)
 

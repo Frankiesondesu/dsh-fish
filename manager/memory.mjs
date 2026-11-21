@@ -55,6 +55,32 @@ function dirBytes(dir) {
   return { total, files }
 }
 
+/**
+ * 云端包的字节数与时间（2026-11-18 修）。
+ *
+ * 早期是一个 `fish-vault.tar.gz.enc` 单文件；2026-11 起大包拆成
+ * `fish-vault.tar.gz.enc.part-00/.part-01` 分片。以前只 stat 单文件，找不到就
+ * 返回 0——界面上「包大小 0」看着像坏了，实际有 99 MB。现在优先单文件，
+ * 没有就累加分片。导出是为了单测能造临时目录验。
+ */
+export function pkgBytesOf(dir) {
+  try {
+    const st = statSync(join(dir, 'fish-vault.tar.gz.enc'))
+    return { bytes: st.size, at: st.mtime.toISOString() }
+  } catch { /* 试分片 */ }
+  let total = 0
+  let at = 0
+  try {
+    for (const f of readdirSync(dir)) {
+      if (!/^fish-vault\.tar\.gz\.enc\.part-\d+$/.test(f)) continue
+      const st = statSync(join(dir, f))
+      total += st.size
+      at = Math.max(at, st.mtimeMs)
+    }
+  } catch { /* 目录读不到就当没有 */ }
+  return { bytes: total, at: at ? new Date(at).toISOString() : '' }
+}
+
 /** 账本：行数 + 最后几条事件 + 文件大小。整份读进来（几 MB 量级，比逐行流快）。 */
 export function readLedger(root) {
   const p = join(root, 'events.jsonl')
@@ -155,11 +181,10 @@ async function readCloud(remote = false) {
       out.originMain = await git(dir, ['rev-parse', 'origin/main'])
     } catch { out.originMain = '' }
 
-    try {
-      const st = statSync(join(dir, 'fish-vault.tar.gz.enc'))
-      out.pkgBytes = st.size
-      out.pkgAt = st.mtime.toISOString()
-    } catch { out.pkgBytes = 0 }
+    // 单文件或分片都认（2026-11-18 修：以前只认单文件，分片包被显示成 0）
+    const pkg = pkgBytesOf(dir)
+    out.pkgBytes = pkg.bytes
+    if (pkg.at) out.pkgAt = pkg.at
 
     // 记忆修改树：main 上的快照历史（滚动静默，条数不多）
     try {
@@ -224,14 +249,74 @@ function ledgerByDay(root) {
 }
 
 /**
- * 判定「本机是不是有新记忆还没上去」。
+ * 判定口径（2026-11-17 用户选甲：内容判据）。
  *
- * 为什么不用 git sha 比：vault 的 main 是**滚动静默**——`backup.sh` 每次
- * `commit --amend` 改写 HEAD，所以「本地 main == origin/main」只说明上一次
- * 推送成功了，完全不说明记忆内容有没有变。
+ * 真正在开机时决定「上传还是接管」的是 vault/sync.mjs 的 `compareLedger()`：
+ * 比的是账本前缀——本机 = 云端 + 追加 → 本机新；反过来 → 云端新；前缀对不上 → 分叉。
+ * 它把结论写进 `.fish-vault-sync.json` 的 `decision`。面板应当**如实转述这个结论**，
+ * 而不是自己拿 mtime 另算一套——她一直在写账本，mtime 永远比备份新，那样面板会
+ * 天天误报「有新记忆没上去」，跟开机时真正做的判定打架。
  *
- * 靠得住的判据是时间：`backup.sh` **成功之后**才写 `.fish-vault.state`，
- * 所以 state 的 mtime = 上次备份成功的时刻。账本比它新，就是有东西没上去。
+ * 时间判据保留为 `timeVerdict` 辅助字段（回答「账本在上次备份之后又写过吗」），
+ * 但主判定用内容判据。没有 sync 记录时才降级到时间判据，并标明这是降级。
+ */
+const SYNC_VERDICTS = {
+  same: { kind: 'same', note: '账本内容一致（按账本前缀比对）' },
+  'cloud-unchanged': { kind: 'same', note: '云端快照没变；备份脚本按内容指纹判断要不要传' },
+  upload: { kind: 'local-newer', note: '本机账本较新 → 已按内容判据触发打包上传' },
+  'local-newer': { kind: 'local-newer', note: '本机账本较新 → 待上传（按账本前缀比对）' },
+  takeover: { kind: 'remote-newer', note: '云端账本较新 → 已接管本机' },
+  'remote-newer': { kind: 'remote-newer', note: '云端账本较新 → 待接管（按账本前缀比对）' },
+  'takeover-failed': { kind: 'bad', note: '云端较新，但接管校验失败，已回滚' },
+  blocked: { kind: 'warn', note: '云端较新，但有服务在跑，不自动接管' },
+  'blocked-by-running': { kind: 'warn', note: '云端较新，但有服务在跑，不自动接管' },
+  diverged: { kind: 'bad', note: '账本分叉（前缀对不上）→ 需人工核对，不自动选边' },
+  offline: { kind: 'unknown', note: '云端连不上，本机数据原样保留' },
+  skip: { kind: 'unknown', note: '同步被跳过（没密钥或没账本）' },
+  error: { kind: 'bad', note: '上次同步出错' },
+}
+
+/**
+ * 旧同步记录是否已经过期（2026-11-18 用户要求）。
+ *
+ * 为什么要：sync.mjs 开机同步时落一条结论（如「账本内容一致」），但那条结论
+ * 只对**那一刻**成立。之后账本继续长，界面却一直拿着几天前的结论当现状显示——
+ * 实测 11-12 的记录被当成 11-18 的现状，写着「一致」，而本机其实已经有 251 条
+ * 没上去。这和「读不到却显示旧数据」是同一类误导。
+ *
+ * 判据：账本 mtime 晚于同步记录的时间 = 之后又写过 = 旧结论失效。
+ * 返回那条旧记录的时间（给界面说明「上次同步是什么时候」），没过期返回空串。
+ */
+export function staleSyncOf(sync, ledger) {
+  const syncAt = Date.parse(sync?.at || '') || 0
+  const ledgerAt = Date.parse(ledger?.mtime || '') || 0
+  return syncAt && ledgerAt > syncAt ? (sync.at || '') : ''
+}
+
+/** 给提示文案用的短时间（本地时区）：11月12日 14:27 */
+function fmtSyncAt(iso) {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return String(iso || '')
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/**
+ * 把 sync.mjs 的内容判据结论转成面板判定。没有可认的 decision 时返回 null。
+ * 传了 ledger 就做时效检查：账本在那次同步之后又写过 → 返回 null（调用方降级）。
+ */
+export function verdictFromSync(sync, ledger) {
+  const d = sync && typeof sync.decision === 'string' ? sync.decision : ''
+  const hit = SYNC_VERDICTS[d]
+  if (!hit) return null
+  if (ledger && staleSyncOf(sync, ledger)) return null
+  return { ...hit, source: 'content', decision: d, at: sync.at || '' }
+}
+
+/**
+ * 时间判据（降级用）：`backup.sh` 成功之后才写 `.fish-vault.state`，
+ * 所以 state 的 mtime = 上次备份成功的时刻；账本比它新 = 之后又写过。
+ * 这不是「记忆谁更新」的判据——只回答「备份之后有没有再写」。
  */
 export function verdictOf(ledger, fingerprint) {
   const ledgerAt = ledger?.mtime || ''
@@ -339,6 +424,20 @@ export async function readMemory({ remote = false, phone = false } = {}) {
   const dir = dirBytes(root)
   const byDay = ledgerByDay(root)
 
+  // 主判定用内容判据（sync.mjs 开机时的真实结论）；没有记录、或那条记录已被
+  // 后续写入超过时效，就降级到时间判据——旧结论不许冒充现状（2026-11-18 修）。
+  const staleAt = staleSyncOf(sync.sync, ledger)
+  const contentVerdict = verdictFromSync(sync.sync, ledger)
+  const timeVerdict = verdictOf(ledger, sync.state)
+  const verdict = contentVerdict || {
+    ...timeVerdict,
+    source: 'time',
+    ...(staleAt ? { staleSyncAt: staleAt } : {}),
+    note: staleAt
+      ? `${timeVerdict.note}（上次同步是 ${fmtSyncAt(staleAt)}；那条内容判据已过期，不采用）`
+      : `${timeVerdict.note}（没有同步判据，按时间降级判断）`,
+  }
+
   return {
     at: new Date().toISOString(),
     root,
@@ -351,7 +450,8 @@ export async function readMemory({ remote = false, phone = false } = {}) {
     },
     cloud,
     phone: phoneData,
-    verdict: verdictOf(ledger, sync.state),
+    verdict,
+    timeVerdict,
     byDay,
   }
 }

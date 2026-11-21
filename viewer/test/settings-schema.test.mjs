@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { join, dirname } from 'node:path'
 
 const HERE = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const { SETTINGS } = await import('../settings-schema.mjs')
+const { SETTINGS, CATEGORY_GROUPS, TTS_VOICES } = await import('../settings-schema.mjs')
 const { DEFAULTS } = await import('file:///' + join(HERE, 'dsh-fish', 'lib', 'settings.js').replace(/\\/g, '/'))
 
 test('SETTINGS 的顶层组全部在 /config 白名单里', async () => {
@@ -44,7 +44,7 @@ test('SETTINGS 的每个键都在插件 DEFAULTS 里（打错字会静默失效�
 })
 
 test('kind 合法、danger 项都给了 hint', () => {
-  const kinds = new Set(['num', 'bool', 'window', 'list', 'text'])
+  const kinds = new Set(['num', 'bool', 'window', 'list', 'text', 'select'])
   for (const s of SETTINGS) {
     assert.ok(kinds.has(s.kind), `${s.key} 的 kind=${s.kind} 不在支持清单里`)
     assert.ok(s.label && s.group, `${s.key} 缺 label/group`)
@@ -91,6 +91,16 @@ test('DEFAULTS 里用户可调的叶子键都在 SETTINGS 里（防上游加了�
     // 上游 1.0：代词不是「人格旋钮」，只从 config.json / /config 接口写；
     // 这两项是 @ 扫描的内部时间戳，运行时状态，不做成开关。
     'owner.pronoun', 'at.lastScanAt', 'at.backoffUntil',
+    // 1.0.1/1.0.2 上游：self.pronoun 与 owner.pronoun 同性质（宿主设置页也没有控件，
+    // 只经 /config API 改）；备份/云端的时刻、目标列表与 extras 是运行时状态或
+    // 数据页 patch 管的结构，不是旋钮。passHint 是口令指纹（sha256 前 8 字节），不是提示语。
+    'self.pronoun',
+    'backup.lastAt', 'backup.extras',
+    'cloud.passHint', 'cloud.latestUp', 'cloud.lastAt', 'cloud.lastName', 'cloud.targets',
+    // prompt.* 两项（quietForeignMemory / orderVolatileSections）：上游 /config 的
+    // allowed 白名单里没有 prompt 组，宿主设置页也不画它们——纯 config.json 层的
+    // 行为开关，不进查看器设置页（进了整表提交会被 400 挡回来）。
+    'prompt.quietForeignMemory', 'prompt.orderVolatileSections',
   ])
   const keys = new Set(SETTINGS.map((s) => s.key))
   const missing = []
@@ -103,4 +113,36 @@ test('DEFAULTS 里用户可调的叶子键都在 SETTINGS 里（防上游加了�
   }
   walk(DEFAULTS)
   assert.deepEqual(missing, [], `这些可调键没出现在查看器设置页：${missing.join('、')}`)
+})
+
+/**
+ * 2026-11-18 设置页大类折叠：CATEGORY_GROUPS 是左侧栏的唯一真源。
+ * 上游或本地加新 group 却忘了归类，前端会兜底到「其他」不至于丢，
+ * 但那是兜底、不该常态——这条测试要求在真源里就归好，且每个 group 恰好一处。
+ */
+test('CATEGORY_GROUPS 恰好覆盖全部设置 group（不重不漏）', () => {
+  const allGroups = [...new Set(SETTINGS.map((s) => s.group))]
+  const flat = CATEGORY_GROUPS.flatMap(([, gs]) => gs)
+  assert.deepEqual([...new Set(flat)].sort(), [...allGroups].sort(), '每个 group 恰好落进一个大类，不多不少')
+  assert.equal(flat.length, allGroups.length, '大类列表里不能有重复 group')
+  assert.ok(CATEGORY_GROUPS.every(([name, gs]) => name && gs.length), '每个大类要有名字和至少一个 group')
+  assert.ok(CATEGORY_GROUPS.length >= 4, '大类数量不该突然塌缩（5 类被改成了几类？）')
+})
+
+/** 2026-11-18 TTS 设置：音色下拉 + 三项数值，且下拉值与插件的 voice 形态校验对得上。 */
+test('TTS 设置四项齐全，音色候选合法（不会把非法值写进 edge-tts 命令行）', () => {
+  const tts = SETTINGS.filter((s) => s.key.startsWith('tts.'))
+  assert.deepEqual(tts.map((s) => s.key).sort(), ['tts.pitch', 'tts.rate', 'tts.voice', 'tts.volume'],
+    '音色/语速/音高/音量四项要齐全')
+  const voice = tts.find((s) => s.key === 'tts.voice')
+  assert.equal(voice.kind, 'select', '音色必须是下拉（用户选固定候选）')
+  assert.ok(Array.isArray(TTS_VOICES) && TTS_VOICES.length >= 4, '下拉候选要从模块导出')
+  const validShape = /^[A-Za-z]+(?:-[A-Za-z]+)+Neural$/
+  for (const [val, label] of TTS_VOICES) {
+    assert.match(val, validShape, `候选值 ${val} 不合 voice 形态，会被插件 validVoice 拒掉`)
+    assert.ok(label && String(label).length, `候选 ${val} 缺显示名`)
+  }
+  // 现在的默认音色必须在候选里（否则老配置打开就显示「当前值」那一项，很怪）
+  assert.ok(TTS_VOICES.some(([v]) => v === 'zh-CN-YunxiNeural'), '云希（历史默认）要在候选里')
+  assert.deepEqual(voice.options, TTS_VOICES, '下拉的 options 要指向导出的同一份真源')
 })

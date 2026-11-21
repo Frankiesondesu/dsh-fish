@@ -111,7 +111,8 @@ test('收件箱外的路径一律打不开，且不调管线', async () => {
     for (const p of [outside, '/etc/passwd', 'C:\\Windows\\win.ini', join(inboxDir(root), '..', '..', 'events.jsonl')]) {
       const out = await tool.execute({ path: p })
       assert.equal(out.ok, false, `不该能看 ${p}`)
-      assert.match(out.note, /只能看他递给你的/)
+      // 1.0.7 起回执里的「他」是 {T} 模板（fillOwner 在注册/执行层填回，测试里看到模板原文）
+      assert.match(out.note, /只能看\{T\}递给你的/)
     }
     assert.equal(watch.calls.length, 0, '路径不合法时一次都不该跑管线')
   })

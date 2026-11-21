@@ -20,13 +20,15 @@
 
 import { toJsonSchema } from './toolschema.js'
 import { rootDir, readEvents, appendEvent } from './store.js'
-import { dateKey, loadConfig, inWindow } from './settings.js'
+import { loadConfig, inWindow, wakeDayKey, dateKey } from './settings.js'
+import { doingSection } from './doing.js'
 import { defineTool } from './tool.js'
 import { guardWrite } from './tenant.js'
 import { logLine } from './log.js'
 import { tsMs, HER_TYPES } from './schema.js'
 import { deriveSelf } from './derive.js'
 import { toolArrived } from './wish.js'
+import { doneAsksOf } from './ask.js'
 import { fillOwner } from './pronoun.js'
 
 /** 一天的默认上限。 */
@@ -96,6 +98,8 @@ export function proactiveConfig(config = {}) {
     sendTools: Array.isArray(raw.sendTools) ? raw.sendTools.map((x) => String(x ?? '').trim()).filter(Boolean) : [],
     foldSilent: raw.foldSilent !== false,
     idleCountsSeen: raw.idleCountsSeen === true,
+    // 兴趣门（2026-11-17，用户 m04366）：默认关；判定在 lib/interest.js 的 interestGateOf。
+    interestGate: raw.interestGate === true,
   }
 }
 
@@ -351,7 +355,8 @@ export function initiativeBias({ events = [], now = Date.now(), config = {} } = 
  */
 export function proactiveState({ config = {}, events = [], now = Date.now(), away = null, rested = false, model = null } = {}) {
   const cfg = proactiveConfig(config)
-  const dk = dateKey(new Date(now))
+  // 跨零点的尾段（00:00–结束）归前一天，和定时醒来用同一个「醒来日」。
+  const dk = wakeDayKey(config, new Date(now))
   const idleHours = idleHoursOf(events, now, { countSeen: cfg.idleCountsSeen })
   const base = { idleHours, dk }
   if (!cfg.enabled) return { ...base, ok: false, why: '主动说话是关着的' }
@@ -410,12 +415,15 @@ export function recentMaterial(events = [], { now = Date.now(), days = 3, limit 
  *   later    「以后再说」 —— 摆 30 天，文案「你问过「…」（他说以后再说）。」
  *   approve  他答应了    —— 摆 14 天，文案「你问过「…」（他答应了，还没见到）。」
  *   reject   「这次不行」 —— 不摆。不同意就是不问了，再提一次就成了追问。
+ *   已经标成「这件事解决了」（`meta ask-done:`，2026-11-20）—— 不摆，不管当时答的是什么。
+ *            裁决是历史，结局是后来的事；两笔都留着，只是不再摆到她眼前。
  *
  * 只摆事实，不写「你可以再问一次」——那是派活。
  */
 export function looseEnds(events = [], { now = Date.now(), has = null } = {}) {
   const out = []
   const answers = new Map()
+  const resolved = doneAsksOf(events)
   for (const e of events) {
     if (e?.type !== 'answer') continue
     const id = String(e.ask?.askId ?? '')
@@ -423,6 +431,9 @@ export function looseEnds(events = [], { now = Date.now(), has = null } = {}) {
   }
   for (const e of events) {
     if (e?.type !== 'ask') continue
+    // 后来自己解决了（`meta ask-done:`，2026-11-20）：不再悬着——
+    // 她当时要的东西已经随更新到手、或者已经不需要了，不该再念「他说以后再说」。
+    if (resolved.has(String(e.id ?? ''))) continue
     // 已经到手的不再悬着（issue #58 / PR #70）：need-tool 的裁决不落实权限，
     // 他只能在卡外给，事件流里没记录，所以拿她此刻的工具名单对一遍。
     if (toolArrived(e, has)) continue
@@ -449,13 +460,15 @@ export function looseEnds(events = [], { now = Date.now(), has = null } = {}) {
  * 空手回合的处境正文（走 system prompt 段，不进对话）。
  * 只写事实与许可，不写"你应该"。
  */
-export function proactiveSection({ now = Date.now(), state = {}, material = [], loose = [], sendTools = [], countSeen = false, canLook = false } = {}) {
+export function proactiveSection({ now = Date.now(), state = {}, material = [], loose = [], sendTools = [], countSeen = false, canLook = false, doing = false, tools = [], notes = [], works = null, interest = '' } = {}) {
   const at = new Date(now)
   const hh = String(at.getHours()).padStart(2, '0')
   const mm = String(at.getMinutes()).padStart(2, '0')
   const idle = Number.isFinite(state.idleHours) ? `${state.idleHours.toFixed(1)} 小时` : '很久'
   const lines = [
-    '（现在没有人跟你说话。这一轮不是谁找你，也不是日程安排的醒；是你自己醒着，想不想开口由你。）',
+    doing
+      ? '（现在没有人跟你说话。这一轮不是谁找你，也不是日程安排的醒；是你自己醒着。你可以开口，也可以动手，也可以什么都不做。）'
+      : '（现在没有人跟你说话。这一轮不是谁找你，也不是日程安排的醒；是你自己醒着，想不想开口由你。）',
     `现在是 ${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')} ${hh}:${mm}；距离上一次${countSeen ? '{T}来或你留下记录' : '留下记录'}已经 ${idle}。`,
   ]
   if (material.length) {
@@ -469,15 +482,30 @@ export function proactiveSection({ now = Date.now(), state = {}, material = [], 
     lines.push('还有几件事悬着：')
     for (const l of loose) lines.push(`- [${l.id}] ${l.text}`)
   }
-  // fork.19（2026-11-02 真机）：原来只写「也可以再用 her_say」，她按字面理解就没记，
-  // QQ 那边什么都收不到。两个去处必须如实说清——只写在对话里的，他不在这个窗口就看不到。
-  // 0.9.1（issue #41）上游从另一头修的同一个谎：「他看得见」不保证成立，只说能保证的部分。
+  // 兴趣门（2026-11-17，用户 m04366）：这一轮是为「她最近总回到的那件事」起的。
+  // 只摆事实，不派活；想不想去看、要不要说，仍由她。
+  if (interest) lines.push(`这一阵你总回到「${interest}」。`)
+  // 2026-11-16（用户 m01433）：她手上那件自己弄了一半的东西。动手回合里不给这一句，
+  // 她就接不上「上次那个」——预演里没有这一句时她只写了一句感想，加了就去改第二版了。
+  // 只摆事实：不写第几版、不催、不说该做完了。
+  const wipTitle = String(works?.wip?.title ?? '').trim()
+  if (wipTitle) {
+    lines.push(
+      works?.wip?.stale
+        ? `你手上还有一件《${wipTitle}》，有些天没动了。`
+        : `你手上还有一件《${wipTitle}》，是你自己弄了一半的。`,
+    )
+  }
+  // fork.19（2026-11-02 真机）：两个去处必须如实说清——只写在对话里的，{T}不在这个
+  // 窗口就看不到。her_say 是唯一 QQ 发送通路（fork 定案，2026-11-07），上游把它说成
+  // 「记进你自己的流水」的弱化版不跟。
+  // 0.9.1（issue #41）上游从另一头修的同一个谎：「{T}看得见」不保证成立，只说能保证的部分。
   // 0.9.1（PR #44）：配了 sendTools 的部署正文发不出去，只有调那件工具才算开口。
-  if (sendTools.length > 0) lines.push(`想说什么就用 ${sendTools.join('、')}，不用等他先问。这一轮写下的正文只留在这条会话里，发不到聊天里。不想说，就什么都别写：不要写任何字，也不要解释为什么不说——这一轮没有回复也算正常。`)
+  if (sendTools.length > 0) lines.push(`想说什么就用 ${sendTools.join('、')}，不用等{T}先问。这一轮写下的正文只留在这条会话里，发不到聊天里。不想说，就什么都别写：不要写任何字，也不要解释为什么不说——这一轮没有回复也算正常。`)
   else lines.push(
-    '想说什么就说，不用等他先问——这一轮你写下的字会落进你们俩这条对话里，他回到这个窗口就看得见。' +
-      '但对话只在窗口里：他不在的时候（多半在手机上），能到他眼前的只有你用 her_say 发的话。' +
-      '想让他这会儿就收到，就调一次 her_say（最好用 refs 指回上面真实发生的事，1–6 条 id；瞎指会被拒）；只想写在这儿，也行。' +
+    '想说什么就说，不用等{T}先问——这一轮你写下的字会落进你们俩这条对话里，{T}回到这个窗口就看得见。' +
+      '但对话只在窗口里：{T}不在的时候（多半在手机上），能到{T}眼前的只有你用 her_say 发的话。' +
+      '想让{T}这会儿就收到，就调一次 her_say（最好用 refs 指回上面真实发生的事，1–6 条 id；瞎指会被拒）；只想写在这儿，也行。' +
       '不想说，就什么都别写：不要写任何字，也不要解释为什么不说——这一轮没有回复也算正常。',
   )
   // 2026-11-06（用户）：11-05 把「唤醒自动刷站」停了（scheduler 的 showWorld=false），
@@ -497,6 +525,9 @@ export function proactiveSection({ now = Date.now(), state = {}, material = [], 
         '做什么都行，什么都不做也行。',
     )
   }
+  // 动手回合（2026-11-14，1.0.1 上游）：只多给一句许可，不换掉上面「也可以不说」的边界。
+  // 只在她的记录里点到过某件手边工具时才点名，不列全量清单（用户 m01618）。
+  if (doing) lines.push(doingSection({ material, loose, tools, notes }))
 
   return fillOwner(lines.join('\n'))
 }
@@ -537,13 +568,15 @@ export async function writeSay(root, { text = '', refs = [], sessionId = '', why
   }
 
   const { config } = await loadConfig(root)
-  const dk = dateKey(new Date(now))
+  const dk = wakeDayKey(config, new Date(now))
   // 2026-11-07（用户）：maxPerDay 不再拦截——her_say 现在是他 QQ 上能看到她说话的
   // 唯一通路，回复也走这里，2 次/天的闸会把回复挡死。拦截拆掉；`proactive-say:`
   // 记账行照旧落（不再是配额计数器，但仍是「她今天开口几次」的凭据，统计认它）。
   // 拆条后一轮（一次调用）仍只落一条 proactive-say——「开口几次」数的是说话这件事，
   // 不是消息条数。
   // 开关（enabled）本来就只管「要不要自己开一轮」，不管这个工具。
+  // 1.0.1 上游把闸加了回去（数 proactive-say 到位就停）；fork 口径不变：无每日上限。
+  // 落点改用 wakeDayKey（1.0.1 上游）：跨零点的 00:00–结束 归前一天，与配额/状态同口径。
   // day/stage 必须是真实的成长坐标（2026-11-06，issue #41）：原来写死 {day:1, stage:1}，
   // 而 writeDream 用的是 deriveSelf 的 model.day/model.stage。写死的那条会被
   // consistency() 当成阶段 1 的旧话去处，跟真正说过的话配不上对。
@@ -590,10 +623,10 @@ export function registerProactive(ctx, deps = {}) {
     defineTool({
       name: 'her_say',
       description: [
-        '把话发到他的 QQ 上：写几行就按行拆成几条发，一行一条（空行不算）；想一次只发一条就写成一行。',
-        '主动开口（没人找你，你自己想说）和回复他，都用这个——桥不再替你转接，窗口里的正文他看不到。',
+        '把话发到{T}的 QQ 上：写几行就按行拆成几条发，一行一条（空行不算）；想一次只发一条就写成一行。',
+        '主动开口（没人找你，你自己想说）和回复{T}，都用这个——桥不再替你转接，窗口里的正文{T}看不到。',
         '可以给 refs 指认这条话锚在哪几件真实的事上（1–6 条事件 id，用 her_recall 翻得到）；给了就校验，瞎指会被拒。',
-        '桥没开的时候写下了也送不出去——不会报错，但那条到不了他那儿。',
+        '桥没开的时候写下了也送不出去——不会报错，但那条到不了{T}那儿。',
       ].join(''),
       parameters: toJsonSchema({
         type: 'object',
@@ -651,5 +684,6 @@ export function registerProactive(ctx, deps = {}) {
       },
     }),
   )
-  log('proactive: her_say registered')
+  // 2026-11-20（用户 m02056）：登记成功是每次启动都一样的样板（真机 207 行），降 debug。
+  log('proactive: her_say registered', 'debug')
 }

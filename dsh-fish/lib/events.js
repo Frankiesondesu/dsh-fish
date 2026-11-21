@@ -97,7 +97,9 @@ export const CATALOG = [
         ? `${noHit} 站不住就改，并指出是哪一句话让你改的；站得住就说清它今天又赢了什么。`
         : `${noHit} 你原来那句还站得住吗？站不住就改，站得住就说清为什么。`
       // 2026-10-27（issue #4）：同理，不保证「今天有素材」——只说可能碰到。
-      return `你之前说过：「${b.text}」。今天你碰上了一点可能说明你错了一点点的事——也可能什么都没碰上。不管怎样，自己判断：${tail}`
+      // 2026-11-14（用户 m00704）：把旧句子的 id 一起摆出来。她 70 条认领里只有 9 条带 refs，
+      // her_recall 一次没调用过——不是不想指，是手里没有可指的编号（dreamtable 早就这么做了）。
+      return `你之前说过：「${b.text}」（${b.id}）。今天你碰上了一点可能说明你错了一点点的事——也可能什么都没碰上。不管怎样，自己判断：${tail}`
     },
   },
   {
@@ -556,7 +558,8 @@ export const CATALOG = [
     },
     prompt: (m, ctx) => {
       const line = String(ctx?.lastAfter?.('plan_make') || '').slice(0, 120)
-      return `你跟{T}约好的那件事，到今天该有结果了。${line ? `你当时说的是：「${line}」。` : ''}先说你自己做到没有、做到哪一步；{T}那件，{T}愿意说就说，不追。{T}没做到，也别替{T}圆。`
+      const prog = progressLine(ctx)
+      return `你跟{T}约好的那件事，到今天该有结果了。${line ? `你当时说的是：「${line}」。` : ''}${prog}先说你自己做到没有、做到哪一步；{T}那件，{T}愿意说就说，不追。{T}没做到，也别替{T}圆。`
     },
   },
   {
@@ -575,7 +578,8 @@ export const CATALOG = [
     },
     prompt: (m, ctx) => {
       const line = String(ctx?.lastAfter?.('arc_try_start') || '').slice(0, 120)
-      return `上次你说要试的那件事，现在到哪一步了？${line ? `你当时说的是：「${line}」。` : ''}只说实际发生的：做了什么、卡在哪一步、有没有停下来。`
+      const prog = progressLine(ctx)
+      return `上次你说要试的那件事，现在到哪一步了？${line ? `你当时说的是：「${line}」。` : ''}${prog}只说实际发生的：做了什么、卡在哪一步、有没有停下来。`
     },
   },
   {
@@ -587,7 +591,8 @@ export const CATALOG = [
     },
     prompt: (m, ctx) => {
       const line = String(ctx?.lastAfter?.('arc_try_mid') || '').slice(0, 120)
-      return `这件事到今天该有个说法了：做成了，还是放弃了？${line ? `你当时说的是：「${line}」。` : ''}做成，说清是哪一步起了作用；放弃，也说清是哪一步让你停下的——别说「没时间」。`
+      const prog = progressLine(ctx)
+      return `这件事到今天该有个说法了：做成了，还是放弃了？${line ? `你当时说的是：「${line}」。` : ''}${prog}做成，说清是哪一步起了作用；放弃，也说清是哪一步让你停下的——别说「没时间」。`
     },
   },
 ]
@@ -596,6 +601,19 @@ export const CATALOG = [
 function filledPrompt(t) {
   if (!t || typeof t.prompt !== 'function') return t
   return { ...t, prompt: (...args) => fillOwner(t.prompt(...args)) }
+}
+
+/**
+ * 便条上最近记的那一笔（2026-11-14，用户 m00209）。
+ *
+ * 约定到期、弧的中段与收尾都该看得见这件事**现在做到哪儿**，而不是只剩她当时那句表态。
+ * 有就只说一句；没有就一个字都不加（她没记过进展时，句子跟原来一模一样）。
+ */
+function progressLine(ctx) {
+  const p = ctx?.inProgress
+  if (!p?.progress) return ''
+  const what = String(p.text ?? '').slice(0, 60)
+  return `你便条上那张「${what}」最近记的一笔是：「${String(p.progress).slice(0, 100)}」。`
 }
 
 export function availableFor(m) {

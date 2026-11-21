@@ -20,28 +20,25 @@ import { registerLook } from './look.js'
 import { registerSpeak, speakOn } from './speak.js'
 import { registerRecall } from './recall.js'
 import { registerHerDiary } from './herdiary.js'
+// 2026-11-18（用户 m01161）：立场是自动长出来的，她得能核对来源、也能整条撤掉。
+import { registerHerStance } from './stance.js'
 import { registerWatch } from './watch.js'
-import { registerZoom } from './zoom.js'
-import { registerHerOpen } from './herfile.js'
-import { registerLocalWatch } from './localwatch.js'
+// fork 独有工具的 import 收拢到 forktools.js（B 方案第一类，2026-11-18）；
+// 调用见下方 for 数组里的两处 forkToolRegistrars* 展开。顺序/包装/disposers 未变。
+import { registerSkillCatalogGuard, sweepCaches,
+  forkToolRegistrarsBeforeSub, forkToolRegistrarsAfterAsk } from './forktools.js'
 import { registerSub } from './sub.js'
 import { registerLetter } from './letter.js'
 import { registerNote } from './note.js'
 import { registerAppoint } from './appoint.js'
+import { registerMake } from './make.js'
 import { registerBringBack } from './keep.js'
 import { registerAsk } from './ask.js'
-import { registerAlarm } from './alarm.js'
-import { registerHelp } from './help.js'
-import { registerVoice } from './voice.js'
-import { registerMeme } from './meme.js'
-import { registerWorld } from './world.js'
-import { registerDraw } from './draw.js'
-import { registerFormula } from './formula.js'
-import { registerSpace } from './space.js'
 import { registerPronounAsk } from './pronounask.js'
 import { answerCard } from './cardanswer.js'
 import { registerDream } from './dream.js'
 import { registerProactive } from './proactive.js'
+import { registerDoingHooks } from './doing.js'
 import { registerObserve } from './observe.js'
 import { startScheduler } from './scheduler.js'
 import { registerTurns } from './turns.js'
@@ -51,8 +48,8 @@ import { noteRoot } from './homes.js'
 import { writeSelfDoc } from './selfdoc.js'
 import { claimRoot, beatRootState, releaseRoot, HEARTBEAT_MS } from './tenant.js'
 import { rootMovedAway } from './move.js'
+import { setRiskLog } from './bili.js'
 import { registerToolRestrict } from './restrict.js'
-import { registerSkillCatalogGuard } from './skillcatalog.js'
 // `clearWakeSection` 在 dispose 里用：它挂在 system prompt 段上，是个模块级变量，
 // 停用时不清的话下次启用会带着上一次的残留（2026-10-25）。
 import { clearWakeSection, registerIdentity } from './identity.js'
@@ -60,9 +57,8 @@ import { registerPossession } from './possess.js'
 import { withUseDuringRegistration } from './use.js'
 
 import { checkUpgrade } from './upgrade.js'
-import { sweepCaches } from './sweep.js'
 import { checkHost, readHostVersion } from './hostver.js'
-import { logBoot, makeLogger } from './log.js'
+import { levelLog, logBoot, makeLogger } from './log.js'
 
 export const name = 'dsh-fish'
 
@@ -70,7 +66,7 @@ export const name = 'dsh-fish'
  * 版本号，必须和 package.json 的 version 一样（test/boot.test.mjs 盯着）。
  * 不只是日志：升级自检和设置页的「检查更新」拿它当「正在跑的版本」。
  */
-export const VERSION = '1.0.0'
+export const VERSION = '1.0.7'
 
 // ⚠️ 一个数组写全，不要拆成对象
 // 2026-10-30（m02961）：`userQuestions` **不再写进 inject**。写进 inject 的东西缺一个，
@@ -88,6 +84,14 @@ export function apply(ctx, baseConfig = {}) {
   // 自己的日志（落 ~/.dsh-fish/logs/，带滚动），同时继续转发宿主 logger。
   // 为什么要自己写一份：宿主的 logger 不回读，出事之后现场就没了。
   const logger = makeLogger(ctx, root)
+  // 2026-11-20（用户 m03134 第 12 轮）：B站风控熔断在 bili.js 模块层，拿不到 root/logger——
+  // 命中熔断后读/写全被静默挡住，日志里一个字都没有（用户只看到「她今天没动静」）。
+  // 在这里接一次出口，只接一次，避免各路由临时建的 client（有的传 `log: () => {}`）把它冲成静音。
+  setRiskLog((level, msg) => (level === 'warn' ? logger.warn : logger.info)(`[dsh-fish] ${msg}`))
+  // 2026-11-20（用户 m02056）：给那些「只收一个裸 log」的模块用的包装——
+  // 调用点末尾多写一个 `'debug'` 就真的落成 debug 级，不再被当成正文的第二个参数。
+  // 启动样板（屋子就绪 / 身份段挂上 / her_say 登记 / 工具面收窄）全走这条。
+  const plog = levelLog(logger)
   // 工具面收窄的结果（给自检读）。applied 是"真的挂上过几次"，
   // 不是"注册了没有"——注册了但没匹配到 agent 等于没生效，这两件事必须分开。
   let restrictState = { ok: false, applied: 0, why: 'not attempted', allow: [] }
@@ -109,6 +113,9 @@ export function apply(ctx, baseConfig = {}) {
   let stopped = false
   // 正在认领的那次：shutdown 要等它放开，新实例才不会把旧认领读成「被占着」
   let claiming = null
+  // 宿主版本号对不上的那次「已经提醒过」的指纹（2026-11-20 用户 m02056）：
+  // 同一种对不上只 warn 一次；换了宿主版本才再提醒。
+  let hostWarnedFor = ''
   // 在途的那次心跳：放开之前要等它，不然它会把放开的认领写回去
   let beating = null
 
@@ -130,7 +137,14 @@ export function apply(ctx, baseConfig = {}) {
       const found = readHostVersion()
       install.host = found ? checkHost({ version: found.version }) : checkHost({ version: '' })
       if (!install.host.ok) {
-        logger.warn(`[dsh-fish] ${install.host.why}（插件声明的范围：${install.host.range}）。插件照常跑，但这个组合没测过。`)
+        // 2026-11-20（用户 m02056）：同一种「对不上」只 warn 一次（真机 36 行同样的话）。
+        // 「读不到版本号」在桌面版是常态（宿主在 app.asar 里），每次启动都提醒等于噪声；
+        // 换宿主版本、或从 unknown 变成 older/newer 时才再提醒一次。
+        const key = `${install.host.status}|${install.host.version}|${install.host.range}`
+        if (key !== hostWarnedFor) {
+          hostWarnedFor = key
+          logger.warn(`[dsh-fish] ${install.host.why}（插件声明的范围：${install.host.range}）。插件照常跑，但这个组合没测过。`)
+        }
       }
     } catch (err) {
       install.host = { ...install.host, status: 'unknown', why: String(err?.message ?? err).slice(0, 120) }
@@ -317,7 +331,7 @@ export function apply(ctx, baseConfig = {}) {
         // 工具面也要跟着收——否则身份文档说她有、伸手却是空的。
         // her_say 不看开关，在 FISH_TOOLS 基线里（以前这里传的 proactive 早就没人读了）。
         dream: config?.dream?.enabled !== false,
-        log: (...a) => logger.info(...a),
+        log: plog,
         onResult: (r) => { restrictState = r },
       })
       if (typeof off === 'function') disposers.push(off)
@@ -349,7 +363,7 @@ export function apply(ctx, baseConfig = {}) {
     }
     if (stopped) return
     try {
-      const off = registerIdentity(ctx, { root, herDir, log: (...a) => logger.info(...a) })
+      const off = registerIdentity(ctx, { root, herDir, log: plog })
       if (typeof off === 'function') disposers.push(off)
     } catch (err) {
       logger.warn('[dsh-fish] 身份段没挂上', err?.message ?? err)
@@ -371,7 +385,7 @@ export function apply(ctx, baseConfig = {}) {
         root,
         preset: config?.tools?.preset ?? '',
         tenant: tenancy.tenant,
-        log: (...a) => logger.info(...a),
+        log: plog,
       })
     } catch (err) {
       home = { ok: false, why: String(err?.message ?? err).slice(0, 160), wsId: '', sessionId: '' }
@@ -385,7 +399,7 @@ export function apply(ctx, baseConfig = {}) {
       // 屋子是空的（上一次开了但从没说过话）时，侧栏不会显示它——见 sessionVisible。
       // 启动时就叫一声，免得用户重启后以为"人不见了"。
       try {
-        const woke = await wakeIfBlank(ctx, { sessionId: home.sessionId, root, log: (...a) => logger.info(...a), freshOnly: !home.reused })
+        const woke = await wakeIfBlank(ctx, { sessionId: home.sessionId, root, log: plog, freshOnly: !home.reused })
         if (woke.woke) logger.info('[dsh-fish] 屋子是空的，已经叫了她一声')
       } catch (err) {
         logger.warn(`[dsh-fish] 启动唤醒失败：${String(err?.message ?? err).slice(0, 120)}`)
@@ -462,13 +476,13 @@ export function apply(ctx, baseConfig = {}) {
           () => registerRecall(ctx, { root, reach: config?.recall }),
           // issue #7：日记不进事件流，所以她需要一个只读的窗口回头翻（her_diary）。
           () => registerHerDiary(ctx, { root }),
+          // 2026-11-18（用户 m01161）：清单上每条立场由哪几次长出来、编号是什么，
+          // 只读给她看；撤销仍走她已有的 growth_commit（revise + refs 多条）。
+          () => registerHerStance(ctx, { root }),
           () => registerWatch(ctx, { root, tenant: tenancy }),
-          // fork.35（2026-11-03）：看过之后把某一格放大重看。不占额度，同一条一天最多 3 次。
-          () => registerZoom(ctx, { root, tenant: tenancy }),
-          // fork.47（2026-11-05）：他 QQ 递过来的文件落到 home/inbox，她调 her_open 自己读。
-          () => registerHerOpen(ctx, { root }),
-          // 2026-11-06：他直接递过来的本地视频，走同一条 vs 管线（input 换成本地路径）。
-          () => registerLocalWatch(ctx, { root, tenant: tenancy }),
+          // fork 第一组工具（zoom / her_open / local_watch）——注册闭包在 forktools.js，
+          // 仍在这个 withUse 包装的循环里执行，顺序与 disposers 收集都不变。
+          ...forkToolRegistrarsBeforeSub({ ctx, root, tenancy }),
           // 1.0（用户 m04014）：字幕按句给，不按篇给。她想知道"里面说了哪几句"
           // 的时候自己去查；不自动喂，一次最多三句。
           () => registerSub(ctx, { root, tenant: tenancy }),
@@ -479,37 +493,28 @@ export function apply(ctx, baseConfig = {}) {
           // （2026-11-08，用户 m00442）：通用预约簿。她约他几天后做一件事，
           // 到那天醒来先想起它；只存 appointments.json，不进事件流（同 notes，不污染成长计数）。
           () => registerAppoint(ctx, { root, tenant: tenancy }),
+          // 1.0.4（2026-11-16，用户 m00002 / m00130）：她做成的东西留在家里。
+          // 两个工具：her_make 留下/改一版/收尾，her_work 把上一版读回来。
+          // 常驻注册，跟「自己找点事做」那个开关无关——东西已经在家里了，
+          // 关了开关也不能让她点不开自己的东西。同样只存 works.json + works/，不进事件流。
+          () => registerMake(ctx, { root, tenant: tenancy }),
           // 0.6.17：纪念品。她只能「问」，真带回去要那个人在出门页点头。
           () => registerBringBack(ctx, { root, tenant: tenancy }),
           // 0.7.6（2026-10-30 m01274）：请求事件。每天 1 次、每周 3 次；只有 time / rest 真会改东西。
           () => registerAsk(ctx, { root, tenant: tenancy }),
-          // fork.43（2026-11-04）：她自己定一个时刻。到点叫醒她一次，只能落在作息窗口内。
-          () => registerAlarm(ctx, { root, tenant: tenancy }),
-          // fork.44（2026-11-04）：查工具说明。说明书不常驻上下文，按需取（lib/toolguide.js）。
-          () => registerHelp(ctx, { root }),
-          // fork.46（2026-11-04）：把一句话说成声音。说不说由她定，不是自动管道。
-          () => registerVoice(ctx, { root, tenant: tenancy }),
-          // fork.53（2026-11-05）：发一张表情。文件名就是它的意思，挑哪张由她定。
-          () => registerMeme(ctx, { root, tenant: tenancy }),
-          // 2026-11-06：**她自己要的**（11-05 ask_owner 问天气/日期，一天没人答）。
-          () => registerWorld(ctx, { root }),
-          // 2026-11-08：**她自己要的**（11-08 ask_owner「能不能给我一样能把算式排成图片的东西」，
-          // 他在卡片上点了可以）。做的是白板画笔：构图由她定，渲染只是执行她的每一笔。
-          () => registerDraw(ctx, { root, tenant: tenancy }),
-          // 2026-11-09：她用了两天 her_draw，评价「讲数学题用画图还是难用」。
-          // 白板收坐标、适合示意图；这个是收**一段稿子**，成段推导用它（Edge 无头 + MathJax）。
-          () => registerFormula(ctx, { root, tenant: tenancy }),
-          // 2026-11-10：**她自己要的**（11-10 ask_owner「给我一个我能读也能写的小文件夹」，
-          // 他在卡片上点了可以）。永久文件夹：只存文字，跨重启跨会话都在，不进账本。
-          () => registerSpace(ctx, { root, tenant: tenancy }),
+          // fork 第二组工具（alarm/help/voice/meme/world/draw/formula/space）——同上，
+          // 闭包在 forktools.js，仍在这个循环里按原顺序执行。
+          ...forkToolRegistrarsAfterAsk({ ctx, root, tenancy }),
           // 0.8.1 起（2026-10-30 m02837）：梦 A 案——醒来记一句。0.9.0 起公开（不再挂 .dev）。
           // issue #127 C 案（2026-11-12）：不知道怎么称呼主人时，她自己问一次
           // （他 / 她 / TA）。点谁由人决定，写配置由插件做——她写不了 config。
           () => registerPronounAsk(ctx, { root, tenant: tenancy }),
           // 0.8.1 起（2026-10-30 m02837）：梦 A 案——醒来记一句。0.9.0 起公开。
           () => registerDream(ctx, { root, tenant: tenancy }),
-          // 0.8.1 起（2026-10-30 m04610）：主动说话。guardWrite 要的是 tenancy。
-          () => registerProactive(ctx, { root, tenant: tenancy, log: (...a) => logger.info(...a) }),
+          // 0.8.1 起（2026-10-30 m04610）：主动说话——她自己判断有没有话想说。0.9.0 起公开。
+          // 2026-10-30 真机：这里原来只有 { root, log }，guardWrite 拿到 undefined 的 state，
+          // checkCaller(undefined) 每次都判「不在这个家」；写入守卫要的是 tenancy。
+          () => registerProactive(ctx, { root, tenant: tenancy, log: plog }),
         ]) {
           try {
             const d = reg()
@@ -526,6 +531,11 @@ export function apply(ctx, baseConfig = {}) {
     const obs = registerObserve(ctx, { root, version: VERSION, tenancy, install, compat })
     if (obs?.dispose) disposers.push(() => obs.dispose())
 
+    // 动手回合的闸与记账（2026-11-14，用户 m01237）：只在主动回合里生效，
+    // 他自己找她、定时叫醒都不经过；拿不到会话时一律放行。
+    const doingOff = registerDoingHooks(ctx, { root, log: (...a) => logger.info(...a) })
+    if (doingOff) disposers.push(doingOff)
+
     // 生物钟：把屋子信息一起传下去。她每晚醒来说话要落进**同一个**会话，
     // 不是每晚新开一个藏起来的会话（用户定案：打开侧栏就该看见她）。
     //
@@ -538,9 +548,15 @@ export function apply(ctx, baseConfig = {}) {
       wsId: home.wsId,
       sessionId: home.sessionId,
       log: (...a) => logger.info(...a),
+      // 2026-11-20（用户 m02056）：调度器以前只有一条 info 车道，tick/wake/proactive
+      // 这些真失败也写成 info，`grep warn` 一条抓不到。现在给它两条真车道。
+      logWarn: (...a) => logger.warn(...a),
+      logError: (...a) => logger.error(...a),
     })
 
-    logger.info(
+    // 2026-11-20（用户 m02056）：这行每次启动都一模一样（真机 282 行），降 debug。
+    // 想看回来：设 DSH_FISH_LOG_DEBUG=1 再启动。
+    logger.debug(
       `[dsh-fish] 启动 · 第 ${model.day} 天 · 阶段 ${model.stage}(${model.stageName}) · 判断 ${model.beliefCount} 条 · 根 ${root}`,
     )
 
@@ -578,8 +594,14 @@ export function apply(ctx, baseConfig = {}) {
     try { scheduler?.dispose?.() } catch { /* ignore */ }
     try { clearWakeSection() } catch { /* ignore */ }
     for (const d of disposers) { try { d() } catch { /* ignore */ } }
+    // 临走前抢刷一次兜底备份（用户 m00597）：谁也不知道哪次启动是最后一次，
+    // 关机前这一下是最后的机会。跟 released 一起 race，且自带 2 秒上限——
+    // 磁盘卡住时不能把卸载也挂住，依赖这个插件的服务还在等它。
+    const flushed = Promise.resolve()
+      .then(() => scheduler?.flushBackup?.())
+      .catch(() => {})
     // 磁盘卡住时别把卸载也挂住，依赖这个插件的服务要等它。用不 ref 的定时器，它不该拖住进程
-    return Promise.race([released, sleep(2000, undefined, { ref: false })])
+    return Promise.race([Promise.all([released, flushed]), sleep(2000, undefined, { ref: false })])
   }
 
   // 宿主的 cordis 4 没有 'dispose' 事件，也不管 apply 返回的 { dispose }，只认 ctx.effect。

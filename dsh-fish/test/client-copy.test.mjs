@@ -28,9 +28,14 @@ function stateIndex(src) {
   const start = src.indexOf('function FishSection()')
   const end = src.indexOf('function apply(ctx)', start)
   assert.ok(start > 0 && end > start, '要能定位 FishSection')
+  // FishSection 之后、apply 之前还定义着别的组件（压力胶囊等），它们自己的 useState
+  // 不该算进设置页的下标表；切到 FishSection 自己的结尾。
+  const body = src.slice(start, end)
+  const cut = body.indexOf('\n    function ')
+  const scope = cut > 0 ? body.slice(0, cut) : body
   const out = {}
   let i = 0
-  for (const line of src.slice(start, end).split('\n')) {
+  for (const line of scope.split('\n')) {
     if (/^\s*\/\//.test(line) || !line.includes('useState(')) continue
     const m = line.match(/const \[(\w*),\s*set\w+\] = useState\(/)
     if (m && m[1]) out[m[1]] = i
@@ -212,7 +217,7 @@ test('主观能动性：劲儿按时间攒，只在醒的时段里看，桌上�
   const { render } = await mount({ state: stateWith(), tab: 'grow' })
   const note = card(render(), '主观能动性').note
   assert.doesNotMatch(note, /桌上越有可说的东西，攒得越快/, '桌上的东西是一次性加一点，不是越攒越快')
-  assert.match(note, /每天几点醒/, '要说只在醒的时段里看')
+  assert.match(note, /她醒着的时间段/, '要说只在醒的时段里看')
   assert.match(note, /半小时/, '要说多久看一次')
   assert.match(note, /桌上也有东西，才自己开一轮/, '空桌不开要写出来')
 })
@@ -249,11 +254,20 @@ test('字数上限只加在事件卡和 /say 递进来的话上', async () => {
   assert.match(hint, /主动搭话那一轮不带/)
 })
 
-test('醒的时段：起止填成同一时刻会被换回默认，界面要先说', async () => {
+test('醒的时段：说清哪些会自己醒、过了结束时间不再醒、哪些随时能叫醒', async () => {
   const { render } = await mount({ state: stateWith(), tab: 'grow' })
-  const hint = hintOf(render(), '每天几点醒')
-  assert.match(hint, /起止不能是同一时刻/, `说明：${hint}`)
-  assert.match(hint, /20:00–23:00/)
+  const hint = hintOf(render(), '她醒着的时间段')
+  assert.match(hint, /定时醒来、空醒、主动搭话/, `说明：${hint}`)
+  assert.match(hint, /过了结束时间，她不会再自己醒/)
+  assert.match(hint, /任何时间都能把她叫醒/)
+  assert.doesNotMatch(hint, /20:00–23:00/, '不再说会被静默换回默认值')
+})
+
+test('醒的时段：起止填成同一时刻就地报错，并告诉用户全天怎么写', async () => {
+  const { render } = await mount({ state: stateWith(), tab: 'grow', wakeFrom: '08:00', wakeTo: '08:00' })
+  const box = text(field(render(), '她醒着的时间段'))
+  assert.match(box, /开始和结束不能是同一时刻/)
+  assert.match(box, /要全天，请设 00:00–23:59/)
 })
 
 // ---------------------------------------------------------------------------
@@ -480,12 +494,12 @@ test('换新会话带几轮原话：有自己的说明，写 0 等于不带', as
   assert.match(hint, /0 = 不带/)
 })
 
-test('记得很牢不是永远：90 天没碰会掉档，身份段只列 5 条', async () => {
+test('记得很牢不是永远：90 天没碰会掉档，身份段只列 3 条', async () => {
   const { render } = await mount({ state: stateWith(), tab: 'memory', mem: { events: 3, diaries: 0 } })
   const c = card(render(), '记忆')
   assert.doesNotMatch(c.all, /固定只代表她忘不掉/, '固定会掉档，也可能被挤出身份段')
   assert.match(c.all, /90 天没再被提起或检验/)
-  assert.match(c.all, /最多列 5 条/)
+  assert.match(c.all, /最多列 3 条/)
 })
 
 // ---------------------------------------------------------------------------
@@ -522,7 +536,6 @@ test('数字越界时，报错里的名字和控件上的一样', async () => {
     ['bili', '随机多等'],
     ['bili', '每天回复几条'],
     ['memory', '聊满多少轮换新会话'],
-    ['memory', '换新会话时带几轮原话'],
     ['memory', '身份段字数'],
   ]) {
     const box = await typeOutOfRange(tab, label)
@@ -604,6 +617,63 @@ test('她的请求：放一天没人答会自动记成以后再说，之后补�
   assert.match(note, /补答不了/)
 })
 
+test('这事已经过去了：第一下只把话说明白，按了确定才记账', async () => {
+  // 2026-11-20 用户 m00849：不加撤销，改成二次确认——先把这一笔记什么、记完她会怎样说清楚。
+  const ask = { id: 'ask_1', question: '想要一个能读 PDF 的工具', verdict: null, done: false }
+  const posted = []
+  const restore = stubFetch({
+    '/ask': (path, opts) => {
+      if (opts && opts.method === 'POST') { posted.push(JSON.parse(opts.body)); return { ok: true } }
+      return { pending: [], items: [ask] }
+    },
+  })
+  try {
+    const app = await mount({ state: stateWith(), tab: 'home', asks: { pending: [], items: [ask] } })
+    const first = card(app.render(), '她的请求')
+    assert.ok(first.all.includes('这事已经过去了'), `按钮：${first.all}`)
+    assert.ok(!first.all.includes('这件事已经解决了'), '不再替她宣布「这件事已经解决了」')
+    button(first.node, '这事已经过去了').props.onClick()
+    const second = card(app.render(), '她的请求').all
+    assert.equal(posted.length, 0, '点第一下不该写账')
+    assert.match(second, /后来的结局/)
+    assert.match(second, /这一笔也撤不回来/)
+    assert.match(second, /确定这件事已经为她解决了吗/)
+    button(app.render(), '确定，这事已经过去了').props.onClick()
+    for (let i = 0; i < 8 && !posted.length; i += 1) await Promise.resolve()
+    assert.deepEqual(posted, [{ action: 'done', askId: 'ask_1' }])
+  } finally { restore() }
+})
+
+test('已经过去的那张卡：状态字换了，也不再出按钮', async () => {
+  const ask = { id: 'ask_9', question: '想换个作息', verdict: 'later', done: true }
+  const { render } = await mount({ state: stateWith(), tab: 'home', asks: { pending: [], items: [ask] } })
+  const c = card(render(), '她的请求')
+  assert.ok(c.all.includes('已经过去'), `状态字：${c.all}`)
+  assert.equal(findAll(c.node, (n) => n.type === 'button' && text(n) === '这事已经过去了').length, 0)
+  assert.ok(!c.all.includes('已经解决'), '状态字不再说「已经解决」')
+})
+
+test('第三个选项不再被记成一句空的「以后再说」：点中的原文跟着走（用户 m03230）', async () => {
+  const ask = { id: 'ask_c', question: '那条评论是我去删还是你来？', options: ['可以', '这次不行', '我来改'], verdict: null, done: false }
+  const posted = []
+  const restore = stubFetch({
+    '/ask': (path, opts) => {
+      if (opts && opts.method === 'POST') { posted.push(JSON.parse(opts.body)); return { ok: true } }
+      return { pending: [ask], items: [] }
+    },
+  })
+  try {
+    const app = await mount({ state: stateWith(), tab: 'home', asks: { pending: [ask], items: [] } })
+    button(app.render(), '我来改').props.onClick()
+    for (let i = 0; i < 8 && !posted.length; i += 1) await Promise.resolve()
+    assert.deepEqual(posted, [{ action: 'answer', askId: 'ask_c', verdict: 'later', reason: '我来改' }])
+    posted.length = 0
+    button(app.render(), '以后再说').props.onClick()
+    for (let i = 0; i < 8 && !posted.length; i += 1) await Promise.resolve()
+    assert.deepEqual(posted, [{ action: 'answer', askId: 'ask_c', verdict: 'later', reason: '' }], '真的「以后再说」不该带原文')
+  } finally { restore() }
+})
+
 test('重开、重新搭一间之后，指到「状态」页的「现在叫醒大肥鱼」', async () => {
   // 重置卡本身
   {
@@ -668,4 +738,36 @@ test('导出报告时没有正文：别让人去点只管显示的「展开报�
   const note = noteOf(app.render())
   assert.ok(note, '没有正文时要说一句')
   assert.doesNotMatch(note, /展开报告/, `「展开报告」只切换显示，不取数据：${note}`)
+})
+
+// ---------------------------------------------------------------------------
+// 字幕一次读多少（issue #155，2026-11-21 用户 m01746）
+// ---------------------------------------------------------------------------
+
+test('她一次读多少字幕：页面上两档可选，选完界面跟着变', async () => {
+  const s = stateWith({
+    config: {
+      window: ['20:00', '23:00'], daily: { events: 1, questions: 1 }, diary: {}, absenceAfterDays: 3,
+      bili: { enabled: true, sub: true, read: 'page' },
+    },
+  })
+  const app = await mount({ state: s, tab: 'bili' })
+  app.render()
+  app.runAutosave() // 首屏只记基线
+
+  const selOf = () => findAll(field(app.render(), '她一次读多少字幕'), (n) => n.type === 'select')[0]
+  const sel = selOf()
+  assert.ok(sel, '要有一个「她一次读多少字幕」的下拉')
+  assert.deepEqual(sel.children.map((o) => o.props.value), ['page', 'whole'], '只有两档')
+  assert.match(text(sel), /一页 2800 字/)
+  assert.match(text(sel), /一次读完（单条上限 3 万字）/)
+  assert.equal(sel.props.value, 'page', '盘上是一页，就显示一页')
+
+  const hint = hintOf(app.render(), '她一次读多少字幕')
+  assert.match(hint, /一小时的视频约 10 页/)
+  assert.match(hint, /单条上限 3 万字，超过就退回一页页读/)
+  assert.match(hint, /整篇会一次占掉几万 token/, '代价要说在人能看见的地方')
+
+  sel.props.onChange({ target: { value: 'whole' } })
+  assert.equal(selOf().props.value, 'whole', '选了整篇，界面上的值要跟着变')
 })

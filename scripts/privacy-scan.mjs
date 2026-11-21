@@ -67,6 +67,9 @@ const ALLOW_UPSTREAM_EXAMPLES = new Set([
   ['C:', 'Users', '你'].join(BS),
   ['C:', 'Users', '…'].join('/'),
   ['a.b', 'c.com'].join('@'),
+  // 1.0.7 上游 cloudtargets.js 的 SMTP 表单 placeholder（教科书占位邮箱，不是真人）。
+  // 只放精确整串——qq.com 整个域不能放，真 QQ 邮箱恰是要拦的。
+  'you' + '@' + 'qq.com',
   '138' + '12345678',
   // 0.9.7 上游 PR #102–#104 的作者邮箱：公开在 GitHub 提交里，不是房主隐私。
   // 用拼接写法，避免扫描器扫到自己源码时自触发（同上面几条）。

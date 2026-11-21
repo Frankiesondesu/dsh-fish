@@ -55,7 +55,16 @@ import { rootDir, readEvents, readState, appendEvent } from './store.js'
 import { loadConfig, dateKey } from './settings.js'
 import { parseWatchIntent, handText, extractBvids } from './intent.js'
 import { recordHandFromLink } from './hand.js'
-import { homeStatus, bumpTurns, rotateTalkSession, adoptTalkSession } from './home.js'
+import { rememberHuman, clearHuman } from './cue.js'
+import {
+  homeStatus,
+  bumpTurns,
+  rotationHold,
+  rotateTalkSession,
+  adoptTalkSession,
+  armHandoffFor,
+  clearHandoffCarry,
+} from './home.js'
 import { shouldRotate, sessionSurfaceBytes } from './rotate.js'
 import { addExchange, amendLastExchange, recentExchanges } from './talkmem.js'
 import { logExchange } from './talklog.js'
@@ -67,8 +76,9 @@ import { hearTurn, rememberGroupWord } from './hear.js'
 import { stripToolMarkup, hasToolMarkup } from './markup.js'
 import { stripTranscriptTail } from './transcript.js'
 import { stripEchoedStep } from './echo.js'
-import { clearWakeSectionFor } from './identity.js'
+import { clearWakeSectionFor, getWakeSection } from './identity.js'
 import { isChannelSession } from './channels.js'
+import { disarmHandoff, handoffShown } from './handoff.js'
 
 /**
  * 我们自己 prompt 进去的消息，rpcId 会带这些前缀。
@@ -77,7 +87,9 @@ import { isChannelSession } from './channels.js'
  * rpcId 是它们唯一的记号（见 classifyMessage）。名单漏一个，那条消息就会：
  * 在日志里多一行「认不出来源」；如果它来自别的会话，还会被当成「他来过」。
  *
- * `carry` 是换会话前请她留话那条（home.js 的 `carry-ask-`，2026-11-06）。
+ * `carry` 是 2026-11-06 到 2026-11-15 之间那条「换会话前请她留一句话」的提问
+ * （home.js 的 `carry-ask-`）；2026-11-15（用户 m02909）提问已删，前缀留着是为了
+ * 老会话回放和前缀里的老消息还能认出来，不要再拿它发新东西。
  * `outing` 是出门首轮（observe.js 的 `outing-<sessionId>-`，2026-11-08）。
  */
 const PLUGIN_RPC = /^(wake|say|boot|report|letter|sleep|nudge|probe|turn|sys|carry|outing)[-_]/i
@@ -244,8 +256,9 @@ const ADOPT_WINDOW_MS = 10 * 60_000
  * kind:'user'；桥接插件只能走这个入口，传不进 source。要求时区等于要求每个桥
  * 都记得一个「可选」字段，忘了就静默不算他来过。
  * 现在「有 rpcId」也认作人：我们自己的 prompt 都带 PLUGIN_RPC 前缀，先被上面
- * 那条挡掉；possess.js 的交接句和 sessionnote.js 的便条直接 append，没有 rpcId，
- * 仍留在 unknown。
+ * 那条挡掉；possess.js 的交接句和 sessionnote.js 的便条直接 append，没有 rpcId。
+ * 便条（2026-11-14，issue #136）另用 `source.fish:'note'` 标出来，归 'plugin'；
+ * possess.js 的交接句仍留在 unknown。
  *
  * 2026-11-03（一条鱼多间房）多一档 'group'：外渠道可以在 source.scene 里
  * 声明这是群聊。群聊里的话不是他来找过她，总线那一层直接丢掉，不写 seen、
@@ -299,6 +312,11 @@ export function classifyMessage(data) {
   // 宿主拼的上下文 / 定时消息 / 工具回灌 / 她自己说的话：都不是他
   if (MACHINE_KINDS.has(kind) || kind.startsWith('plugin:')) return 'context'
   if (MACHINE_FORMS.has(src.form)) return 'context'
+  // 2026-11-14（issue #136）：便条卡片保留 kind:'user'——前端只有它画成用户气泡，
+  // 换成别的 kind 会折叠成回合触发条，@ 正文默认看不见。所以另用插件自己的标记
+  // 认来源。便条是插件投进去的话术，不是他来找过她：归 'plugin'，不涨轮数、
+  // 不写 seen、不进冷落检测。
+  if (src.fish === 'note') return 'plugin'
   const rid = String(src.rpcId ?? '')
   // 桥登记过这条 requestId 的来历，就按它说的算（2026-11-09，issue #96）。
   // 这一条必须排在「带 rpcId 就当人」前面：prompt() 送来的群聊和定时提醒
@@ -424,9 +442,8 @@ function cleanSay(text) {
  * 模型侧工具调用标记的清洗在 `lib/markup.js`（issue #25）。
  *
  * 这里没有内联实现，是因为读同一份 assistant 正文的地方不止一处：
- * 本文件把它写进 `utterance`，`lib/home.js` 的 `askForLastWords` 拿它当
- * 「上一个房间里她留的最后一句」。清洗只做一次、收在一个纯函数里，
- * 两边都从那儿取，才不会一边干净一边脏。
+ * 本文件把它写进 `utterance`，回忆与交接页也按同一套清洗取原话。
+ * 清洗只做一次、收在一个纯函数里，两边都从那儿取，才不会一边干净一边脏。
  */
 function cut(s) {
   const t = String(s ?? '').trim()
@@ -534,10 +551,58 @@ export function registerTurns(ctx, deps = {}) {
    */
   let lastSeenAt = 0
   /**
+   * 「外面有人来过」这条日志多久最多一行。
+   *
+   * 2026-11-20（用户 m02056）：原来是 60 秒。真机上它一个人占了 604/625 行——
+   * 桥每条消息都算一次「认识的会话之外的动静」，一分钟一条，一整天就是几百条
+   * 「只记他来过」。这条日志的价值在于**知道有人来过**，十分钟一条足够；
+   * 和下面「认不出来源」那条的 10 分钟口径也就此对齐（以前一个 60 秒一个 10 分钟，
+   * 同一个场景两条日志密度不同，读起来像是两件事）。
+   */
+  const SEEN_LOG_MS = 10 * 60_000
+  /**
    * 「认不出来源」这条日志上次打的时刻，按 kind 分开记。
    * 2026-11-04（用户 m02556）：同一个 kind 十分钟最多一行，见下面总线段。
    */
   const unknownLoggedAt = new Map()
+
+  /**
+   * 「这个 kind 不认识、先按他来过算」这条日志上次打的时刻，按 kind 分开记。
+   * 和 unknown 那条同一个尺度（十分钟一行），见 noteForeignKind。
+   */
+  const foreignLoggedAt = new Map()
+
+  /**
+   * 兜底当人的那些 kind，日志里留一行（2026-11-20，万卷/识海适配）。
+   *
+   * classifyMessage 末尾把两张表都没挡住的 kind 当人，这个方向是对的（issue #18）：
+   * 外渠道的 kind 是开放集合，穷举不了；宁可多算一次「他来过」，也不能把人话
+   * 静默丢掉。但它只是「宁滥勿缺」，不是「这条一定是人」的证明。
+   *
+   * 第三方插件在提示词里注入的话如果用了自定义 kind（万卷 80% 水位提醒的
+   * `wanjuan-nudge` 就是），会一路走进兜底：写 seen、涨轮数、清冷落钟。人看着
+   * 面板会觉得「我一句话没说，她怎么知道我来了」，而日志里一个字都没有。
+   *
+   * 判据一个字都不改（改宽了就是 #18 复发），只留一行日志：谁来回溯这条为什么
+   * 算他来过，日志里查得到名字。带 `plugin:` 前缀的、桥登记过的 rpcId、宿主
+   * 客户端自己点的（继续/答问题卡），都是认识的来源，不在这儿报。
+   */
+  function noteForeignKind(src) {
+    const kind = String(src?.kind ?? '')
+    if (!kind || kind === 'user') return
+    if (HOST_CLIENT_KINDS.has(kind)) return
+    if (kind.startsWith('plugin:')) return
+    const rid = String(src?.rpcId ?? '')
+    if (rid && declaredFor(rid)) return
+    // 桥的 kind 都是一个小写单词（qq / telegram / wechat…），走的正是 §7 写明的那条路，
+    // 不认识也正常。插件注入的 kind 一般带分隔符（`wanjuan-nudge`、`xxx:notice`），
+    // 这才是会静悄悄多算一轮的那类。只报后者，不然一个热闹的群十分钟就带一行噪音。
+    if (!/[-_.]/.test(kind) && kind === kind.toLowerCase()) return
+    const now = Date.now()
+    if (now - (foreignLoggedAt.get(kind) ?? 0) <= 10 * 60_000) return
+    foreignLoggedAt.set(kind, now)
+    log(`turns · 这个来源不认得（kind=${kind}），先按「他来过」记了；若不是人打的，这一轮会多算一次`)
+  }
 
   /**
    * 「这一轮的正文里只剩工具标记」这条日志上次打的时刻。
@@ -572,6 +637,11 @@ export function registerTurns(ctx, deps = {}) {
   /** 收到真人消息：只认"她住的那个会话"，并把这一轮开始前的事件 id 记下来 */
   async function onHuman(sessionId, data) {
     if (!writable()) return
+    // 同步记下他这句话：cue 要在宿主组装提示词时就能同步求值，
+    // 不能等下面那一串 await 走完。空正文（「继续」）顺手清掉上一句。
+    const earlyText = cut(stripChannelNote(messageText(data)))
+    if (earlyText) rememberHuman(sessionId, earlyText)
+    else clearHuman(sessionId)
     // 2026-11-06（用户报「叫醒之后她就不说话了」）：他一开口，上一次叫醒留下的
     // 「处境」当场作废。
     //
@@ -580,7 +650,15 @@ export function registerTurns(ctx, deps = {}) {
     // 「这一轮是你自己的，不用回应任何人；不想说就什么都别写」就留在 system prompt
     // 里，接下来他说的每一句都带着它——她就只思考、不开口，而且连续多轮都这样。
     // 人真的说话了，这段就不该还在；清得比 turn/end 早一步也不会出错。
-    try { clearWakeSectionFor(sessionId) } catch { /* ignore */ }
+    try {
+      // 2026-11-14（外部报告：整轮只有思考、一个字没写，日志里也查不到）：
+      // 处境还挂着，就说明这一轮本来会读到「不用回应任何人」——撤掉是对的，
+      // 但要留一行。下次再收到同类报告，日志里能直接看出是不是这个老毛病串进来了。
+      if (getWakeSection(sessionId).trim()) {
+        log('turns · 他一开口，上一轮叫醒留下的处境被撤掉（这一轮本来会读到「不用回应」）')
+      }
+      clearWakeSectionFor(sessionId)
+    } catch { /* ignore */ }
     const home = await homeStatus(root)
     if (!home.sessionId) return
     if (home.sessionId !== sessionId) {
@@ -653,8 +731,27 @@ export function registerTurns(ctx, deps = {}) {
         if (fromDeskClient) {
           const herRoom = await isChannelSession(root, sessionId).catch(() => false)
           if (!herRoom) return
+        } else if (srcKind === 'user') {
+          // 2026-11-13（用户 m01538 报的：两天没主动找她，冷落钟还是被清了）：
+          // 宿主里别的插件也会往**自己的**会话里塞 kind:'user' 的消息——dsh-auto-memory
+          // 的「记忆中枢」会话初始化、定时任务、子代理 prompt 全是这个形状：带 rpcId、
+          // 没有 clientTimeZone。老判法把它们当成他本人，一写 seen 冷落钟就归零；
+          // 真机上就是 11-13 00:00:40 那条「记忆中枢 · 初始化」把 48 小时的等待清掉了。
+          //
+          // 桥走 prompt() 时同样是 kind:'user'，但桥必须在发之前登记 rpcId
+          // （AGENTS.md §7.2 第 6 条）；认不出来的那些退回老判法会把插件当成他。
+          // 所以这里只放两种过去：桌面客户端亲手打的（上面那支），和桥登记过的。
+          const rid = String(src.rpcId ?? '')
+          if (!rid || !declaredFor(rid)) {
+            const now = Date.now()
+            if (now - (unknownLoggedAt.get('injected') ?? 0) > 60 * 60_000) {
+              unknownLoggedAt.set('injected', now)
+              log(`turns · 有插件往别的会话里塞了 prompt，不是他（${sessionId}）`)
+            }
+            return
+          }
         }
-        if (Date.now() - lastSeenAt > 60_000) {
+        if (Date.now() - lastSeenAt > SEEN_LOG_MS) {
           await markSeen()
           log(`turns · 认识的会话之外的动静，只记他来过（${sessionId}）`)
         }
@@ -668,7 +765,7 @@ export function registerTurns(ctx, deps = {}) {
         const stillThere = Number(home.turns ?? 0) === 0
           || (Number.isFinite(rotatedAt) && Date.now() - rotatedAt < ADOPT_WINDOW_MS)
         if (!stillThere) {
-          if (Date.now() - lastSeenAt > 60_000) {
+          if (Date.now() - lastSeenAt > SEEN_LOG_MS) {
             await markSeen()
             log(`turns · 他回到换下来那条会话里说话，但屋子已经搬走了（${sessionId}）`)
           }
@@ -683,7 +780,10 @@ export function registerTurns(ctx, deps = {}) {
         if (!ok) return
       }
     }
-    const text = cut(stripChannelNote(messageText(data)))
+    const text = earlyText
+    // 2026-11-15（用户 m01722）：交接页只在「换房间之后他开口的第一轮」出现。
+    // 叫醒那一轮不摆——否则新房间还没见到他，她先自己念了一遍「上次停在这」。
+    if (text) await armHandoffFor(root, sessionId).catch(() => false)
     if (!text) {
       // 「继续」（kind 'retry'，正文是空的）：接着刚结账的那一轮，只收她这次说的话。
       // 不写 seen——他那一句开头时已经写过，一轮一条；也不建新的一轮。
@@ -699,6 +799,13 @@ export function registerTurns(ctx, deps = {}) {
         sinceId: events.length ? (events[events.length - 1].id ?? null) : null,
         says: [],
         sayIds: new Set(),
+        // 这一轮宿主一共报了几条 assistant/message、最后一条有多少输出 token。
+        // 2026-11-14（外部报告）：整轮只有 reasoning、没有 text 块时，结账要能
+        // 分清「模型没写正文」和「这一轮根本没有回复」，所以在这儿留个计数。
+        steps: 0,
+        out: 0,
+        // 这一轮是不是他开的口（交接页只在人开口的第一轮生效，2026-11-15）
+        human: false,
         at: Date.now(),
       }
       return
@@ -745,6 +852,11 @@ export function registerTurns(ctx, deps = {}) {
         // 同一条 assistant/message 可能分几步重放（interrupted / 续写会改同一个 message id）。
         // 按 message.id 去重，别把她说的一句话记成三句。
         sayIds: new Set(),
+        // 同上：结账时判断「只有思考没有正文」用
+        steps: 0,
+        out: 0,
+        // 他开的口：这一轮结完就把交接页撤掉（用户 m01722「不能一直出现」）
+        human: true,
         at: Date.now(),
       }
     }
@@ -783,6 +895,19 @@ export function registerTurns(ctx, deps = {}) {
         if (t) kept.push(t)
       }
       const spoken = kept.join('\n\n').trim()
+      // 2026-11-14（外部报告「她一句没说，日志里一个字都没有」）：宿主把这一轮
+      // 正常结束了，可模型一个 text 块都没出，只留下一段 reasoning。插件对 assistant
+      // 输出只读，补不出那句话，也**不补**——硬叫一次只会凑一句本不该说的话，
+      // 还会把轮次计数和试吃的口味弄歪。能做的只有留一行：用户看到的是「她没反应」，
+      // 拿报告来问的人翻日志要能看出「模型没写正文」，而不是分不清是模型、宿主
+      // 还是插件把话丢了。轮次照结、原话照记，行为一点没动。
+      // 失败轮（TURN_END_FAILED）没有 assistant/message，steps 为 0，不会打这行。
+      if (Number(p.steps ?? 0) > 0 && !(Array.isArray(p.says) && p.says.length)) {
+        log(
+          `turns · 这一轮只有思考没有正文（${Number(p.steps)} 条 assistant/message，` +
+            `输出 ${Number(p.out ?? 0)} token），她的话没记`,
+        )
+      }
       const committed = picked.map((e) => String(e.text ?? '').trim()).filter(Boolean).join('\n\n')
       const her = [spoken, committed].filter(Boolean).join('\n\n')
       const { config } = await loadConfig(root).catch(() => ({ config: null }))
@@ -852,6 +977,18 @@ export function registerTurns(ctx, deps = {}) {
         stage: stageOf(day, Number(config?.growthDays ?? 30)),
       }).catch(() => {})
       const turns = await bumpTurns(root, 1)
+      // 交接页只在他开口的这一轮里出现一次（用户 m01722：「不能一直出现」）。
+      // 但「他开口了」不等于「这一页进了她的上下文」（2026-11-19，外部反馈）：
+      // 他插进还没结束的叫醒轮次时，宿主播不会再组装 system prompt，那一轮仍是旧设定。
+      // 所以只有身份段真读出过这一页（handoffShown）才清 carry；没读到的留着，
+      // 下一轮他再开口时重新认领、重新摆——宁可在两轮里各出现一次，也不让她错过。
+      // 清 carry 必须排在换房判断之前——换房会写一份新的给下一个窗口。
+      if (p.human) {
+        const seen = handoffShown(p.sessionId)
+        disarmHandoff(p.sessionId)
+        if (seen) await clearHandoffCarry(root).catch(() => {})
+        else log('turns · 交接页没进这一轮的上下文，carry 留着下一轮再摆')
+      }
       lastSettled = { sessionId: p.sessionId, me }
       await hearTurn(root, {
         text: me,
@@ -877,6 +1014,20 @@ export function registerTurns(ctx, deps = {}) {
         rotateWhenKB,
       })
       if (!dec.rotate) return
+      // 「等说完再换」（1.0.1 上游，用户 m00648）：轮数满了也先看上一轮是不是刚说完，
+      // 连着聊就在自然缝隙里换，最多再延宽限轮。只管轮数触发——大小触发
+      // （fork 的 rotateWhenKB）是 token 事故的止血阀，等不起，不受宽限。
+      const rotateAfter = Number(config?.chat?.rotateAfter ?? 0)
+      if (dec.why === 'turns' && rotateAfter > 0) {
+        const hold = await rotationHold(root, { turns, rotateAfter })
+        if (hold) {
+          log(
+            `turns · 聊满 ${turns} 轮，但上一轮才隔了 ${Math.round(hold.gap / 60000)} 分钟，` +
+              `先不换；宽限还剩 ${hold.graceLeft} 轮`,
+          )
+          return
+        }
+      }
 
       // 该换会话了。换失败不算错：她还在旧会话里，下次再换。
       // from：这一轮是从哪条会话里结出来的。`/say` 那边可能刚刚换过，
@@ -919,6 +1070,7 @@ export function registerTurns(ctx, deps = {}) {
    * 等它落定再看，只多花几毫秒，不会把别人的轮次算进来。
    */
   async function takeTurnEnd(sessionId) {
+    clearHuman(sessionId)
     if (!pending || pending.sessionId !== sessionId) {
       if (inflight) await inflight.catch(() => {})
       if (!pending || pending.sessionId !== sessionId) {
@@ -971,6 +1123,9 @@ export function registerTurns(ctx, deps = {}) {
           }
           return
         }
+        // 进 onHuman 之前先认一眼：这个 kind 是不是我们认识的（见 noteForeignKind）。
+        // 只影响日志，不影响判定——兜底当人的行为原样保留。
+        noteForeignKind(event?.data?.source)
         inflight = onHuman(sessionId, event.data)
           .catch((err) => log('turns · 记轮失败', err?.message ?? err))
           .finally(() => {
@@ -984,12 +1139,17 @@ export function registerTurns(ctx, deps = {}) {
       // 否则定时唤醒里她自己写的句子会被当成「他来过」的对话搬进下一段。
       if (type === 'assistant/message') {
         if (!pending || pending.sessionId !== sessionId) return
-        if (pending.says.length >= TURN_MSGS_MAX) return
         const mid = String(event?.data?.message?.id ?? '')
         if (mid) {
           if (pending.sayIds.has(mid)) return
           pending.sayIds.add(mid)
         }
+        // 2026-11-14（外部报告）：先把「这一步存在」和它的输出量记下来。
+        // 只有 reasoning 的中间步（工具调用前后）也走这里，正常轮次后面还有 text 块，
+        // 结账时按「整轮没有正文」判，所以这行计数不会在正常轮次里冒日志。
+        pending.steps = Number(pending.steps ?? 0) + 1
+        pending.out = Number(event?.data?.usage?.outputTokens ?? pending.out ?? 0) || 0
+        if (pending.says.length >= TURN_MSGS_MAX) return
         const said = cut(assistantText(event?.data))
         if (said) pending.says.push(said)
         else if (Date.now() - markupDroppedAt > 60_000) {

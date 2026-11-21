@@ -39,13 +39,26 @@ import { askInChat, picked } from './askinchat.js'
 import { tsMs } from './schema.js'
 import { logLine } from './log.js'
 import { fillOwner } from './pronoun.js'
+import { closeAppointment, openAppointments, readAppointments } from './appoint.js'
 
-/** 允许的用途。前三个不落实权限；time / rest 会真改东西。 */
-export const ASK_KINDS = Object.freeze(['need-file', 'need-tool', 'time', 'rest', 'other', 'rule'])
+/**
+ * 允许的用途。need-file / need-tool / other / rule 不落实权限；
+ * time / rest 会真改东西；appoint 是「为某条约定问一句」（2026-11-18，issue #149）。
+ */
+export const ASK_KINDS = Object.freeze(['need-file', 'need-tool', 'time', 'rest', 'other', 'rule', 'appoint'])
 
 /** 每天最多问几次、每周最多问几次（写死，不进配置）。 */
 export const ASK_PER_DAY = 1
 export const ASK_PER_WEEK = 3
+
+/**
+ * 约定类的确认一天最多问几次（2026-11-18）。
+ *
+ * 为什么不占上面那 1/3：那是她「替自己争一件事」的额度，被约定挤掉就变成
+ * 他答应一个早安、她就少一次为自己说话的机会。这类只是把两个人已经说过的
+ * 事记成两个人都点过头，上限和同时能挂的约定数对齐（APPOINT_OPEN_MAX = 2）。
+ */
+export const APPOINT_ASK_PER_DAY = 2
 
 /** kind=time 的时段，和 schema.js 存得下的一样。 */
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -77,18 +90,55 @@ export function answersByAsk(events = []) {
   return m
 }
 
-/** 还没答的请求（按时间从早到晚）。 */
+/**
+ * 已经标成「这件事解决了」的 ask id（`meta ask-done:<id>`，2026-11-20）。
+ *
+ * 为什么单开一条 meta、不动 answer：那张卡的裁决是当时怎么答的，是历史，
+ * 不该回改；但「这件事后来自己解决了」是她和主人都要看见的事实——它让
+ * `looseEnds()` 不再把「你问过…（他说以后再说）」摆在她眼前 30 天。
+ * 只做加法：标了就算，不删、不改任何一条旧记录。
+ */
+export function doneAsksOf(events = []) {
+  const m = new Set()
+  for (const e of events) {
+    if (e?.type !== 'meta') continue
+    const t = String(e?.text ?? '')
+    if (!t.startsWith('ask-done:')) continue
+    const id = t.slice('ask-done:'.length).trim()
+    if (id) m.add(id)
+  }
+  return m
+}
+
+/**
+ * 约定编号 → 为它问过的那张卡（ask 事件）。同一件事问过两次只认最后一次。
+ * 2026-11-18：约定到点时用这个看他当时到底怎么答的，不靠猜。
+ */
+export function askForAppoint(events = []) {
+  const m = new Map()
+  for (const e of asksOf(events)) {
+    // 存量事件里这条编号只躺在 subject 里（创建时写的是 value.appointId，
+    // 而 schema 当时把它丢了，2026-11-21 才补上），所以 appoint 类还要认 subject。
+    const a = e?.ask ?? {}
+    const id = String(a.appointId || (String(a.kind ?? '') === 'appoint' ? a.subject : '') || '')
+    if (id) m.set(id, e)
+  }
+  return m
+}
+
+/** 还没答的请求（按时间从早到晚）。标成「已经解决」的不再算没答。 */
 export function pendingAsks(events = [], now = Date.now()) {
-  const done = answersByAsk(events)
+  const answered = answersByAsk(events)
+  const resolved = doneAsksOf(events)
   return asksOf(events)
-    .filter((e) => !done.has(e.id))
+    .filter((e) => !answered.has(e.id) && !resolved.has(e.id))
     .filter((e) => now - tsMs(e) < ASK_TTL_MS)
     .sort((a, b) => tsMs(a) - tsMs(b))
 }
 
-/** 配额：今天问过没有、最近七天问过几次。 */
+/** 配额：今天问过没有、最近七天问过几次。约定类的确认不算在这里（见 APPOINT_ASK_PER_DAY）。 */
 export function quotaOf(events = [], { now = Date.now(), dk = dateKey() } = {}) {
-  const asks = asksOf(events)
+  const asks = asksOf(events).filter((e) => String(e?.ask?.kind ?? '') !== 'appoint')
   // 真的事件上 day 是成长第几天（一个整数），不是日期，只能按时间算。
   const today = asks.filter((e) => dateKey(new Date(tsMs(e) || now)) === dk).length
   const week = asks.filter((e) => now - tsMs(e) < 7 * 24 * 3600 * 1000).length
@@ -102,6 +152,18 @@ export function quotaOf(events = [], { now = Date.now(), dk = dateKey() } = {}) 
   }
 }
 
+/** 约定类确认的日配额（不复用上面那 1/3）。 */
+export function appointAskQuotaOf(events = [], { now = Date.now(), dk = dateKey() } = {}) {
+  const asks = asksOf(events).filter((e) => String(e?.ask?.kind ?? '') === 'appoint')
+  const today = asks.filter((e) => dateKey(new Date(tsMs(e) || now)) === dk).length
+  return {
+    day: today,
+    perDay: APPOINT_ASK_PER_DAY,
+    ok: today < APPOINT_ASK_PER_DAY,
+    why: today >= APPOINT_ASK_PER_DAY ? `今天已经问过 ${APPOINT_ASK_PER_DAY} 次约定了` : '',
+  }
+}
+
 /** 她今天请过假吗（rest 被同意后写一条 meta）。 */
 export function restedToday(events = [], dk = dateKey()) {
   return events.some((e) => e?.type === 'meta' && String(e.text ?? '').startsWith(`rest:${dk}`))
@@ -110,6 +172,7 @@ export function restedToday(events = [], dk = dateKey()) {
 /** 观测台/界面要的扁平形状。 */
 export function askView(events = [], now = Date.now()) {
   const ans = answersByAsk(events)
+  const done = doneAsksOf(events)
   return asksOf(events)
     .slice(-20)
     .map((e) => {
@@ -124,7 +187,8 @@ export function askView(events = [], now = Date.now()) {
         verdict: a ? String(a?.ask?.verdict ?? '') : '',
         reason: a ? String(a?.ask?.reason ?? '') : '',
         answeredAt: a ? a.ts : '',
-        pending: !a && now - tsMs(e) < ASK_TTL_MS,
+        done: done.has(e.id),
+        pending: !a && !done.has(e.id) && now - tsMs(e) < ASK_TTL_MS,
       }
     })
 }
@@ -149,6 +213,12 @@ async function applyVerdict(root, askEv, verdict, { log = () => {} } = {}) {
       // 都不重提、不进提示词，只让观测台和后来的她查得到。
       const mark = verdict === 'later' ? 'ask-later' : 'ask-no'
       await appendEvent({ type: 'meta', text: `${mark}:${askEv.id}` }, ctx, root)
+      // 约定被驳回就地作废：到点不该再叫她（2026-11-18）。「以后再说」不作废——
+      // 他没答应，但这条还挂着，到点会写清「他说以后再说」。
+      if (kind === 'appoint' && verdict === 'reject') {
+        const id = String(askEv?.ask?.appointId ?? askEv?.ask?.value?.appointId ?? askEv?.ask?.subject ?? '')
+        if (id) await closeAppointment(root, { id, action: 'cancel', reason: '这件事没被答应' })
+      }
       return
     }
     if (kind === 'time') {
@@ -243,9 +313,10 @@ async function settleAskNow(root, { askId, verdict, reason = '', via = 'ui', now
  */
 export async function settleStaleAsks(root, { now = Date.now() } = {}) {
   const { events } = await readEvents(root)
-  const done = answersByAsk(events)
+  const answered = answersByAsk(events)
+  const resolved = doneAsksOf(events)
   const stale = asksOf(events)
-    .filter((e) => !done.has(e.id))
+    .filter((e) => !answered.has(e.id) && !resolved.has(e.id))
     .filter((e) => now - tsMs(e) >= ASK_TTL_MS)
   let n = 0
   for (const e of stale) {
@@ -253,6 +324,33 @@ export async function settleStaleAsks(root, { now = Date.now() } = {}) {
     if (r.ok) n += 1
   }
   return n
+}
+
+/**
+ * 把一张卡标成「这事已经过去了」（2026-11-20，`meta ask-done:<id>`）。
+ *
+ * 它不回改裁决——那张卡当时怎么答的还是那条记录；它只是给这件事一个后来的结局：
+ * 她当时要的东西已经随更新到手/已经不需要了，别再把「你问过…（他说以后再说）」
+ * 摆在她眼前 30 天，也别再算「还没答」。
+ *
+ * 只标存在的 ask；重复标不报错、也不写第二行——避免界面连点攒出一串同义行。
+ */
+export async function markAskDone(root, { askId } = {}) {
+  const id = String(askId ?? '')
+  if (!id) return { ok: false, why: '没说是哪一条请求' }
+  const { events } = await readEvents(root)
+  const askEv = events.find((e) => e?.id === id && e?.type === 'ask')
+  if (!askEv) return { ok: false, why: '事件流里没有这一条请求' }
+  if (doneAsksOf(events).has(id)) return { ok: true, already: true }
+  const { config } = await loadConfig(root)
+  // fork.31：身份文档的现算一律走缓存版（与 286/559 行同口径）
+  const model = deriveSelfCached(events, { growthDays: config.growthDays })
+  await appendEvent(
+    { type: 'meta', text: `ask-done:${id}` },
+    { day: model.day, stage: model.stage, source: 'system' },
+    root,
+  )
+  return { ok: true }
 }
 
 /**
@@ -338,7 +436,9 @@ export function registerAsk(ctx, deps = {}) {
       name: 'ask_owner',
       description:
         '有事想问那个人同不同意的时候用。只问真的影响你自己的事：今天要不要歇、能不能换个作息、' +
-        '能不能要一个文件或一个工具、你想给自己立一条什么规矩。一天最多问一次，一周最多三次。' +
+        '能不能要一个文件或一个工具、你想给自己立一条什么规矩。一天最多问一次，一周最多三次（约定确认另算，见下）。' +
+        '已经约好一件事、想把「两个人都点过头」记下来时，用 kind:"appoint"、subject 填约定编号——' +
+        '这一类不算在那三次里，到点会按{T}当时的答复写清是答应了、还没答，还是没问成。' +
         '不需要解释你在用哪个工具，也不用道谢。',
       parameters: toJsonSchema({
         question: {
@@ -350,7 +450,7 @@ export function registerAsk(ctx, deps = {}) {
           type: 'string',
           required: true,
           enum: ASK_KINDS,
-          description: 'need-file / need-tool / time / rest / rule / other',
+          description: 'need-file / need-tool / time / rest / rule / other / appoint（为一条约定问一句）',
         },
         subject: {
           type: 'string',
@@ -420,7 +520,8 @@ export function registerAsk(ctx, deps = {}) {
         }
 
         const { events } = await readEvents(root)
-        const quota = quotaOf(events)
+        // 约定类的确认不占「替自己争一件事」的额度：那是另一本账（2026-11-18）。
+        const quota = kind === 'appoint' ? { ok: true } : quotaOf(events)
         if (!quota.ok) return { ok: false, note: quota.why }
 
         const options = optionsOf(args?.options)
@@ -428,15 +529,31 @@ export function registerAsk(ctx, deps = {}) {
         if (new Set(options).size < options.length) return { ok: false, note: fillOwner('选项的前 24 个字不能一样，不然{T}分不出来。') }
         const value = {}
         if (kind === 'time') {
-          // 账上只存得下 0–4 的整数（schema.js 会悄悄改成最近的）。她传 5，答应后是 4，她却一直以为是 5；
+          // 账上只存得下 0–12 的整数（schema.js 会悄悄改成最近的）。她传 13，答应后是 12，她却一直以为是 13；
           // 传 -1 就成了 0，也就是不再定时醒。所以不认的都不问，这时还没写事件，不占额度。
           const w = args?.wakesPerDay
-          if (/^[0-4]$/.test(String(typeof w === 'string' ? w.trim() : w))) value.wakesPerDay = Number(w)
+          if (/^(?:[0-9]|1[0-2])$/.test(String(typeof w === 'string' ? w.trim() : w))) value.wakesPerDay = Number(w)
           const win = Array.isArray(args?.window) ? args.window.map((x) => String(x)) : null
           if (win?.length === 2 && win.every((x) => HHMM.test(x)) && win[0] !== win[1]) value.window = win
           if (!Object.keys(value).length || (w != null && value.wakesPerDay === undefined) || (args?.window != null && !value.window)) {
-            return { ok: false, note: fillOwner('kind=time 要写 wakesPerDay（0–4）或 window（两个不同的 HH:MM，比如 08:00）。写不对的话{T}答应了也改不了。') }
+            return { ok: false, note: fillOwner('kind=time 要写 wakesPerDay（0–12）或 window（两个不同的 HH:MM，比如 08:00）。写不对的话{T}答应了也改不了。') }
           }
+        }
+
+        // 为一条约定问一句（2026-11-18，issue #149）：subject 必须是还没关掉的约定编号。
+        let appointId = ''
+        if (kind === 'appoint') {
+          appointId = String(args?.subject ?? '').trim()
+          if (!appointId) {
+            return { ok: false, note: fillOwner('kind=appoint 要把约定编号写在 subject 里（her_appoint 约完会给）。') }
+          }
+          const open = openAppointments(await readAppointments(root))
+          if (!open.some((a) => a.id === appointId)) {
+            return { ok: false, note: '预约簿里没有这一条还没关掉的约定。' }
+          }
+          const aq = appointAskQuotaOf(events)
+          if (!aq.ok) return { ok: false, note: aq.why }
+          value.appointId = appointId
         }
 
         const { config } = await loadConfig(root)

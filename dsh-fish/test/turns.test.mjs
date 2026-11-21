@@ -31,6 +31,8 @@ import { homeStatus } from '../lib/home.js'
 import { appendEvent, readEvents, writeAtomic, paths } from '../lib/store.js'
 import { recentExchanges } from '../lib/talkmem.js'
 import { saveChannel } from '../lib/channels.js'
+import { setWakeSection, getWakeSection, clearWakeSection } from '../lib/identity.js'
+import { armHandoff, handoffArmed, markHandoffShown, resetHandoff } from '../lib/handoff.js'
 import { deriveSelf } from '../lib/derive.js'
 
 const HER_SESSION = 's-her'
@@ -181,8 +183,12 @@ test('来源判据：真人 / 插件 / 上下文 / 外渠道 分得清', () => {
   // 带 rpcId 的 user 消息就是「有人代他递话」——微信桥、别的桥都算。
   assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'uuid-2' } }), 'human')
   assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'wechat-1234' } }), 'human')
-  // 真正认不出来源的只剩没 rpcId 的 append（fish 自己的交接句/便条）
+  // 真正认不出来源的只剩没 rpcId 的 append（possess.js 的交接句）
   assert.equal(classifyMessage({ source: { kind: 'user' } }), 'unknown')
+  // 2026-11-14（issue #136）：便条（sessionnote.js 的 appendNote）必须保留
+  // kind:'user'，前端才画成用户气泡；来源靠 `fish:'note'` 认。它是插件投进去的
+  // 话术，不是他来找过她——归 plugin，不涨轮数、不写 seen。
+  assert.equal(classifyMessage({ source: { kind: 'user', fish: 'note' } }), 'plugin')
   // observe.js 的出门首轮也走 prompt，漏在名单外会掉进 unknown
   assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'outing-s-her-1700000000000' } }), 'plugin')
 
@@ -1145,12 +1151,192 @@ test('认不出来源：同一个 kind 连着丢十条，日志也只留一行',
   }
 })
 
+test('插件用自定义 kind 注入（万卷的 wanjuan-nudge）：判据不动，但日志要留一行', async () => {
+  // 2026-11-20（万卷/识海适配）。万卷的 80% 水位提醒带 `source.kind:'wanjuan-nudge'`，
+  // 两张表都没它，兜底当人——这条判据是 #18 定下的方向，不能为了兼容改宽/改窄。
+  // 代价是她会多算一轮「他来过」，所以至少日志里要查得到是哪个 kind 干的。
+  const root = await tmpRoot()
+  const lines = []
+  try {
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: (...a) => lines.push(a.join(' ')) })
+    try {
+      ctx.emit('session/event', session('s-fish'), {
+        type: 'user/message',
+        data: {
+          id: 'nudge-1',
+          role: 'user',
+          content: [{ type: 'text', text: '上下文已经用掉八成，可以压一下了。' }],
+          source: { kind: 'wanjuan-nudge', form: 'nudge' },
+        },
+      })
+      ctx.emit('session/event', session('s-fish'), TURN_END)
+      await settled()
+
+      // 判据没改：外渠道照旧算他来过（seen 要写），否则 #18 那条路会断
+      const { events } = await readEvents(root)
+      const seen = events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:'))
+      assert.equal(seen.length, 1, '兜底还是当人——这是判断，不是这次要改的东西')
+
+      const about = lines.filter((l) => l.includes('这个来源不认得'))
+      assert.equal(about.length, 1, '多算一轮可以，但日志里一个字都没有就不行')
+      assert.match(about[0], /wanjuan-nudge/)
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('桥的 kind（qq）不报「这个来源不认得」：那是文档里写明的那条路', async () => {
+  const root = await tmpRoot()
+  const lines = []
+  try {
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: (...a) => lines.push(a.join(' ')) })
+    try {
+      ctx.emit('session/event', session('s-qq'), {
+        type: 'user/message',
+        data: {
+          id: 'qq-1',
+          role: 'user',
+          content: [{ type: 'text', text: '桥接来的话' }],
+          source: { kind: 'qq' },
+        },
+      })
+      await settled()
+      assert.equal(lines.filter((l) => l.includes('这个来源不认得')).length, 0, '正常桥接不能十分钟一行噪音')
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('便条卡片（kind user + fish:note）：不算他来过，也不打「认不出来源」', async () => {
+  const root = await tmpRoot()
+  const lines = []
+  try {
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: (...a) => lines.push(a.join(' ')) })
+    try {
+      ctx.emit('session/event', session(), {
+        type: 'user/message',
+        data: {
+          id: 'fish-note-1700000000000-abc123',
+          role: 'user',
+          content: [{ type: 'text', text: '（大肥鱼回去了，这条对话还给你。）' }],
+          source: { kind: 'user', fish: 'note' },
+        },
+      })
+      await settled()
+
+      // 2026-11-14（issue #136）：便条已经认得出来，不该再走 unknown 那条日志。
+      assert.equal(lines.filter((l) => l.includes('认不出来源')).length, 0)
+      const { events } = await readEvents(root)
+      const seen = events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:'))
+      assert.equal(seen.length, 0, '便条是插件投的，不算他来找过她')
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('别的插件往自己的会话里塞 prompt：不算他来过（2026-11-13 用户报）', async () => {
+  const root = await tmpRoot()
+  const lines = []
+  try {
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: (...a) => lines.push(a.join(' ')) })
+    try {
+      // 真机形态：dsh-auto-memory 建「记忆中枢」会话，prompt() 写死 kind:'user'，
+      // rpcId 是宿主的 UUID，没有 clientTimeZone。
+      const injected = {
+        type: 'user/message',
+        data: {
+          id: 'm-init',
+          role: 'user',
+          content: [{ type: 'text', text: '【记忆中枢 · 初始化】这是插件后台的记忆工作台会话。' }],
+          source: { kind: 'user', rpcId: '6873f6ca-8f7b-48a1-b470-bc3a4192e40f' },
+        },
+      }
+      ctx.emit('session/event', session('s-auto-memory'), injected)
+      ctx.emit('session/event', session('s-auto-memory'), TURN_END)
+      await settled()
+
+      const { events } = await readEvents(root)
+      const seen = events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:'))
+      assert.equal(seen.length, 0, '插件注入的 prompt 不是他来过：一写 seen，冷落钟就从 0 重新数')
+
+      assert.ok(
+        lines.some((l) => l.includes('有插件往别的会话里塞了 prompt')),
+        '只丢不说话也不行：留一行日志，下次报「为什么没算我」时有据可查',
+      )
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('桥登记过的 prompt 照旧算他来过（登记表不能退化成摆设）', async () => {
+  const root = await tmpRoot()
+  try {
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      clearDeclaredSources()
+      declareSource({ rpcId: 'qq-seen-1', scene: 'private' })
+      const msg = {
+        type: 'user/message',
+        data: {
+          id: 'm-qq-1',
+          role: 'user',
+          content: [{ type: 'text', text: '在吗' }],
+          // 桥走 prompt()：kind 被宿主写死成 'user'，没有时区，只有 rpcId
+          source: { kind: 'user', rpcId: 'qq-seen-1' },
+        },
+      }
+      ctx.emit('session/event', session('s-qq'), msg)
+      ctx.emit('session/event', session('s-qq'), TURN_END)
+      await settled()
+
+      const { events } = await readEvents(root)
+      const seen = events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:'))
+      assert.equal(seen.length, 1, '桥在 prompt() 之前登记过这一轮，冷落钟就该清零')
+    } finally {
+      off()
+      clearDeclaredSources()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 换房要抢文件锁（withFileLock 自己会等 8 秒），CI 的 Windows runner 只有两核，
+// 杀软还在扫 mkdtemp 目录，整套测试并行跑时这点活儿能拖到十几秒。
+// 等的时间给足；真等不到时把插件日志原样带进报错，不然只看到「超时」没法查。
+const ROTATE_WAIT_MS = 60_000
+
 test('满 rotateAfter 就换会话，事件流里留一条 meta', async () => {
   const root = await tmpRoot()
   try {
     await writeCfg(root, { chat: { rotateAfter: 1 } })
     const { ctx, created, renamed } = fakeCtx()
-    const off = registerTurns(ctx, { root, log: () => {} })
+    const logs = []
+    const off = registerTurns(ctx, {
+      root,
+      log: (m) => {
+        logs.push(String(m))
+      },
+    })
+    const withLogs = (err) =>
+      new Error(`${err?.message ?? err}\n插件日志：\n${logs.join('\n') || '（空）'}`, { cause: err })
     try {
       ctx.emit('session/event', session(), humanMsg('聊满一轮了'))
       ctx.emit('session/event', session(), TURN_END)
@@ -1158,6 +1344,8 @@ test('满 rotateAfter 就换会话，事件流里留一条 meta', async () => {
       const h = await waitFor(async () => {
         const st = await homeStatus(root)
         return st.sessionId && st.sessionId !== HER_SESSION ? st : null
+      }, ROTATE_WAIT_MS).catch((err) => {
+        throw withLogs(err)
       })
       assert.equal(created.length, 1, '只该建一个新会话')
       assert.equal(h.sessionId, 's-new-1')
@@ -1173,6 +1361,8 @@ test('满 rotateAfter 就换会话，事件流里留一条 meta', async () => {
           (e) => e.type === 'meta' && String(e.text ?? '').startsWith('rotate:'),
         )
         return hits.length === 1 ? hits : null
+      }, ROTATE_WAIT_MS).catch((err) => {
+        throw withLogs(err)
       })
       assert.equal(meta[0].text, 'rotate:1:s-new-1')
       assert.equal(meta[0].source, 'system')
@@ -1205,9 +1395,10 @@ test('换会话之后要叫醒新会话，不然人看不见它（issue #14 第�
         return raw.wokeFor === 's-new-1' ? raw : null
       })
       assert.equal(saved.wokeFor, 's-new-1')
-      // 0.8.9 起轮换时还会发一条 `carry-ask-`（问她留不留一句话给下一个房间），
-      // 那条不是叫醒。叫醒只认别的。
-      const wakes = prompted.filter((p) => !String(p.requestId ?? '').startsWith('carry-'))
+      // 2026-11-15（用户 m02909）：`carry-ask-`（问她留不留一句话给下一个房间）
+      // 已经删了。换房之后只该发出这一条叫醒。
+      assert.equal(prompted.length, 1, '换房只发叫醒这一条')
+      const wakes = prompted
       assert.equal(wakes.length, 1, '只该叫一声')
       assert.equal(wakes[0].sessionId, 's-new-1')
       assert.equal(wakes[0].mode, 'queue')
@@ -1518,6 +1709,10 @@ test('rotatedTo 那条隔多久说话都认，carry 也留着', async () => {
     const off = registerTurns(ctx, { root, log: () => {} })
     try {
       ctx.emit('session/event', session('s-new-1'), humanMsg('三个钟头后我才搬过来'))
+      // 这一页是在宿主组装 system prompt 时被身份段读出来的（identity.js 记一笔）。
+      // 这一条守「看到了就撤」；没进上下文的情形见下一条。
+      await waitFor(async () => handoffArmed('s-new-1'))
+      markHandoffShown('s-new-1')
       ctx.emit('session/event', session('s-new-1'), TURN_END)
       const h = await waitFor(async () => {
         const st = await homeStatus(root)
@@ -1525,12 +1720,63 @@ test('rotatedTo 那条隔多久说话都认，carry 也留着', async () => {
       })
       assert.equal(h.sessionId, 's-new-1')
       assert.equal(h.turns, 6)
-      const raw = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
-      assert.match(String(raw.carry ?? ''), /还没说完的话/, 'carry 是给这间新房间准备的，不能丢')
+      // 交接页只在这一轮出现一次（用户 m01722）：他在这间新房间里说的第一轮结完，
+      // 那页就该撤掉，不能一直挂在 system prompt 里。
+      const gone = await waitFor(async () => {
+        const raw = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
+        return 'carry' in raw ? null : raw
+      })
+      assert.equal(gone.carry, undefined, '第一轮结完，交接页要撤')
+      assert.equal(gone.sessionId, 's-new-1')
     } finally {
       off()
     }
   } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 2026-11-19（外部反馈，真机 10:51:22 换房、10:51:48 第一句）：
+// 他第一句落在还没结束的叫醒轮次里，宿主不会为它再组装一次 system prompt——那一页
+// 根本没进她的上下文；旧写法在结账时无条件清 carry，10:53:30 她再问「？」时页面已经没了。
+// 现在只有身份段真读出过（handoffShown）才清；没读到的留着，下一轮他开口再摆一次。
+test('交接页没进她的上下文：这一轮结完不许清 carry，下一轮再摆', async () => {
+  const root = await tmpRoot({
+    rotatedAt: new Date(Date.now() - 60_000).toISOString(),
+    carry: '## 上次停在这\n- 旧话',
+  })
+  try {
+    await writeCfg(root, { chat: { rotateAfter: 40 } })
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      ctx.emit('session/event', session(HER_SESSION), humanMsg('你前天说的那本书呢'))
+      await waitFor(async () => handoffArmed(HER_SESSION))
+      ctx.emit('session/event', session(HER_SESSION), TURN_END)
+      const first = await waitFor(async () => {
+        const st = await homeStatus(root)
+        return st.turns > 0 ? st : null
+      })
+      assert.equal(first.turns, 1, '轮次照常结')
+      let raw = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
+      assert.equal(raw.carry, '## 上次停在这\n- 旧话', '没进上下文就不能清——这一轮她根本没看到')
+      assert.equal(handoffArmed(HER_SESSION), false, '这一轮结完照常撤开关，下一轮他开口再认领')
+
+      // 下一轮他再开口：这一回宿主真组装了 prompt（身份段把页面读出来）。看到之后才撤。
+      ctx.emit('session/event', session(HER_SESSION), humanMsg('你看到我说的了吗'))
+      await waitFor(async () => handoffArmed(HER_SESSION))
+      markHandoffShown(HER_SESSION)
+      ctx.emit('session/event', session(HER_SESSION), TURN_END)
+      const gone = await waitFor(async () => {
+        const r = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
+        return 'carry' in r ? null : r
+      })
+      assert.equal(gone.carry, undefined, '她真看到之后才撤')
+    } finally {
+      off()
+    }
+  } finally {
+    resetHandoff()
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   }
 })
@@ -2025,6 +2271,112 @@ test('「继续」那一轮里他又开口：算新的一轮，照常结账', as
       assert.equal((await utterances(root)).length, 1)
     } finally {
       off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 2026-11-14（外部报告：整轮只有思考、没有正文，日志里一个字都没有）
+// 真机证据：assistant/message 只有 reasoning 块，turn 正常结束，用户看到的是「她没回话」。
+// 根因在模型/宿主那一侧（插件对 assistant 输出只读，也删不了 text 块），改不了；
+// 但「什么都没留」是自己的缺口。这一组钉的是留痕，不是行为：轮次照结、her 照旧为空，
+// 只多一行日志，让下一次同类报告有据可查。
+test('整轮只有思考没有正文：留一行日志，轮次照结、her 为空', async () => {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, { chat: { rotateAfter: 40 } })
+    const { ctx } = fakeCtx()
+    const logs = []
+    const off = registerTurns(ctx, { root, log: (...a) => logs.push(a.join(' ')) })
+    try {
+      ctx.emit('session/event', session(), humanMsg('嗯'))
+      await waitFor(async () => (await seenCount(root)) === 1)
+      ctx.emit(
+        'session/event',
+        session(),
+        herMsg([{ type: 'reasoning', text: '他就说了个「嗯」。别多说，写一句就好。' }], {
+          usage: { inputTokens: 243, outputTokens: 136 },
+        }),
+      )
+      ctx.emit('session/event', session(), TURN_END)
+      await waitTurns(root, 1)
+
+      assert.ok(
+        logs.some((l) => l.includes('只有思考没有正文') && l.includes('136')),
+        `这一步要留痕（日志：${logs.join(' | ') || '空'}）`,
+      )
+      assert.deepEqual(
+        (await recentExchanges(root)).map((r) => [r.me, r.her]),
+        [['嗯', '']],
+        '没写正文也照旧记这一轮（her 为空是既有口径）',
+      )
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('正常说了话的一轮：不打「只有思考没有正文」那行', async () => {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, { chat: { rotateAfter: 40 } })
+    const { ctx } = fakeCtx()
+    const logs = []
+    const off = registerTurns(ctx, { root, log: (...a) => logs.push(a.join(' ')) })
+    try {
+      ctx.emit('session/event', session(), humanMsg('嗯'))
+      await waitFor(async () => (await seenCount(root)) === 1)
+      ctx.emit(
+        'session/event',
+        session(),
+        herMsg([
+          { type: 'reasoning', text: '想想他这句是什么意思。' },
+          { type: 'text', text: '嗯，我在。' },
+        ]),
+      )
+      ctx.emit('session/event', session(), TURN_END)
+      await waitTurns(root, 1)
+
+      assert.equal(
+        logs.filter((l) => l.includes('只有思考没有正文')).length,
+        0,
+        `正常轮次不该刷这行（日志：${logs.join(' | ') || '空'}）`,
+      )
+      assert.deepEqual(
+        (await recentExchanges(root)).map((r) => [r.me, r.her]),
+        [['嗯', '嗯，我在。']],
+      )
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 2026-11-06 那个「叫醒处境串进下一轮」的老毛病，现在撤得掉，但撤的时候不留痕：
+// 下一次再收到「只思考不说话」的报告，光看日志分不出是不是它。开口时留一行。
+test('他一开口撤掉叫醒处境时留一行（下一次同类报告能对上）', async () => {
+  const root = await tmpRoot()
+  try {
+    clearWakeSection()
+    setWakeSection('这一轮是你自己的，不用回应任何人；不想说就什么都别写。', HER_SESSION)
+    const { ctx } = fakeCtx()
+    const logs = []
+    const off = registerTurns(ctx, { root, log: (...a) => logs.push(a.join(' ')) })
+    try {
+      ctx.emit('session/event', session(), humanMsg('在吗'))
+      await waitFor(() => getWakeSection(HER_SESSION) === '')
+      assert.ok(
+        logs.some((l) => l.includes('处境被撤掉')),
+        `撤掉要留一行（日志：${logs.join(' | ') || '空'}）`,
+      )
+    } finally {
+      off()
+      clearWakeSection()
     }
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })

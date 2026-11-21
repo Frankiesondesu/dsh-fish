@@ -149,7 +149,7 @@ test('/config 白名单收下观测台提交的全部环境键（含 chat 与 me
       bili: { minIntervalMs: 900, jitterMs: 300 },
       notify: { enabled: false },
       chat: { rotateAfter: 30, carry: 6 },
-      memory: { docBudget: 1500 },
+      memory: { docBudget: 1900 },
       comment: { enabled: false, perDay: 1, replyPerDay: 2, replyToReplies: true, scanEveryMin: 30, window: ['20:00', '23:00'] },
     }
     const body = JSON.stringify(patch)
@@ -173,9 +173,50 @@ test('/config 白名单收下观测台提交的全部环境键（含 chat 与 me
     assert.deepEqual(payload.config.window, ['19:00', '22:00'])
     assert.equal(payload.config.chat.rotateAfter, 30)
     assert.equal(payload.config.chat.carry, 6, '换会话带几轮原话必须真的存进去')
-    assert.equal(payload.config.memory.docBudget, 1500)
+    assert.equal(payload.config.memory.docBudget, 1900)
     assert.equal(payload.config.bili.minIntervalMs, 900, '请求间隔必须真的存进去')
     assert.equal(payload.config.bili.jitterMs, 300, '请求抖动必须真的存进去')
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('/config 拒收起止相同的时段，并把是哪一段说清楚', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'fish-p5c-bad-'))
+  try {
+    const ctx = fakeCtx(root)
+    ctx.cfg.connection = { requestRejection: () => null }
+    registerObserve(ctx, { root })
+    const route = ctx.routes.find((r) => String(r.path || '').endsWith('/config'))
+    const post = async (patch) => {
+      const body = JSON.stringify(patch)
+      const req = {
+        method: 'POST',
+        url: '/dsh-fish/config',
+        headers: { 'content-type': 'application/json' },
+        on: (ev, fn) => { if (ev === 'data') fn(Buffer.from(body, 'utf8')); if (ev === 'end') fn() },
+      }
+      let status = 0
+      let payload = null
+      const res = {
+        writeHead: (s) => { status = s },
+        end: (s) => { payload = JSON.parse(s || '{}') },
+        setHeader: () => {},
+      }
+      await route.handler(req, res)
+      return { status, payload }
+    }
+
+    for (const [label, patch] of [
+      ['她醒着的时间段', { window: ['08:00', '08:00'] }],
+      ['上网时段', { browse: { window: ['18:00', '18:00'] } }],
+      ['评论时段', { comment: { window: ['20:00', '20:00'] } }],
+    ]) {
+      const { status, payload } = await post(patch)
+      assert.equal(status, 400, `${label} 起止相同该被拒`)
+      assert.match(payload.error, new RegExp(`^${label}：`))
+      assert.match(payload.error, /00:00–23:59/)
+    }
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
@@ -266,6 +307,51 @@ test('/config 收得下主人的代词，取值越界就退回「他」（issue 
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
+test('/config 收得下自动备份的三个设置项（用户 m00002）', async () => {
+  // 自动备份的三个旋钮走数据页单独 patch 提交，不挤进 buildConfig() 整表——
+  // 所以 p5 那条「反查 buildConfig」的防漂移用例**管不到它**。
+  // 这里补一条真发一次 POST 的用例：白名单漏登记时，界面上会看到
+  // 「这一版还不支持保存：backup」，而开关看起来像是没生效。
+  const root = await mkdtemp(join(tmpdir(), 'fish-p5b-'))
+  try {
+    const ctx = fakeCtx(root)
+    ctx.cfg.connection = { requestRejection: () => null }
+    registerObserve(ctx, { root })
+    const route = ctx.routes.find((r) => String(r.path || '').endsWith('/config'))
+    let status = 0
+    let payload = null
+    const res = { writeHead: (s) => { status = s }, end: (s) => { payload = JSON.parse(s || '{}') }, setHeader: () => {} }
+    const body = JSON.stringify({ backup: { enabled: false, everyDays: 3, keep: 5 } })
+    const req = {
+      method: 'POST',
+      url: '/dsh-fish/config',
+      headers: { 'content-type': 'application/json' },
+      on: (ev, fn) => { if (ev === 'data') fn(Buffer.from(body, 'utf8')); if (ev === 'end') fn() },
+    }
+    await route.handler(req, res)
+    assert.equal(status, 200, `保存不该被挡回来：${JSON.stringify(payload)}`)
+    assert.equal(payload.config.backup.enabled, false)
+    assert.equal(payload.config.backup.everyDays, 3)
+    assert.equal(payload.config.backup.keep, 5)
+    // 越界由 LIMITS 夹住，不是拒收（1–30 / 1–60）
+    const body2 = JSON.stringify({ backup: { everyDays: 999, keep: 0 } })
+    const req2 = {
+      method: 'POST',
+      url: '/dsh-fish/config',
+      headers: { 'content-type': 'application/json' },
+      on: (ev, fn) => { if (ev === 'data') fn(Buffer.from(body2, 'utf8')); if (ev === 'end') fn() },
+    }
+    await route.handler(req2, res)
+    assert.equal(status, 200)
+    assert.equal(payload.config.backup.everyDays, 30)
+    assert.equal(payload.config.backup.keep, 1)
+    // lastAt 是计时用的，不该被一次「改间隔」抹掉
+    assert.equal(typeof payload.config.backup.lastAt, 'string')
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
 test('设置界面面向用户的文案里不出现男字旁的「他」', async () => {
   const src = await readFile(CLIENT, 'utf8')
   // 只扫字符串字面量，注释不算（注释里保留原话便于追溯）。
@@ -283,6 +369,91 @@ test('设置界面面向用户的文案里不出现男字旁的「他」', async
     if (/他/.test(shorn)) bad.push(m[2].slice(0, 40))
   }
   assert.deepEqual(bad, [], '面向用户的字符串里不许出现「他」')
+})
+
+test('设置界面里跟她有关的固定文案都走 S()，不裸写「她」（issue #139）', async () => {
+  const src = await readFile(CLIENT, 'utf8')
+  // 守的是 issue #139 的边界：旁观者视角的第三人称统一经 S() 出，
+  // 换 config.self.pronoun 时才只有一处可改。她说过的话、日记原文不经过 S()，
+  // 也不在 client.js 里；模板里的静态段已由 codemod 换成 ${SELF_SHE}。
+  //
+  // 这里用一个小词法走一遍：注释跳过，字符串/模板记下来，模板的 ${...} 里按代码
+  // 再走（所以 `...${cond ? '她…' : ''}` 这种也能抓到）。
+  const bad = []
+  const lineAt = (at) => {
+    const s = src.lastIndexOf('\n', at) + 1
+    const e = src.indexOf('\n', at)
+    return src.slice(s, e === -1 ? src.length : e)
+  }
+  const flag = (at, why) => bad.push(`${why}${src.slice(Math.max(0, at - 20), at + 24)}`)
+
+  const stack = []
+  let i = 0
+  let inCode = true
+  while (i < src.length) {
+    const c = src[i]
+    const n = src[i + 1]
+
+    if (!inCode) {
+      const top = stack[stack.length - 1]
+      const wrapped = src.slice(top.start - 2, top.start) === 'S('
+      if (c === '\\') { i += 2; continue }
+      if (c === '`') {
+        const seg = src.slice(top.segStart, i)
+        if (!wrapped && /她/.test(seg)) flag(top.start, '模板里的「她」没包 S()：')
+        stack.pop()
+        inCode = true
+        i += 1
+        continue
+      }
+      if (c === '$' && n === '{') {
+        if (!wrapped && /她/.test(src.slice(top.segStart, i))) flag(top.segStart, '模板插值外的「她」没换成 ${SELF_SHE}：')
+        stack.push({ kind: 'expr', depth: 0, start: i })
+        inCode = true
+        i += 2
+        continue
+      }
+      i += 1
+      continue
+    }
+
+    if (c === '/' && n === '/') { const e = src.indexOf('\n', i); i = e === -1 ? src.length : e; continue }
+    if (c === '/' && n === '*') { const e = src.indexOf('*/', i + 2); i = e === -1 ? src.length : e + 2; continue }
+    if (c === "'" || c === '"') {
+      const q = c
+      let j = i + 1
+      while (j < src.length && src[j] !== q) { if (src[j] === '\\') j += 1; j += 1 }
+      // S() 自己的实现：初值与 split 的那个「她」是机制本身，不是文案。
+      if (/她/.test(src.slice(i + 1, j)) && src.slice(i - 2, i) !== 'S('
+        && !/SELF_SHE\s*=.*'她'|\.split\('她'\)/.test(lineAt(i))) flag(i, '固定文案里的「她」没包 S()：')
+      i = j + 1
+      continue
+    }
+    if (c === '`') {
+      stack.push({ kind: 'template', segStart: i + 1, start: i })
+      inCode = false
+      i += 1
+      continue
+    }
+
+    const top = stack[stack.length - 1]
+    if (top && top.kind === 'expr') {
+      if (c === '{') top.depth += 1
+      else if (c === '}') {
+        if (top.depth === 0) {
+          stack.pop()
+          const parent = stack[stack.length - 1]
+          if (parent && parent.kind === 'template') parent.segStart = i + 1
+          inCode = false
+          i += 1
+          continue
+        }
+        top.depth -= 1
+      }
+    }
+    i += 1
+  }
+  assert.deepEqual(bad, [], '固定文案里的「她」必须包在 S() 里；否则 self.pronoun 换不掉它')
 })
 
 test('own 层的 ops_* 能存进白名单，且 /tools 会说明「收窄挡不住它」（2026-10-29）', async () => {

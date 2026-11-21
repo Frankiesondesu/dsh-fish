@@ -42,6 +42,15 @@ function exportsOf(modPath) {
   for (const m of s.matchAll(/^export\s+(?:async\s+)?function\s+(\w+)/gm)) names.add(m[1])
   for (const m of s.matchAll(/^export\s+const\s+(\w+)/gm)) names.add(m[1])
   for (const m of s.matchAll(/^export\s+class\s+(\w+)/gm)) names.add(m[1])
+  // re-export（2026-11-18）：derive.js 把缓存层搬到 derivecache.js 后原样
+  // `export { deriveSelfCached, forgetDerived } from './derivecache.js'`。
+  // 这是有效导出，扫描器必须认得，否则守卫误报「没这个导出」。别名取 as 后的名字。
+  for (const m of s.matchAll(/^export\s*\{([^}]+)\}\s*from\s*['"][^'"]+['"]/gm)) {
+    for (const part of m[1].split(',')) {
+      const name = part.trim().split(/\s+as\s+/).pop()?.trim()
+      if (name) names.add(name)
+    }
+  }
   return names
 }
 

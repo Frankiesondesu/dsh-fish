@@ -60,14 +60,14 @@ export function registerLocalWatch(ctx, deps = {}) {
     defineTool({
       name: 'her_watch_local',
       description:
-        '看他直接递过来的本地视频，或者你自己文件夹里存过的视频（给完整路径）。' +
+        '看{T}直接递过来的本地视频，或者你自己文件夹里存过的视频（给完整路径）。' +
         '会把整条片子按镜头切开、每段挑一帧，拼成宫格图存下来，告诉你文件在哪，' +
         '你用 read_image 打开就能看见；每一格是哪一刻、那时候在说什么也一起给你。' +
         '看一条要几十秒到几分钟，看不看由你定。只想看某几段就传 at（秒）。',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: '完整路径：收件箱里他递的那个，或者你自己文件夹里存的。' },
+          path: { type: 'string', description: '完整路径：收件箱里{T}递的那个，或者你自己文件夹里存的。' },
           at: {
             type: 'array',
             items: { type: 'number' },
@@ -97,7 +97,7 @@ export function registerLocalWatch(ctx, deps = {}) {
         // 路径安全：与 her_open 同一道闸，只能开他递过来的那些
         const abs = insideHerFiles(root, args?.path)
         if (!abs) {
-          return { ok: false, path: '', text: '', note: '只能看他递给你的、或者你自己文件夹里的文件。' }
+          return { ok: false, path: '', text: '', note: '只能看{T}递给你的、或者你自己文件夹里的文件。' }
         }
         let st
         try {

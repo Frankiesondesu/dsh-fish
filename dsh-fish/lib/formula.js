@@ -408,7 +408,7 @@ export function registerFormula(ctx, deps = {}) {
       ok: true,
       path: out,
       note: [
-        `导出好了，存在 ${shown}。没有发给他。`,
+        `导出好了，存在 ${shown}。没有发给{T}。`,
         `排版 ${r.w}×${r.h}，出图 ${r.w * LIMITS.scale}×${r.h * LIMITS.scale}（${LIMITS.scale} 倍）。`,
         r.truncated ? `⚠ 内容超过 ${LIMITS.heightMax} 高，下面被截断了——拆成两张。` : '',
         `草稿 ${d.id} 已经删了，不能再改；想再调就重新 create 一份。`,
@@ -444,7 +444,7 @@ export function registerFormula(ctx, deps = {}) {
       description: [
         '把一段「文字 + $公式$」排成一页图：中文照排，公式用 LaTeX。讲题、写推导用它。',
         '两种用法：① 直接给 content，一次排成一整页成品；② 先 create 一份草稿，用 add 加段、edit 按段 id 改指定的一段、remove 按 id 删，每次改动自动出一张临时预览给你 read_image 看，最后 export 才出成品。',
-        '画好了存成 PNG（只存，不会发给他）。示意图、圈重点那种别用它，用 her_draw。',
+        '画好了存成 PNG（只存，不会发给{T}）。示意图、圈重点那种别用它，用 her_draw。',
         '⚠ 草稿只在这次运行里活着（重启就没了）；预览图不是成品，别拿预览路径去发；export 成功后草稿立刻删除；改一段会让后面整体重排，预览整页变了是正常的。',
       ].join(''),
       parameters: toJsonSchema({
@@ -481,7 +481,9 @@ export function registerFormula(ctx, deps = {}) {
           properties: { ok: { type: 'boolean' }, path: { type: 'string' }, note: { type: 'string' } },
           required: ['ok', 'note'],
         }),
-        render: (_args, out) => [{ type: 'text', text: out.ok ? '[排好了]' : `[没排成：${out.note}]` }],
+        // 2026-11-16（用户选 A）：与 her_draw 同款——成功时原样交出 execute 的 note，
+        // 里面有路径、段 id、排版尺寸、发图方法。原来只回「[排好了]」四个字。
+        render: (_args, out) => [{ type: 'text', text: out.ok ? out.note : `[没排成：${out.note}]` }],
       },
       async execute(args = {}, exec) {
         const who = guardWrite(deps.tenant, exec, 'her_formula')
@@ -506,7 +508,7 @@ export function registerFormula(ctx, deps = {}) {
           const r = await renderFormula(plan.plan, out, { root, log })
           const shown = slashed(out)
           const note = [
-            `排好了，存在 ${shown}。没有发给他。`,
+            `排好了，存在 ${shown}。没有发给{T}。`,
             // 报实际像素：她要知道这张图多大，说 CSS 尺寸（760×583）而真图是 1520×1166 就是没说实话
             `排版 ${r.w}×${r.h}，出图 ${r.w * LIMITS.scale}×${r.h * LIMITS.scale}（${LIMITS.scale} 倍，放大看也不糊）。`,
             r.truncated

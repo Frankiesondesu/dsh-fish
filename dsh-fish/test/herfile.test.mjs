@@ -62,7 +62,8 @@ test('收件箱外面的路径打不开（含 .. 逃逸）', async () => {
     for (const p of [outside, join(inboxDir(root), '..', '..', 'events.jsonl'), '/etc/passwd', 'C:\\Windows\\win.ini']) {
       const out = await tool.execute({ path: p })
       assert.equal(out.ok, false, `不该能打开 ${p}`)
-      assert.match(out.note, /只能打开他发给你的/)
+      // 1.0.7 起回执里的「他」是 {T} 模板（fillOwner 在注册/执行层填回，测试里看到模板原文）
+      assert.match(out.note, /只能打开\{T\}发给你的/)
     }
   })
 })

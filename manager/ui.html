@@ -205,8 +205,17 @@
     font-size:11.5px; line-height:1.65; color:#c6cee0;
     white-space:pre-wrap; word-break:break-word;
   }
-  .logpanel.collapsed pre{display:none}
-  .logpanel.collapsed{box-shadow:none}
+  /* 收起 = 彻底隐藏（2026-11-18 修）：以前只把 pre 藏了，45px 标题条一直钉在
+     底部遮内容，用户的感觉就是「收不起来」。现在整块消失，右下角留小胶囊恢复。 */
+  .logpanel.collapsed{display:none}
+  .logpill{
+    position:fixed; right:18px; bottom:18px; z-index:46;
+    background:rgba(20,23,31,.9); border:1px solid var(--line2); color:var(--dim);
+    border-radius:999px; padding:6px 13px; font-size:11.5px; cursor:pointer;
+    backdrop-filter:blur(10px); transition:color .15s, border-color .15s;
+  }
+  .logpill:hover{color:var(--fg); border-color:rgba(255,255,255,.2)}
+  .logpill[hidden]{display:none}
   .logpanel pre::-webkit-scrollbar{width:9px}
   .logpanel pre::-webkit-scrollbar-thumb{background:rgba(255,255,255,.12); border-radius:5px}
 
@@ -217,37 +226,99 @@
     .bulk{width:100%}
     .bulk button{flex:1}
   }
-  /* ---------- 记忆同步（2026-11-12）----------
-     放在页面最底下：先看服务、再回头看记忆。 */
-  .mempanel{
-    max-width:1132px; margin:0 auto 20px; padding:16px 18px 18px;
-    border:1px solid var(--line); border-radius:var(--r); background:var(--panel);
+  /* ---------- 页签（2026-11-17，用户要「新开一个页面放记忆管理」）---------- */
+  .tabbar{
+    display:flex; gap:4px; max-width:1180px; margin:0 auto;
+    padding:0 24px; border-bottom:1px solid var(--line);
   }
-  .memhead{display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px}
-  .memhead b{font-size:13.5px; font-weight:620}
-  .memhead .dim{font-size:12px; color:var(--dim)}
-  .memgrid{display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px}
-  .memcard{background:var(--panel2); border:1px solid var(--line); border-radius:12px; padding:12px 14px}
-  .memcard .t{font-size:11.5px; color:var(--dim2); margin-bottom:9px; letter-spacing:.4px}
-  .memcard .big{font-size:21px; font-weight:600; font-variant-numeric:tabular-nums; line-height:1.25}
-  .memcard .unit{font-size:12px; color:var(--dim); margin-left:6px; font-weight:400}
-  .memcard .row{display:flex; justify-content:space-between; gap:12px; font-size:12px; color:var(--dim); padding:3px 0}
-  .memcard .row b{color:var(--fg); font-weight:520; text-align:right; word-break:break-word; max-width:62%}
-  .memverdict{display:flex; align-items:center; gap:10px; font-size:12.5px; margin-top:12px}
-  .memverdict .dot{width:8px; height:8px; border-radius:50%; background:var(--dim2); flex:none}
-  .memverdict.ok{border-color:rgba(74,222,128,.35)} .memverdict.ok .dot{background:var(--ok)}
-  .memverdict.warn{border-color:rgba(245,189,98,.42)} .memverdict.warn .dot{background:var(--warn)}
-  .memverdict.bad{border-color:rgba(240,120,138,.42)} .memverdict.bad .dot{background:var(--bad)}
+  .tab{
+    appearance:none; border:0; border-bottom:2px solid transparent;
+    background:transparent; color:var(--dim); font-size:13px; font-weight:560;
+    padding:12px 18px 11px; border-radius:0; cursor:pointer;
+  }
+  .tab:hover:not(:disabled){background:rgba(255,255,255,.04); color:var(--fg)}
+  .tab.on{color:var(--fg); border-bottom-color:var(--acc)}
+  .page[hidden]{display:none !important}
+  #page-services{padding-top:0}
+  #page-memory{padding-top:18px}
 
-  /* 树状图（SVG）：三条泳道，节点按时间排，连线表示「这台机器打的包传到了云端」 */
+  /* ---------- 记忆管理（2026-11-12 → 11-18 状态优先分区重排）----------
+     阅读动线：状态结论（hero）→ 关键指标（本机/云端）→ 次级信息（上次同步）
+     → 记忆主线树。数据契约与元素 id 一个没动，改的只是排版。 */
+  .mempanel{
+    max-width:1132px; margin:0 auto 20px;
+    display:flex; flex-direction:column; gap:16px;
+  }
+  /* 顶部标题行：页面叫什么 + 数据读于何时 + 操作（慢操作带 loading） */
+  .memhead{display:flex; align-items:center; gap:12px; flex-wrap:wrap}
+  .memhead b{font-size:17px; font-weight:640; letter-spacing:.2px}
+  .memhead .dim{font-size:12px; color:var(--dim)}
+  .memhead .spacer{flex:1}
+  .memhead button{min-width:82px; justify-content:center}
+  .memhead button.loading{opacity:.7; pointer-events:none; position:relative; color:transparent}
+  .memhead button.loading:after{
+    content:''; position:absolute; width:13px; height:13px; border-radius:50%;
+    border:2px solid rgba(255,255,255,.25); border-top-color:var(--fg);
+    left:50%; top:50%; margin:-6px 0 0 -6px; animation:memspin .7s linear infinite;
+  }
+  @keyframes memspin{to{transform:rotate(360deg)}}
+
+  /* ① 状态横幅：一眼看到「她和云端什么关系」。仍是 memverdict，判定文案照实填。 */
+  .memverdict{
+    display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+    padding:18px 20px; border-radius:var(--r);
+    background:var(--panel); border:1px solid var(--line); border-left-width:4px;
+    font-size:15px; line-height:1.5;
+  }
+  .memverdict .dot{width:12px; height:12px; border-radius:50%; background:var(--dim2); flex:none; box-shadow:0 0 0 4px rgba(255,255,255,.04)}
+  .memverdict.ok{border-left-color:var(--ok); background:linear-gradient(100deg,rgba(74,222,128,.10),var(--panel) 42%)}
+  .memverdict.ok .dot{background:var(--ok); box-shadow:0 0 0 4px rgba(74,222,128,.14)}
+  .memverdict.warn{border-left-color:var(--warn); background:linear-gradient(100deg,rgba(245,189,98,.11),var(--panel) 42%)}
+  .memverdict.warn .dot{background:var(--warn); box-shadow:0 0 0 4px rgba(245,189,98,.14)}
+  .memverdict.bad{border-left-color:var(--bad); background:linear-gradient(100deg,rgba(240,120,138,.11),var(--panel) 42%)}
+  .memverdict.bad .dot{background:var(--bad); box-shadow:0 0 0 4px rgba(240,120,138,.14)}
+  .memverdict .mtext{flex:1; min-width:220px}
+  .memverdict .basis{
+    font-size:11px; color:var(--dim); white-space:nowrap;
+    border:1px solid var(--line2); border-radius:999px; padding:4px 11px; background:rgba(0,0,0,.18);
+  }
+
+  /* ② 关键指标：本机 / 云端并重，2 列大卡 */
+  .memgrid{display:grid; grid-template-columns:1fr 1fr; gap:16px}
+  .memcard{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px}
+  .memcard .t{font-size:12px; color:var(--dim); margin-bottom:12px; letter-spacing:.5px; font-weight:560}
+  .memcard .big{font-size:26px; font-weight:640; font-variant-numeric:tabular-nums; line-height:1.2}
+  .memcard .unit{font-size:12.5px; color:var(--dim); margin-left:8px; font-weight:400}
+  .memcard .row{display:flex; justify-content:space-between; gap:12px; font-size:12.5px; color:var(--dim); padding:5px 0}
+  .memcard .row b{color:var(--fg); font-weight:520; text-align:right; word-break:break-word; max-width:62%}
+  /* 次级卡：上次同步，横向紧凑排布，不抢主指标视线 */
+  .memlast{
+    display:grid; grid-template-columns:auto 1fr; align-items:center;
+    gap:6px 22px; padding:13px 18px;
+  }
+  .memlast .t{margin:0; grid-row:1 / span 2; align-self:center; white-space:nowrap}
+  .memlast .big{font-size:17px}
+  .memlast .rows{display:flex; flex-wrap:wrap; gap:4px 24px}
+  .memlast .row{padding:1px 0; flex:1; min-width:180px}
+
+  /* ③ 记忆主线树：放大成主视觉，去掉矮滚动框的压迫感 */
+  .memtreebox{
+    background:var(--panel); border:1px solid var(--line); border-radius:14px; overflow:hidden;
+  }
+  .memtreebox .boxtitle{
+    display:flex; align-items:baseline; gap:10px; padding:14px 18px 0;
+    font-size:13px; font-weight:600; color:var(--fg);
+  }
+  .memtreebox .boxtitle small{font-size:11.5px; color:var(--dim); font-weight:400}
   .memtreewrap{
-    margin-top:14px; padding:6px; max-height:480px; overflow:auto;
-    background:var(--panel2); border:1px solid var(--line); border-radius:12px;
+    padding:8px 12px 12px; max-height:620px; overflow:auto;
   }
   .memtreewrap svg{display:block; width:100%; height:auto}
   @media (max-width:900px){
     .memgrid{grid-template-columns:1fr}
-    .mempanel{max-width:none; margin:0 16px 20px}
+    .mempanel{margin:0 16px 20px}
+    .memlast{grid-template-columns:1fr}
+    .memlast .t{grid-row:auto}
   }
 
 </style>
@@ -268,10 +339,16 @@
   </div>
 </header>
 
-<main>
+<nav class="tabbar" id="tabbar">
+  <button class="tab on" data-page="services">服务</button>
+  <button class="tab" data-page="memory">记忆管理</button>
+</nav>
+
+<main class="page" id="page-services">
   <div class="grid" id="grid"></div>
 </main>
 
+<main class="page" id="page-memory" hidden>
 <section class="mempanel" id="mempanel">
   <div class="memhead">
     <b>记忆同步</b>
@@ -281,15 +358,26 @@
     <button class="ghost" id="memremote" title="向 GitHub 问一次远端 main 在哪，会等几秒">问云端</button>
     <button class="ghost" id="memrefresh">刷新</button>
   </div>
+
+  <!-- ① 状态结论：打开先看她和云端什么关系 -->
+  <div class="memverdict" id="memverdict"><span class="dot"></span><span class="dim">判定中…</span></div>
+
+  <!-- ② 关键指标：本机 / 云端并重 -->
   <div class="memgrid">
     <div class="memcard" id="memlocal"><div class="t">本机记忆</div><div class="dim" style="font-size:12.5px">读取中…</div></div>
     <div class="memcard" id="memcloud"><div class="t">云端记忆（快照）</div><div class="dim" style="font-size:12.5px">读取中…</div></div>
-    <div class="memcard" id="memlast"><div class="t">上次同步</div><div class="dim" style="font-size:12.5px">读取中…</div></div>
   </div>
-  <div class="memcard memverdict" id="memverdict"><span class="dot"></span><span class="dim">判定中…</span></div>
 
-  <div class="memtreewrap" id="memtree"></div>
+  <!-- ③ 次级信息：上次同步（横向紧凑，不抢视线） -->
+  <div class="memcard memlast" id="memlast"><div class="t">上次同步</div><div class="dim" style="font-size:12.5px">读取中…</div></div>
+
+  <!-- ④ 记忆主线树：放大成主视觉 -->
+  <div class="memtreebox">
+    <div class="boxtitle">记忆主线树 <small>最新在上 · 上传生成主线新节点，电脑/手机的新记忆汇入主线</small></div>
+    <div class="memtreewrap" id="memtree"></div>
+  </div>
 </section>
+</main>
 
 <footer>
   启动/停止都交给仓库根目录的 <code>launch.mjs</code> / <code>shutdown.mjs</code> / <code>restart.mjs</code>，
@@ -311,12 +399,36 @@
   <pre id="logbody">读日志中…</pre>
 </section>
 
+<!-- 日志面板收起后的恢复入口（2026-11-18）：面板彻底隐藏，点这颗胶囊再打开 -->
+<button class="logpill" id="logpill" hidden>日志 · <span id="logpilln">0</span> 行</button>
+
 <script>
 'use strict';
 
 const grid = document.getElementById('grid');
 const summaryEl = document.getElementById('summary');
 const toastBox = document.getElementById('toast');
+
+// 页签（2026-11-17）：服务 / 记忆管理。记忆页第一次点开时才拉数据，
+// 避免默认页多等一次 /api/memory；切回来沿用上次结果（30 秒轮询还在跑）。
+let memoryLoaded = false;
+function showPage(name) {
+  const svc = document.getElementById('page-services');
+  const mem = document.getElementById('page-memory');
+  if (svc) svc.hidden = name !== 'services';
+  if (mem) mem.hidden = name !== 'memory';
+  for (const b of document.querySelectorAll('.tab')) {
+    b.classList.toggle('on', b.dataset.page === name);
+  }
+  if (name === 'memory' && !memoryLoaded) {
+    memoryLoaded = true;
+    if (typeof refreshMemory === 'function') refreshMemory({});
+  }
+}
+document.getElementById('tabbar').addEventListener('click', (ev) => {
+  const b = ev.target.closest('.tab');
+  if (b && b.dataset.page) showPage(b.dataset.page);
+});
 
 // 正在「启动中」的服务：点了启动之后到端口真的开之间，界面要有话说，
 // 否则用户会以为没反应又点一次（于是起两份）。
@@ -448,6 +560,9 @@ async function refreshLogs() {
       if (atBottom) logBody.scrollTop = logBody.scrollHeight;
     }
     logInfo.textContent = j.total ? j.total + ' 行' : '';
+    // 收起后只剩胶囊，行数也让它带着——不用展开就知道有没有新日志
+    const pn = document.getElementById('logpilln');
+    if (pn) pn.textContent = j.total || 0;
   } catch (e) {
     logInfo.textContent = '连不上';
   }
@@ -571,13 +686,23 @@ document.getElementById('logclear').addEventListener('click', async () => {
   }
 });
 
-document.getElementById('logtoggle').addEventListener('click', (ev) => {
+// 收起 = 彻底隐藏面板，右下角留一颗小胶囊再打开（2026-11-18，用户拍板）。
+// 以前只把 <pre> 藏掉、标题条还留着，还 fixed 在底部遮内容——「收不起来」的根因。
+const logPill = document.getElementById('logpill');
+function applyLogHidden(hidden) {
   const p = document.getElementById('logpanel');
-  p.classList.toggle('collapsed');
-  ev.target.textContent = p.classList.contains('collapsed') ? '展开' : '收起';
-  // 收起时把底部留白收回去，不然白挺大一块
-  document.body.style.paddingBottom = p.classList.contains('collapsed') ? '60px' : '';
-});
+  if (!p) return;
+  p.classList.toggle('collapsed', hidden);
+  if (logPill) logPill.hidden = !hidden;
+  // 面板不在时把底部留白收回，别白占 250px
+  document.body.style.paddingBottom = hidden ? '0px' : '';
+  try { localStorage.setItem('fish.logpanel.hidden', hidden ? '1' : '0'); } catch (e) { /* 无 localStorage 不影响 */ }
+}
+document.getElementById('logtoggle').addEventListener('click', () => applyLogHidden(true));
+if (logPill) logPill.addEventListener('click', () => applyLogHidden(false));
+// 刷新页面沿用上次的状态——否则每次刷新底部又被日志面板占回去
+try { applyLogHidden(localStorage.getItem('fish.logpanel.hidden') === '1'); }
+catch (e) { applyLogHidden(false); }
 
 // ---------------------------------------------------------------- 记忆同步
 //
@@ -612,7 +737,20 @@ function renderMemory(d) {
   const treeEl = document.getElementById('memtree');
 
   if (!d || d.error) {
-    info.textContent = '读不到：' + ((d && d.error) || '未知原因');
+    // 2026-11-18 修：以前只改标题行就 return，三张卡和判定条还留着上一次的数据——
+    // 数据明明读不到，界面却写着「账本内容一致」，比卡住更危险。现在全部如实说读不到。
+    const why = (d && d.error) || '未知原因';
+    info.textContent = '读不到：' + why;
+    const dead = (title) => '<div class="t">' + title + '</div>' +
+      '<div class="dim" style="font-size:12.5px">读不到（' + esc(why) + '）</div>';
+    localEl.innerHTML = dead('本机记忆');
+    cloudEl.innerHTML = dead('云端记忆（快照）');
+    lastEl.innerHTML = '<div class="t">上次同步</div>' +
+      '<div class="dim" style="font-size:12.5px">读不到（' + esc(why) + '）</div>';
+    verdictEl.className = 'memverdict';
+    verdictEl.innerHTML = '<span class="dot"></span><span class="mtext">读不到当前记忆状态</span>' +
+      '<span class="basis">接口没返回数据 · 不做判断</span>';
+    treeEl.innerHTML = '<div class="detempty" style="padding:16px 18px">读不到，画不出主线树</div>';
     return;
   }
   info.textContent = '读于 ' + fmtWhen(d.at);
@@ -648,140 +786,145 @@ function renderMemory(d) {
   lastEl.innerHTML = `
     <div class="t">上次同步</div>
     <div class="big">${esc(s && s.decision ? s.decision : '—')}<span class="unit">${esc(s && s.at ? fmtWhen(s.at) : '')}</span></div>
-    <div class="row"><span>上次备份成功</span><b>${esc(fmtWhen((d.verdict || {}).backupAt))}</b></div>
-    <div class="row"><span>备份记录</span><b>${s ? '有' : '没有'}</b></div>
-    <div class="row"><span>云端仓库</span><b>${esc(C.ok ? '可读' : (C.error || '读不到'))}</b></div>
+    <div class="rows">
+      <div class="row"><span>上次备份成功</span><b>${esc(fmtWhen((d.verdict || {}).backupAt))}</b></div>
+      <div class="row"><span>备份记录</span><b>${s ? '有' : '没有'}</b></div>
+      <div class="row"><span>云端仓库</span><b>${esc(C.ok ? '可读' : (C.error || '读不到'))}</b></div>
+    </div>
   `;
 
   const v = d.verdict || {};
   const cls = v.kind === 'same' ? 'ok' : v.kind === 'local-newer' ? 'warn' : v.kind === 'unknown' ? '' : 'bad';
-  verdictEl.className = 'memcard memverdict ' + cls;
-  verdictEl.innerHTML = `<span class="dot"></span><span>${esc(v.note || '—')}</span>`;
+  verdictEl.className = 'memverdict ' + cls;
+  // 内容判据过期时会降级成时间判据，并带 staleSyncAt——不能再说「无同步记录」。
+  const basis = v.source === 'content'
+    ? `内容判据 · ${esc(v.decision || '')}${v.at ? ' · ' + esc(fmtWhen(v.at)) : ''}`
+    : v.staleSyncAt
+      ? `时间判据 · 上次同步 ${esc(fmtWhen(v.staleSyncAt))}，之后又写过`
+      : '时间判据（无同步记录，降级）';
+  verdictEl.innerHTML = `<span class="dot"></span><span class="mtext">${esc(v.note || '—')}</span><span class="basis">${basis}</span>`;
 
   renderTree(treeEl, d);
 }
 
 /**
- * 树状图（2026-11-12 用户要的形态）。
+ * 记忆主线树（2026-11-17 用户定案的形态）。
  *
- * 三条泳道：手机 / 本机 / 云端，各画各的节点，按时间从上往下排（新的在上）。
- * 节点内容来自两处：
- *   · vault/history.jsonl —— 每台设备打包时明文留下的「时间 / 设备 / 条数 / 大小」
- *   · git log main —— 云端真正收下的快照
- * 当一个打包节点与某个快照时间接近（10 分钟内），就在两条泳道之间画一条曲线，
- * 表示「这次打包进到了那个快照」。没有留痕的老快照只出现在云端泳道里。
+ * 不是三条平行泳道，而是**一条主线 + 两条支流汇入**：
+ *   · 主线在正中，从上到下是记忆的演进（最新在最上）。主线上的节点是「云端收下的一次
+ *     上传 / 快照」（方块），没有快照时用本机按天写入（圆点）顶上，保证主线不断。
+ *   · 左支流「电脑」、右支流「手机」是两台设备各自的写入/打包，用曲线汇入主线——
+ *     表示「这台设备的新记忆并进了主干」。
+ *   · 每次上传到云端，就是主线上多一个节点（主线因此往前长一格）。
+ *
+ * 数据仍来自 vault/history.jsonl（打包留痕）、git log main（快照）、本机 byDay、
+ * 手机探测；没探过手机就不画手机节点，不拿假的凑数。
  */
 function renderTree(box, d) {
   const W = 1000;
-  const lanes = [
-    { key: 'phone', x: 20, cx: 160, label: '手机', color: '#a78bfa' },
-    { key: 'pc', x: 360, cx: 500, label: '本机', color: '#4ade80' },
-    { key: 'cloud', x: 700, cx: 840, label: '云端', color: '#8aa4ff' },
-  ];
+  const CX = 500, PCX = 168, PHX = 832;
   const C = d.cloud || {};
   const P = d.phone;
-  const ev = [];
+  const e2 = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-  // 打包留痕（有设备端）
-  for (const u of (C.uploads || [])) {
-    const isPhone = u.device === 'phone';
-    ev.push({
-      at: u.at,
-      lane: isPhone ? 'phone' : 'pc',
-      title: isPhone ? '手机打包' : '电脑打包',
-      sub: (u.ledger || 0) + ' 条 · ' + fmtBytes(u.bytes),
-      kind: 'pack',
-    });
+  // 主线节点：云端快照优先（每次上传 = 一个新节点）；没有快照就用本机按天写入顶上
+  const main = [];
+  for (const h of (C.history || [])) {
+    main.push({ at: h.at, title: '上传 · ' + String(h.sha || '').slice(0, 7), sub: h.subject || '', kind: 'upload' });
   }
-  // 本机按天写了多少（没有打包留痕时，本机泳道至少不是空的）
-  if (!(C.uploads || []).some((u) => u.device !== 'phone')) {
-    for (const day of (d.byDay || []).slice(0, 4)) {
-      ev.push({
-        at: day.lastAt || (day.day + 'T00:00:00Z'),
-        lane: 'pc',
-        title: day.day.slice(5) + ' 写了 ' + day.count + ' 条',
-        sub: '',
-        kind: 'write',
-      });
+  if (!main.length) {
+    for (const day of (d.byDay || []).slice(0, 5)) {
+      main.push({ at: day.lastAt || (day.day + 'T00:00:00Z'), title: day.day.slice(5) + ' · ' + day.count + ' 条', sub: '', kind: 'write' });
     }
   }
-  // 手机探到的现状（没探过就不画，别拿假的凑数）
+  main.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+
+  // 两条支流：电脑 / 手机各自的打包留痕（没有就用写入/探测现状）
+  const branch = { pc: [], phone: [] };
+  for (const u of (C.uploads || [])) {
+    const lane = u.device === 'phone' ? 'phone' : 'pc';
+    branch[lane].push({ at: u.at, title: (lane === 'phone' ? '手机' : '电脑') + '打包', sub: (u.ledger || 0) + ' 条 · ' + fmtBytes(u.bytes), kind: 'pack' });
+  }
+  if (!branch.pc.length) {
+    for (const day of (d.byDay || []).slice(0, 3)) {
+      branch.pc.push({ at: day.lastAt || (day.day + 'T00:00:00Z'), title: '电脑写 ' + day.count + ' 条', sub: '', kind: 'write' });
+    }
+  }
   if (P && P.ok) {
-    ev.push({
-      at: P.mtime || d.at,
-      lane: 'phone',
-      title: '手机账本 ' + (P.lines || 0) + ' 条',
-      sub: P.lastSync && P.lastSync.decision ? 'sync: ' + P.lastSync.decision : '',
-      kind: 'now',
-    });
-  }
-  // 云端快照
-  for (const h of (C.history || [])) {
-    ev.push({ at: h.at, lane: 'cloud', title: '快照 ' + h.sha, sub: h.subject || '', kind: 'snap' });
+    branch.phone.push({ at: P.mtime || d.at, title: '手机账本 ' + (P.lines || 0) + ' 条', sub: P.lastSync && P.lastSync.decision ? 'sync: ' + P.lastSync.decision : '', kind: 'now' });
   }
 
-  ev.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
-  const rows = ev.slice(0, 14);
-
-  // 一个节点都没有时也要把三条泳道画出来：否则「手机 未探测」这件事就看不见了，
-  // 界面会变成一句「还没有节点」，人不知道该去点哪儿。
-  const top = 64;
-  const rowH = 74;
-  const H = top + Math.max(rows.length, 1) * rowH + 18;
-  const e2 = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const top = 66;
+  const rowH = 70;
+  const n = Math.max(main.length, 1);
+  const H = top + n * rowH + 30;
   const out = [];
+  const mainYs = main.map((_, i) => top + i * rowH);
 
-  for (const l of lanes) {
-    out.push(`<rect x="${l.x}" y="10" width="280" height="${H - 22}" rx="14" fill="rgba(255,255,255,0.022)" stroke="rgba(255,255,255,0.07)" stroke-width="0.5"/>`);
-    out.push(`<text x="${l.cx}" y="30" text-anchor="middle" font-size="12" fill="#5f6779" font-family="inherit">${l.label}</text>`);
-    const hint = l.key === 'phone'
-      ? (!P ? '未探测' : P.ok ? (P.lines || 0) + ' 条' : '连不上')
-      : l.key === 'cloud' ? 'fish-vault · main' : '这台电脑';
-    out.push(`<text x="${l.cx}" y="46" text-anchor="middle" font-size="10.5" fill="#444b5c" font-family="inherit">${e2(hint)}</text>`);
-    out.push(`<line x1="${l.cx}" y1="${top - 18}" x2="${l.cx}" y2="${H - 26}" stroke="rgba(255,255,255,0.09)" stroke-width="1"/>`);
+  // 三条竖线（主线实线在上、两支流虚线），顶栏标名字
+  out.push(`<rect x="8" y="10" width="984" height="${H - 22}" rx="14" fill="rgba(255,255,255,0.018)" stroke="rgba(255,255,255,0.06)" stroke-width="0.5"/>`);
+  const heads = [
+    { cx: PCX, label: '电脑', sub: (d.local && d.local.ledger && d.local.ledger.lines ? d.local.ledger.lines + ' 条' : '这台机器'), color: '#4ade80' },
+    { cx: CX, label: '主线', sub: '最新在上 · 上传生成新节点', color: '#8aa4ff' },
+    { cx: PHX, label: '手机', sub: (!P ? '未探测' : P.ok ? (P.lines || 0) + ' 条' : '连不上'), color: '#a78bfa' },
+  ];
+  for (const h of heads) {
+    out.push(`<text x="${h.cx}" y="30" text-anchor="middle" font-size="12.5" fill="${h.color}" font-family="inherit">${h.label}</text>`);
+    out.push(`<text x="${h.cx}" y="46" text-anchor="middle" font-size="10.5" fill="#444b5c" font-family="inherit">${e2(h.sub)}</text>`);
+    const dash = h.cx === CX ? '' : ' stroke-dasharray="3 5"';
+    out.push(`<line x1="${h.cx}" y1="${top - 16}" x2="${h.cx}" y2="${H - 24}" stroke="${h.cx === CX ? 'rgba(138,164,255,0.28)' : 'rgba(255,255,255,0.10)'}" stroke-width="${h.cx === CX ? 1.4 : 1}"${dash}/>`);
   }
 
-  const ys = rows.map((_, i) => top + i * rowH);
-  const cloudRows = rows.map((e, i) => ({ e, i })).filter((x) => x.e.lane === 'cloud');
+  // 支流 → 主线：每条支流节点汇到时间上最近（且不晚于它太多）的主线节点
+  const nearestMain = (at) => {
+    const t = new Date(at).getTime();
+    let best = 0, bestDt = Infinity;
+    main.forEach((m, i) => {
+      const dt = Math.abs(new Date(m.at).getTime() - t);
+      if (dt < bestDt) { bestDt = dt; best = i }
+    });
+    return best;
+  };
+  for (const [key, cx, color] of [['pc', PCX, '#4ade80'], ['phone', PHX, '#a78bfa']]) {
+    for (const e of (branch[key] || []).slice(0, 6)) {
+      const mi = nearestMain(e.at);
+      // 支流节点落在它汇入的那条主线行的上半格，避免和主线文字挤在一起
+      const y = top + mi * rowH + rowH * 0.34;
+      const my = mainYs[mi];
+      const x1 = cx + (key === 'pc' ? 9 : -9);
+      const x2 = CX + (key === 'pc' ? -11 : 11);
+      const mx = (x1 + x2) / 2;
+      out.push(`<path d="M${x1} ${y} C${mx} ${y} ${mx} ${my} ${x2} ${my}" fill="none" stroke="${color}" stroke-opacity="0.38" stroke-width="1.2" stroke-dasharray="4 3"/>`);
+      out.push(`<circle cx="${cx}" cy="${y}" r="5" fill="#14171f" stroke="${color}" stroke-width="2"/>`);
+      out.push(`<text x="${cx}" y="${y - 11}" text-anchor="middle" font-size="10" fill="#5f6779" font-family="inherit">${e2(fmtWhen(e.at))}</text>`);
+      out.push(`<text x="${cx}" y="${y + 18}" text-anchor="middle" font-size="11" fill="#e9ebf2" font-family="inherit">${e2(e.title)}</text>`);
+      if (e.sub) out.push(`<text x="${cx}" y="${y + 32}" text-anchor="middle" font-size="9.5" fill="#8b93a7" font-family="inherit">${e2(String(e.sub).slice(0, 24))}</text>`);
+    }
+  }
 
-  // 打包 → 快照 的连线（10 分钟内算同一次）
-  rows.forEach((e, i) => {
-    if (e.lane === 'cloud' || e.kind !== 'pack') return;
-    const t = new Date(e.at).getTime();
-    const near = cloudRows
-      .map((c) => ({ ...c, dt: Math.abs(new Date(c.e.at).getTime() - t) }))
-      .filter((c) => c.dt < 10 * 60_000)
-      .sort((a, b) => a.dt - b.dt)[0];
-    if (!near) return;
-    const from = lanes.find((l) => l.key === e.lane);
-    const to = lanes.find((l) => l.key === 'cloud');
-    const x1 = from.cx + 8;
-    const y1 = ys[i];
-    const x2 = to.cx - 8;
-    const y2 = ys[near.i];
-    const mx = (x1 + x2) / 2;
-    out.push(`<path d="M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}" fill="none" stroke="rgba(138,164,255,0.35)" stroke-width="1.2" stroke-dasharray="3 3"/>`);
+  // 主线节点：上传=方块（实心），按天写入=圆点（空心）；用实线串成主干
+  main.forEach((e, i) => {
+    const y = mainYs[i];
+    if (i < main.length - 1) {
+      out.push(`<line x1="${CX}" y1="${y}" x2="${CX}" y2="${mainYs[i + 1]}" stroke="rgba(138,164,255,0.45)" stroke-width="2"/>`);
+    }
+    if (e.kind === 'upload') {
+      out.push(`<rect x="${CX - 6}" y="${y - 6}" width="12" height="12" rx="2" fill="#8aa4ff" stroke="#14171f" stroke-width="2"/>`);
+    } else {
+      out.push(`<circle cx="${CX}" cy="${y}" r="5.5" fill="#14171f" stroke="#8aa4ff" stroke-width="2"/>`);
+    }
+    out.push(`<text x="${CX + 14}" y="${y - 3}" text-anchor="start" font-size="11.5" fill="#e9ebf2" font-family="inherit">${e2(e.title)}</text>`);
+    out.push(`<text x="${CX + 14}" y="${y + 12}" text-anchor="start" font-size="9.5" fill="#8b93a7" font-family="inherit">${e2(String(e.sub || fmtWhen(e.at)).slice(0, 30))}</text>`);
   });
 
-  rows.forEach((e, i) => {
-    const l = lanes.find((x) => x.key === e.lane) || lanes[1];
-    const y = ys[i];
-    const hollow = e.kind === 'write';
-    out.push(`<circle cx="${l.cx}" cy="${y}" r="5.5" fill="${hollow ? 'none' : l.color}" stroke="${hollow ? l.color : '#14171f'}" stroke-width="2"/>`);
-    out.push(`<text x="${l.cx}" y="${y - 13}" text-anchor="middle" font-size="10.5" fill="#5f6779" font-family="inherit">${e2(fmtWhen(e.at))}</text>`);
-    out.push(`<text x="${l.cx}" y="${y + 21}" text-anchor="middle" font-size="12.5" fill="#e9ebf2" font-family="inherit">${e2(e.title)}</text>`);
-    if (e.sub) out.push(`<text x="${l.cx}" y="${y + 38}" text-anchor="middle" font-size="10.5" fill="#8b93a7" font-family="inherit">${e2(String(e.sub).slice(0, 28))}</text>`);
-  });
+  if (!main.length) {
+    out.push(`<text x="${CX}" y="${top + 8}" text-anchor="middle" font-size="11.5" fill="#5f6779" font-family="inherit">还没有记忆节点：等第一次备份或按天写入</text>`);
+  }
 
-  // 底部一条注：说明这份图的口径
-  const note = rows.length === 0
-    ? '还没有任何节点：账本、快照、留痕都还是空的'
-    : (C.uploads || []).length
-      ? '圆点＝一次打包留痕（设备端/时间/条数），虚线＝这次打包对应上的云端快照'
-      : '还没有打包留痕：下次备份起，每台设备都会在本泳道留下「时间 + 条数 + 大小」';
+  const note = '方块＝一次上传（主线新节点）· 圆点＝写入 · 两侧曲线＝电脑/手机的新记忆汇入主线';
   out.push(`<text x="${W / 2}" y="${H - 6}" text-anchor="middle" font-size="10.5" fill="#444b5c" font-family="inherit">${e2(note)}</text>`);
 
-  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" xmlns="http://www.w3.org/2000/svg" role="img"><title>记忆修改树</title><desc>手机、本机、云端三条泳道的记忆节点与它们之间的关系</desc>${out.join('')}</svg>`;
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" xmlns="http://www.w3.org/2000/svg" role="img"><title>记忆主线树</title><desc>一条主线代表最新记忆，电脑和手机两条支流汇入，每次上传在主线上生成新节点</desc>${out.join('')}</svg>`;
 }
 
 // 手机探测很重（adb + ssh），只在点了才跑；轮询带回来的数据里没有 phone 字段，
@@ -791,12 +934,14 @@ let lastPhone = null;
 async function refreshMemory(opts) {
   const o = opts || {};
   const info = document.getElementById('meminfo');
+  const btn = o.btn || null;
   const q = [];
   if (o.remote) q.push('remote=1');
   if (o.phone) q.push('phone=1');
   info.textContent = o.phone
     ? '正在经 USB 问手机（要几秒）…'
     : o.remote ? '正在问云端（可能要几秒）…' : '读取中…';
+  if (btn) btn.classList.add('loading');
   try {
     const r = await fetch('/api/memory' + (q.length ? '?' + q.join('&') : ''));
     const d = await r.json();
@@ -804,16 +949,26 @@ async function refreshMemory(opts) {
     else if (lastPhone && d) d.phone = lastPhone;
     renderMemory(d);
   } catch (e) {
-    info.textContent = '读不到：' + e.message;
+    // 网络层失败也要走同一套「读不到」渲染——只改标题行会让卡片继续显示旧数据
+    renderMemory({ error: e.message });
+  } finally {
+    if (btn) btn.classList.remove('loading');
   }
 }
 
-document.getElementById('memrefresh').addEventListener('click', () => refreshMemory({}));
-document.getElementById('memremote').addEventListener('click', () => refreshMemory({ remote: true }));
-document.getElementById('memphone').addEventListener('click', () => refreshMemory({ phone: true }));
-refreshMemory({});
-// 记忆不会每两秒变一次，跟服务探测分开轮询
-setInterval(() => refreshMemory({}), 30000);
+// 手动触发的慢操作带 loading 态；轮询（无 opts）不碰按钮。
+document.getElementById('memrefresh').addEventListener('click', (e) => refreshMemory({ btn: e.currentTarget }));
+document.getElementById('memremote').addEventListener('click', (e) => refreshMemory({ remote: true, btn: e.currentTarget }));
+document.getElementById('memphone').addEventListener('click', (e) => refreshMemory({ phone: true, btn: e.currentTarget }));
+// 只在记忆页真的可见时才拉（2026-11-18 修：以前首屏就请求、还一直每 30 秒轮询，
+// 和「第一次点开才拉数据」的设计注释矛盾）。showPage 会在首次打开时触发一次。
+const memVisible = () => {
+  const el = document.getElementById('page-memory');
+  return !!el && !el.hidden;
+};
+if (memVisible()) refreshMemory({});
+// 记忆不会每两秒变一次，跟服务探测分开轮询；停在服务页时不做无用请求
+setInterval(() => { if (memVisible()) refreshMemory({}); }, 30000);
 </script>
 </body>
 </html>

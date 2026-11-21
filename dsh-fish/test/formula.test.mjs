@@ -186,8 +186,9 @@ test('真渲染：中文 + 行内公式 + aligned 多行推导，产出合法 PN
     )
     assert.equal(out.ok, true, `应排成（note：${out.note}）`)
     assert.match(out.path, /media[\\/]formula[\\/]formula-\d{4}-\d{2}-\d{2}-\d{2}\.png$/)
-    // 只存不发的定案：回执必须如实说「没有发给他」，并给可抄的路径与发图写法
-    assert.match(out.note, /没有发给他/)
+    // 只存不发的定案：回执必须如实说「没有发给{T}」（1.0.7 起回执走 {T} 模板，
+    // fillOwner 在注册/执行层填回，测试里看到模板原文），并给可抄的路径与发图写法
+    assert.match(out.note, /没有发给\{T\}/)
     assert.ok(out.note.includes(out.path.replace(/\\/g, '/')), '回执要给正斜杠的完整路径')
     assert.match(out.note, /!\[推导\]\(/, '回执要给发图写法')
     assert.match(out.note, /her_say/, '回执指向现成通路')
@@ -217,6 +218,25 @@ test('splitBlocks：按空行切段，$$ 内部的空行不拆', () => {
   const aligned = '$$\\begin{aligned}\na &= 1\n\nb &= 2\n\\end{aligned}$$'
   assert.deepEqual(splitBlocks(aligned), [aligned], '$$ 内部的空行不拆段')
   assert.deepEqual(splitBlocks('  \n\n '), [])
+})
+
+test('回执把 execute 的 note 原样交给她：路径、段尺寸、发图方法都在（2026-11-16 用户选 A）', () => {
+  const registered = []
+  registerFormula({ tools: { register: (t) => registered.push(t) } }, { root: process.cwd(), log: () => {} })
+  const def = registered[0]
+  const out = {
+    ok: true,
+    path: 'C:/home/.dsh-fish/media/formula/formula-2026-11-16-01.png',
+    note: '排好了，存在 C:/home/.dsh-fish/media/formula/formula-2026-11-16-01.png。没有发给他。\n排版 760×583，出图 1520×1166。\n草稿 d1 建好了。\n想发就把它写成 ![推导](...) 放进 her_say。',
+  }
+  const text = def.output.render({}, out)[0].text
+  assert.equal(text, out.note, '成功回执必须原样带出 note，不能再压缩成 [排好了]')
+  assert.match(text, /media\/formula\//, '路径要给全')
+  assert.match(text, /1520×1166/, '实测像素要在（fork.13：不能只报 CSS 尺寸）')
+  assert.match(text, /d1/, '草稿 id 要在，她才能局部 edit')
+  assert.match(text, /her_say/, '发图方法要在')
+  const bad = { ok: false, path: '', note: '这一页没排成：页面尺寸量不出来' }
+  assert.match(def.output.render({}, bad)[0].text, /没排成：.*页面尺寸量不出来/)
 })
 
 test('formatBlockReport：按段 id 列字数与开头', () => {
@@ -265,7 +285,7 @@ test('公式草稿生命周期：增改自动预览，export 后删稿', { timeo
     assert.equal(exported.ok, true, exported.note)
     assert.match(exported.path, /media[\\/]formula[\\/]formula-\d{4}-\d{2}-\d{2}-\d{2}\.png$/)
     assert.match(exported.note, /已经删了，不能再改/)
-    assert.match(exported.note, /没有发给他/)
+    assert.match(exported.note, /没有发给\{T\}/)
     const png = await readFile(exported.path)
     assert.deepEqual([...png.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47])
 

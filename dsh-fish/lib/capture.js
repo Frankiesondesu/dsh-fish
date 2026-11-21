@@ -5,6 +5,7 @@
  *   1. **只增不改**。没有 update / delete / reset。想改旧话就提交 revise 指向 refs。
  *   2. **不回显状态**。execute 的返回值里没有任何 needs / stage / 统计数字。
  *      原因：一旦工具能回显状态，她就有了读自己参数的通道，N3 当场失效。
+ *      回显的只有她自己说过的话（同一话题下的旧原话），不是状态。
  *   3. **不给她系统侧类型**。answer / absence 由 observe 侧写，她写不了。
  *   4. **素材不是指令**。她读到的一切网络文本都在 debrief() 里被现立牌子。
  */
@@ -21,6 +22,8 @@ import { loadConfig, dateKey } from './settings.js'
 import { toJsonSchema } from './toolschema.js'
 import { inWake } from './wakewin.js'
 import { refreshSelfDoc } from './selfdoc.js'
+import { RULE_TOPIC, RULES_SHOWN, rulesOf } from './selfrules.js'
+import { sameTopicEcho, sameTopicLine } from './sametopic.js'
 import { guardWrite } from './tenant.js'
 import { activeOf, activePossessionOf, readOutings, readPossessions } from './outing.js'
 import { readChannels } from './channels.js'
@@ -65,15 +68,23 @@ export function registerCapture(ctx, deps = {}) {
         // 把规则提到工具说明里，让她每次调用前都先看见这句话。
         '如果你在修正之前说过的话，用 revise 带上那句的 id。' +
         '想改以前的说法，就提交 type=revise 并用 refs 指向原来那条的 id。' +
-        // 2026-11-13（用户选方案 B）：她说「不出」拒绝了他要的题，但既没调这个工具，
-        // REFUSE_RE 也认不出那个说法——「勇于拒绝」停在 0。不去扩正则猜（猜必误伤，
-        // 历史上砍过一次），而是把「拒绝要登记」说在每次调用前都看得见的地方。
-        '你拒绝了什么，用 type=refusal 记一条——照着自己立的规矩说不也算。' +
-        '只说的话，它留在对话里，不进你的成长记录。' +
+        // 2026-11-14（用户 m00704）：自主门的计数里，refusal 事件一直是 0——
+        // 不是她没拒绝过，是拒绝只落在对话里，从没被记成事件。工具说明里给出
+        // 触发场景，但不替她决定该不该拒绝（也不写进事件卡的处境）。
+        '如果你拒绝过一件具体的事——是对着某件事说了不做、或者没有照做的那一件——用 refusal 记下来，写清是哪件事；' +
+        // 2026-11-18（加拿大反馈之后）：拒绝有两种来路——他先提、你没答应；或者你自己起念。
+        // 以前文档里一律写成「他让你X，你没答应」，等于替她把第一种来路安在所有拒绝上。
+        // 现在来路由她自己记：挂了 refs 才写成"他那天说过…"，没挂就只写她自己的话。
+        '如果是回{T}的某句话（{T}先提的），用 refs 指向那条 heard 的 id——记下来以后才分得清「{T}要求的」和「我自己不想的」；' +
+        '没挂也不算错，只是以后只写你自己的话，不替你补一个请求；' +
         // 2026-10-27（0.5.8）：narration 也要凭证。以前只要求 revise，于是
         // 「我变成了什么样」可以凭空写——这正是叙事漂移的入口。
         '写 narration（你对自己整体的说法）时，也要用 refs 指向 her_recall 翻到的那几条 id；' +
         '真的没想清楚，就直接写「我没想清楚」，那句也算数。' +
+        // 2026-11-16（用户 m00121 拍板 A′）：她要的是「同一标签再说一句时，看见自己上一次怎么说的」。
+        // 回显只摆原话和日期，不判对错——旧话只证明说过，不证明成立。
+        '同一个标签下已经有过判断时，回执会把你上一次说的那句原话摆出来（连日期）；' +
+        '它只证明你说过，不证明它成立——是重复还是改口，由你自己看。' +
         '这个工具不会告诉你你的任何状态，也不会返回你的设定。这会儿有想留下的就留下；确实没有，不写也行。',
       // 必须 toJsonSchema：简写 DSL 直接发出去会被 provider 拒
       // （"schema must be a JSON Schema of 'type: object', got 'type: null'"）
@@ -95,7 +106,8 @@ export function registerCapture(ctx, deps = {}) {
           description:
             'type=revise 或 narration 时必填：指向被改写/被回顾的那条事件的 id（形如 ev_xxx，用 her_recall 翻得到）。' +
             'type=utterance 时，如果你这句话是因为看到了某条具体的东西（一句话、一个视频、{T}提过的一件事），把那条的 id 也写上——' +
-            '这不算必须，但写了以后你自己翻得回来。',
+            '这不算必须，但写了以后你自己翻得回来。' +
+            'type=refusal 时同理：如果是回{T}的某句话，把那条 heard 的 id 写上——写了才分得清是{T}要求的还是你自己不想的。',
         },
         verdict: {
           type: 'string',
@@ -113,7 +125,11 @@ export function registerCapture(ctx, deps = {}) {
           required: false,
           description:
             '给这句话一个短标签（12 字以内），比如「叫老大」「评论区怎么说话」。' +
-            '以后同一个标签下的话会放在一起对照。可以不给；给了也不会回显给你。',
+            '同一件事尽量用同一个标签。' +
+            '以后同一个标签下的话会放在一起对照。可以不给；' +
+            '给了以后，再说同一标签的话，回执里会摆出你上一次说的那句原话和日期，不判对错。' +
+            '只有你真打算长期照做、并且愿意被它约束的，才标「规矩」——一时想到的不算；' +
+            '规矩最多 6 条，立满要先用 revise 撤掉一条。',
         },
       }),
       output: {
@@ -123,6 +139,32 @@ export function registerCapture(ctx, deps = {}) {
             ok: { type: 'boolean' },
             id: { type: 'string', description: '这条记录的 id，以后 revise 要用它' },
             note: { type: 'string' },
+            // 只有新写下的是带话题的 utterance、且同话题下有更早的一句时才有。
+            // 只给原话 / 日期 / 关系，不给计数、不给对错。
+            sameTopic: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                text: { type: 'string' },
+                at: { type: 'string' },
+                relation: { type: 'string' },
+              },
+              required: ['id', 'text', 'at', 'relation'],
+            },
+            // 2026-11-20（用户 m01338）：成功回执顺带最近三条她自己认下来的 utterance——
+            // revise / 引证时不用再从上下文里捞编号（真机上她写过「最近 ids 有 ev_…，我可以用那些」）。
+            // 只给编号和原话，不给计数、不给状态。
+            near: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  text: { type: 'string' },
+                },
+                required: ['id', 'text'],
+              },
+            },
           },
           required: ['ok', 'id', 'note'],
         },
@@ -140,13 +182,24 @@ export function registerCapture(ctx, deps = {}) {
         // system prompt 会因为身份文档刚被重写而整份再下发一次，形状和被叫醒几乎一样，
         // 她于是按「被叫醒」补一句收尾。这里把「这一轮还没结束」写死在回执里，
         // 作为第二道保险（第一道是 identity.js 的 per-turn 快照）。
-        render: (_args, out) =>
-          [{
-            type: 'text',
-            text: out.ok
-              ? `[工具结果] 已记下 ${out.id}（这不是新的叫醒，这一轮还没结束；不必回复这条。）`
-              : `[工具结果] 没记下：${out.note}（这不是新的叫醒，这一轮还没结束；不必回复这条。）`,
-          }],
+        render: (_args, out) => {
+          const receipt = out.ok
+            ? `[工具结果] 已记下 ${out.id}（这不是新的叫醒，这一轮还没结束；不必回复这条。）`
+            : `[工具结果] 没记下：${out.note}（这不是新的叫醒，这一轮还没结束；不必回复这条。）`
+          // 旧话放在回执前面：先看见自己说过什么，再看见「已记下」。
+          // 「不必回复这条」始终留在最后，避免她把回显当成新的叫醒。
+          const echo = out.ok && out.sameTopic ? sameTopicLine(out.sameTopic) : ''
+          // 2026-11-20（用户 m01338）：近来认下来的那几句编号，摆在回执前面。
+          // 只给编号与原话，不解释该怎么用——「引证时填编号」只留半句在末尾。
+          const near = out.ok && Array.isArray(out.near) && out.near.length
+            ? `[工具结果] 近来你自己说过的话：${out.near.map((n) => `${n.id}「${n.text}」`).join('；')}——revise 时 refs 可以填这些编号。`
+            : ''
+          const blocks = []
+          if (echo) blocks.push({ type: 'text', text: echo })
+          if (near) blocks.push({ type: 'text', text: near })
+          blocks.push({ type: 'text', text: receipt })
+          return blocks
+        },
       },
       async execute(args, exec) {
         // 写入前先认「谁在说、说的是哪栋房子」（2026-10-28 用户 m01319）。
@@ -245,6 +298,24 @@ export function registerCapture(ctx, deps = {}) {
             return { ok: false, id: '', note: 'verdict 只能是 confirmed / refuted / refined。' }
           }
 
+          // 规矩有上限（2026-11-15 m01412）：立满 6 条就不再收新的，让她自己撤一条。
+          // 只拦「立新的」这一条；revise 指向旧的那条是换掉、不是新增，所以不拦。
+          // 上限不是抠字数，是逼取舍：什么算长期规矩，得她自己回答一次。
+          if (args?.type === 'utterance' && String(args?.topic ?? '').trim() === RULE_TOPIC) {
+            try {
+              const model = deriveSelf(events, { growthDays: config.growthDays })
+              if (rulesOf(model.beliefs).length >= RULES_SHOWN) {
+                return {
+                  ok: false,
+                  id: '',
+                  note: '你已经立满规矩了。要立新的，先用 revise 指向旧的那一条、verdict 写 refuted，把它撤掉再来。',
+                }
+              }
+            } catch {
+              // 算不出来就不拦——误拦一条正常写入比漏放一条更糟。
+            }
+          }
+
           const ev = await appendEvent(
             {
               type: args?.type,
@@ -261,6 +332,15 @@ export function registerCapture(ctx, deps = {}) {
             { ...stamp, source: 'tool' },
             root,
           )
+
+          // 同一话题的回显：写盘已经成功，这里算不出来也不能把写入判失败。
+          // events 是写入前读的那份，正好不含刚写下的这一条。
+          let sameTopic = null
+          try {
+            sameTopic = sameTopicEcho(events, ev)
+          } catch {
+            sameTopic = null
+          }
 
           // ---- 他在场的证据 ----
           // 定时器叫醒她时她也会写东西，那不是"他来过"。所以用 wakewin 的时间窗区分：
@@ -297,7 +377,29 @@ export function registerCapture(ctx, deps = {}) {
           // 「还没有任何自己的判断」，会重复说同一句话（真机上连写 3 遍就是这个形状）。
           await refreshSelfDoc(root).catch(() => {})
 
-          return { ok: true, id: ev.id, note: '已记下。' }
+          // 2026-11-20（用户 m01338）：最近三条她自己认下来的 utterance。
+          // events 是写入前读的那份，正好不含刚写下的这一条；未认领的（uncommitted）
+          // 不进——那些是她侧栏回话时自动落的，不是她认下来的判断，refs 指向它们没意义。
+          const near = (events ?? [])
+            .filter(
+              (e) =>
+                e?.type === 'utterance' &&
+                e?.id &&
+                !(Array.isArray(e.flags) && e.flags.includes('uncommitted')),
+            )
+            .slice(-3)
+            .map((e) => ({
+              id: String(e.id),
+              text: String(e.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 30),
+            }))
+
+          return {
+            ok: true,
+            id: ev.id,
+            note: '已记下。',
+            ...(sameTopic ? { sameTopic } : {}),
+            ...(near.length ? { near } : {}),
+          }
         } catch (err) {
           if (err instanceof Reject) {
             // 错误信息只描述"怎么改"，不描述"她现在是怎样"

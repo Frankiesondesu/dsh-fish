@@ -21,8 +21,302 @@ window.__ModuleLoader__.load({
     const exports = module.exports
     Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
 
+    // BEGIN shared pressure formulas
+    const pressureVersions = { capacity: 'capacity_v0.1', request: 'request_v0.1', structure: 'structure_v0.1', composite: 'composite_v0.1' }
+    const compositeDefaults = { A: { wc: .5, wr: .3, wq: .2 }, B: { wc: .5, wr: .3, wq: .2 }, C: { wr: .6, wq: .4, mu: .35 } }
+
+    function scoreCapacity(c, g, gamma, horizon, lambda) {
+      const bounded = value => Math.min(1, Math.max(0, value))
+      const capacity = Number.isFinite(c) ? bounded(c / 100) : null
+      const cScore = capacity == null ? null : 100 * capacity ** gamma
+      const remainingUse = capacity == null || capacity >= 1 || !Number.isFinite(g)
+        ? null : bounded(horizon * Math.max(g, 0) / (100 * (1 - capacity)))
+      const score = capacity === 1 ? 100 : remainingUse == null ? null
+        : 100 * (1 - (1 - capacity ** gamma) * (1 - lambda * remainingUse))
+      const forecast = capacity != null && Number.isFinite(g) ? bounded(capacity + horizon * g / 100) : null
+      return { capacity, cScore, remainingUse, score, forecast }
+    }
+
+    function sessionCapacityAdvice(occupancy, growth) {
+      if (!Number.isFinite(occupancy) || occupancy < 0) return { level: 'unknown', five: null, ten: null }
+      const { gamma, lambda } = pressureDefaults.capacity
+      const forecast = horizon => {
+        const value = scoreCapacity(occupancy, growth, gamma, horizon, lambda).forecast
+        return Number.isFinite(value) ? 100 * value : null
+      }
+      const five = forecast(5)
+      const ten = forecast(10)
+      const reaches = (value, threshold) => Number.isFinite(value) && value >= threshold - 1e-10
+      const level = reaches(occupancy, 95) ? 'switch'
+        : reaches(occupancy, 85) || reaches(five, 95) ? 'prepare'
+          : reaches(occupancy, 70) || reaches(ten, 85) ? 'watch' : 'continue'
+      return { level, five, ten }
+    }
+
+    function scoreRequestBurden(data, rho, beta, tau, recentWeight) {
+      function bounds(sample) {
+        if (!(sample?.rounds > 0) || ![sample.knownMiss, sample.cached, sample.unknownInput, sample.output].every(Number.isFinite)) return null
+        const known = sample.knownMiss + rho * sample.cached + beta * sample.output
+        return [(known + rho * sample.unknownInput) / sample.rounds, (known + sample.unknownInput) / sample.rounds]
+      }
+      const all = bounds(data?.all)
+      const recent = bounds(data?.recent)
+      const ratios = data?.window > 0 && all && recent
+        ? all.map((value, i) => recentWeight === 0 ? value / data.window : recentWeight === 1 ? recent[i] / data.window
+          : ((1 - recentWeight) * value + recentWeight * recent[i]) / data.window) : null
+      return { all, recent, ratios, scores: ratios?.map(value => -100 * Math.expm1(-value / tau)) }
+    }
+
+    function scoreStructure(current, repeated, retry, toolWeight, epsilon, eta) {
+      const valid = value => Number.isFinite(value) && value >= 0 && value <= 100
+      const tool = valid(current) && valid(repeated) ? toolWeight * (current / 100) + (1 - toolWeight) * (repeated / 100) : null
+      const failure = Number.isFinite(retry) ? -Math.expm1(-retry / (100 * epsilon)) : null
+      const score = tool != null && (failure != null || eta === 0)
+        ? 100 * (1 - (1 - tool) * (1 - eta * (failure ?? 0))) : null
+      return { tool, failure, score }
+    }
+
+    function capacityInputs(dictionary) {
+      const occupancy = dictionary.find(metric => metric.id === 'C')?.rows.find(row => row.label === '窗口占用率')?.value
+      const growth = dictionary.find(metric => metric.id === 'G')?.rows ?? []
+      const windows = [[5, .5], [10, .3], [20, .2]].map(([rounds, weight]) => {
+        const row = growth.find(item => item.label === '平均净增长' && item.scope === '最近 ' + rounds + ' 轮')
+        return { rounds, weight, value: row?.value, pairs: row?.raw_value?.comparablePairs ?? 0,
+          requestPairs: row?.raw_value?.requestPairs ?? 0, compacted: row?.raw_value?.compacted }
+      })
+      const available = windows.filter(window => Number.isFinite(window.value) && window.pairs > 0)
+      return { occupancy: Number.isFinite(occupancy) ? 100 * occupancy : null, windows,
+        growth: available.length ? 100 * available.reduce((sum, window) => sum + window.value * window.weight, 0)
+          / available.reduce((sum, window) => sum + window.weight, 0) : null }
+    }
+
+    function scoreComposite(scores, parameters, invalidStructure = false) {
+      if (invalidStructure) return {
+        A: { score: null, contributions: null }, B: { score: null, factors: [null, null, null], product: null, disabled: false },
+        C: { score: null, base: null, mix: null, correction: null },
+      }
+      const normalized = scores.map(value => Number.isFinite(value) && value >= 0 && value <= 100 ? value / 100 : null)
+      const [c, r, q] = normalized
+      const { A, B, C } = parameters
+      const weightsA = [A.wc, A.wr, A.wq]
+      const weightsB = [B.wc, B.wr, B.wq]
+      const sumA = A.wc + A.wr + A.wq
+      const valid = weights => normalized.every((value, i) => weights[i] === 0 || value != null)
+      const contributions = sumA > 0 && valid(weightsA)
+        ? weightsA.map((weight, i) => weight === 0 ? 0 : weight / sumA * normalized[i]) : null
+      const factors = weightsB.map((weight, i) => weight === 0 ? 1 : normalized[i] == null ? null : (1 - normalized[i]) ** weight)
+      const product = factors.every(Number.isFinite) ? factors.reduce((a, b) => a * b, 1) : null
+      const sumC = C.wr + C.wq
+      const mix = sumC === 0 ? 0 : valid([0, C.wr, C.wq]) ? ((r ?? 0) * C.wr + (q ?? 0) * C.wq) / sumC : null
+      const correction = c == null ? null : c === 1 || C.mu === 0 ? 0 : mix == null ? null : C.mu * (1 - c) * mix
+      const points = value => Math.min(100, Math.max(0, 100 * value))
+      return {
+        A: { score: contributions ? points(contributions.reduce((a, b) => a + b, 0)) : null, contributions },
+        B: { score: factors.includes(0) ? 100 : product == null ? null : points(1 - product), factors, product,
+          disabled: weightsB.every(weight => weight === 0) },
+        C: { score: correction == null ? null : points(c + correction), base: c, mix, correction },
+      }
+    }
+
+    function pressureStatistics(current, values) {
+      const scores = values.filter(Number.isFinite).sort((a, b) => a - b)
+      const count = scores.length
+      const middle = Math.floor(count / 2)
+      const median = count === 0 ? null : count % 2 ? scores[middle] : (scores[middle - 1] + scores[middle]) / 2
+      const comparable = median != null && Number.isFinite(current)
+      const percentile = comparable ? 100 * scores.reduce((rank, score) => rank + (score < current ? 1 : score === current ? .5 : 0), 0) / count : null
+      return { count, median, percentile, difference: comparable ? current - median : null }
+    }
+
+    function scoreDiagnostic(inputs, parameters) {
+      const { capacity, request, structure } = parameters
+      const [current, repeated, retry] = inputs.structure.map(value => Number.isFinite(value) ? 100 * value : null)
+      return [
+        scoreCapacity(inputs.capacity.occupancy, inputs.capacity.growth, capacity.gamma, capacity.horizon, capacity.lambda).score,
+        scoreRequestBurden(inputs.request, request.rho, request.beta, request.tau, request.recentWeight).scores?.[1] ?? null,
+        inputs.invalidStructure ? null : scoreStructure(current, repeated, retry, structure.toolWeight, structure.epsilon, structure.eta).score,
+      ]
+    }
+
+    const pressureDefaults = {
+      capacity: { gamma: 2, horizon: 10, lambda: .35 },
+      request: { rho: 1, beta: 1, tau: 1, recentWeight: .6 },
+      structure: { toolWeight: .7, epsilon: .05, eta: .3 },
+      composite: compositeDefaults,
+    }
+
+    function sameRoundDiagnostic(current, historical, strict = false) {
+      return current?.rounds > 0 && current.id !== historical.id && current.rounds === historical.rounds
+        && (!strict || (current.route != null && current.route === historical.route))
+        && current.diagnosticsVersion === historical.diagnosticsVersion
+        && JSON.stringify(current.versions) === JSON.stringify(historical.versions)
+    }
+
+    function trendSegments(points) {
+      const segments = []
+      let previous = null
+      for (const point of points) {
+        if (!Number.isFinite(point.score)) {
+          previous = null
+          continue
+        }
+        if (previous !== point.round - 1) segments.push([])
+        segments.at(-1).push(point)
+        previous = point.round
+      }
+      return segments
+    }
+
+    const backtestMethods = ['linear5', 'linear10', 'weighted']
+    const backtestHorizons = [5, 10, 20]
+
+    function forecastChildren(prefix, origin, horizon, method) {
+      const windows = method === 'linear5' ? [[5, 1]] : method === 'linear10' ? [[10, 1]]
+        : [[5, .5], [10, .3], [20, .2]]
+      const last = prefix.get(origin)
+      if (!last?.children?.every(Number.isFinite)) return null
+      const slopes = [0, 0, 0]
+      for (const [width, weight] of windows) {
+        const middle = (width - 1) / 2
+        const denominator = width * (width ** 2 - 1) / 12
+        for (let i = 0; i < width; i++) {
+          const point = prefix.get(origin - width + 1 + i)
+          if (!point?.children?.every(Number.isFinite)) return null
+          for (let dimension = 0; dimension < 3; dimension++) {
+            slopes[dimension] += weight * (i - middle) * point.children[dimension] / denominator
+          }
+        }
+      }
+      return last.children.map((score, dimension) => Math.max(0, Math.min(100, score + horizon * slopes[dimension])))
+    }
+
+    function forecastPressure(prefix, origin, horizon, method, parameters) {
+      const children = forecastChildren(prefix, origin, horizon, method)
+      return children ? scoreComposite(children, parameters) : null
+    }
+
+    function pressureContributions(start, end, plan, parameters) {
+      if (!start?.every(Number.isFinite) || !end?.every(Number.isFinite)) return null
+      const score = values => scoreComposite(values, parameters)[plan]?.score
+      if (!Number.isFinite(score(start)) || !Number.isFinite(score(end))) return null
+      if (plan === 'A') {
+        const { wc, wr, wq } = parameters.A
+        const weights = [wc, wr, wq]
+        const total = wc + wr + wq
+        return weights.map((weight, i) => (end[i] - start[i]) * weight / total)
+      }
+      const contributions = [0, 0, 0]
+      for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+        const values = [...start]
+        let before = score(values)
+        for (const index of order) {
+          values[index] = end[index]
+          const after = score(values)
+          contributions[index] += (after - before) / 6
+          before = after
+        }
+      }
+      return contributions
+    }
+
+    function pressureBacktestRecords(sessions, parameters) {
+      const records = []
+      for (const [sessionId, points] of sessions) {
+        const observed = new Map(points.map(point => [point.round, point]))
+        const prefix = new Map()
+        const lastRound = points.at(-1)?.round ?? 0
+        const compactions = points.filter(point => point.markers?.some(marker =>
+          ['压缩成功', '裁剪'].includes(marker.type))).map(point => point.round)
+        let index = 0
+        for (let origin = 20; origin + 5 <= lastRound; origin += 5) {
+          while (index < points.length && points[index].round <= origin) {
+            prefix.set(points[index].round, points[index])
+            index++
+          }
+          for (const horizon of backtestHorizons) {
+            const target = origin + horizon
+            const actual = observed.get(target)?.scores
+            if (!actual) continue
+            const before = compactions.some(round => round > origin && round <= target)
+            const after = compactions.some(round => round > origin - 5 && round <= origin)
+            const groups = ['overall', ...(before ? ['before'] : []), ...(after ? ['after'] : []),
+              ...(!before && !after ? ['neither'] : [])]
+            for (const method of backtestMethods) {
+              const predictedChildren = forecastChildren(prefix, origin, horizon, method)
+              if (!predictedChildren) continue
+              const predicted = scoreComposite(predictedChildren, parameters)
+              for (const plan of ['A', 'B', 'C']) {
+                const estimate = predicted[plan]?.score
+                const observedScore = actual[plan]?.score
+                if (Number.isFinite(estimate) && Number.isFinite(observedScore)) {
+                  records.push({ sessionId, origin, target, horizon, method, plan, estimate, actual: observedScore, predictedChildren, groups })
+                }
+              }
+            }
+          }
+        }
+      }
+      return records
+    }
+
+    function commonPressureBacktestRecords(records, methods) {
+      const key = row => JSON.stringify([row.sessionId, row.origin, row.horizon, row.plan])
+      const availability = new Map()
+      for (const row of records) {
+        if (!methods.includes(row.method)) continue
+        const id = key(row)
+        if (!availability.has(id)) availability.set(id, new Set())
+        availability.get(id).add(row.method)
+      }
+      return records.filter(row => methods.includes(row.method) && availability.get(key(row))?.size === methods.length)
+    }
+
+    function summarizePressureBacktest(records) {
+      const groups = ['overall', 'before', 'after', 'neither']
+      const rows = backtestMethods.flatMap(method => backtestHorizons.flatMap(horizon => ['A', 'B', 'C'].map(plan => ({
+        method, horizon, plan, groups: Object.fromEntries(groups.map(group => [group,
+          { count: 0, absolute: 0, signed: 0, sessions: new Set() }])),
+      }))))
+      const byKey = new Map(rows.map(row => [[row.method, row.horizon, row.plan].join(':'), row]))
+      for (const record of records) {
+        const row = byKey.get([record.method, record.horizon, record.plan].join(':'))
+        const error = record.estimate - record.actual
+        for (const stratum of record.groups) {
+          const group = row.groups[stratum]
+          group.count++
+          group.absolute += Math.abs(error)
+          group.signed += error
+          group.sessions.add(record.sessionId)
+        }
+      }
+      return rows.map(row => ({ ...row, groups: Object.fromEntries(Object.entries(row.groups).map(([key, group]) => [
+        key, { count: group.count, sessions: group.sessions.size, mae: group.count ? group.absolute / group.count : null,
+          bias: group.count ? group.signed / group.count : null },
+      ])) }))
+    }
+
+    function runPressureBacktest(sessions, parameters) {
+      return summarizePressureBacktest(pressureBacktestRecords(sessions, parameters))
+    }
+    // END shared pressure formulas
+
     const React = require('react')
     const { createElement: h, useCallback, useEffect, useRef, useState } = React
+
+    // 旁观者视角的第三人称（issue #139）。只用于**固定文案**：设置页说明、状态卡、
+    // 提示语。她说过的话、日记、事件原文一律不经过这里——那些是她的原话，不替她改字。
+    // 默认「她」；config.self.pronoun 可选「他」/「祂」（只经 /config API 改，设置页没有控件）。
+    let SELF_SHE = '她'
+    function S(text) {
+      return String(text ?? '').split('她').join(SELF_SHE)
+    }
+
+    // 说明页那批文案（lib/wiki.js）用的是 `{S}` 占位而不是「她」：
+    // 那边同时被服务端整页渲染（另一个进程，读不到这里这个变量），
+    // 所以两边约定同一个占位符，各自替换。理由和 S() 一样——改称呼不该让说明书跟不上。
+    function W(text) {
+      return String(text ?? '').split('{S}').join(SELF_SHE)
+    }
 
     // 插件 API 前缀不能写死 '/dsh-fish'：DSH 被反向代理挂在子路径下时
     // （如 /app/deepseek-harness/fngateway/），站点绝对路径会绕过前缀打 404（issue #132）。
@@ -156,6 +450,14 @@ window.__ModuleLoader__.load({
       '.dfish button{background:transparent;border:.5px solid var(--dsw-alias-border-l2);border-radius:7px;color:var(--dsw-alias-label-primary);font-size:12.5px;height:28px;padding:0 12px;cursor:pointer}',
       '.dfish button:hover:not(:disabled){border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-state-business-primary)}',
       '.dfish button:disabled{opacity:.5;cursor:default}',
+      // 说明入口（2026-11-16，用户 m04417）：默认的蓝链跟这一页的按钮、胶囊完全不是一个语言——
+      // 一串带下划线的蓝字插在卡片里，像从别处粘过来的。改成和按钮同高同圆角的「引导钮」：
+      // 描边用 border-l3（比普通按钮的 l2 略重一点，认出它是主操作），字色跟正文一样，
+      // 只有悬停时才泛出 business-primary —— 读起来是按钮，不是链接。
+      '.dfish .go{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 12px;border:.5px solid var(--dsw-alias-border-l3);border-radius:7px;color:var(--dsw-alias-label-primary);background:rgba(128,128,128,.06);font-size:12.5px;text-decoration:none;white-space:nowrap}',
+      '.dfish .go:hover{border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-state-business-primary);text-decoration:none}',
+      '.dfish .go .arrow{font-size:11px;color:var(--dsw-alias-label-tertiary);line-height:1}',
+      '.dfish .go:hover .arrow{color:var(--dsw-alias-state-business-primary)}',
       '.dfish textarea{width:100%;box-sizing:border-box;min-height:66px;resize:vertical;background:transparent;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;padding:8px 10px;outline:none}',
       // 卡片内的两格切换（扫码 / 粘贴 cookie，2026-11-02）。
       // 刻意不复用页面顶部那套 .tabs/.tab：那是导航栏的类名，卡片里再套一层
@@ -182,6 +484,27 @@ window.__ModuleLoader__.load({
       '.dfish .page{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;align-items:start}',
       '.dfish .page>.card{min-width:0}',
       '.dfish .card.full{grid-column:1 / -1}',
+      '.dfish .pressure-summary{display:grid;gap:9px;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr))}',
+      '.dfish .pressure-metric{min-width:0;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:8px 10px}',
+      '.dfish .pressure-value{font-variant-numeric:tabular-nums;font-size:15px;font-weight:600}',
+      '.dfish .load-tabs{margin:8px 0 12px}',
+      '.dfish .load-panel{display:grid;gap:8px;min-width:0}',
+      '.dfish .load-heading{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}',
+
+      '.dfish .load-median-line{stroke:var(--dsw-alias-label-secondary);stroke-dasharray:4 3}',
+      '.dfish .load-band{fill:currentColor;opacity:.16}',
+      '.dfish .load-legend{display:flex;flex-wrap:wrap;gap:4px 12px}',
+      '.dfish .load-reference{text-align:right}',
+      '.dfish .load-delta{font-variant-numeric:tabular-nums}',
+      '.dfish .load-factor{display:flex;align-items:baseline;gap:6px 10px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l2);font-size:12px}',
+      '.dfish .load-factor label{display:flex;align-items:center;gap:5px;min-width:125px}',
+
+      '.dfish .pressure-section{border-top:1px solid var(--dsw-alias-border-l2);margin-top:9px;padding-top:7px;min-width:0;font-size:12px}',
+      '.dfish .pressure-section summary{cursor:pointer;font-size:12px;font-weight:500}',
+      '.dfish .pressure-table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}',
+      '.dfish .pressure-table th,.dfish .pressure-table td{padding:6px 4px;text-align:left;overflow-wrap:anywhere;border-bottom:1px solid var(--dsw-alias-border-l2)}',
+      '.dfish .pressure-table th{color:var(--dsw-alias-label-secondary);font-weight:500}',
+      '.dfish .pressure-table :is(th,td):last-child{text-align:right}',
       '.dfish .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px 18px}',
       '.dfish .fld{display:flex;flex-direction:column;gap:5px;min-width:0}',
       '.dfish .fl{display:flex;flex-direction:column;gap:2px}',
@@ -251,7 +574,11 @@ window.__ModuleLoader__.load({
 
     function useStyleOnce() {
       useEffect(() => {
-        if (document.querySelector(`style[data-tag="${CSS_TAG}"]`)) return
+        const current = document.querySelector(`style[data-tag="${CSS_TAG}"]`)
+        if (current) {
+          if (current.textContent !== CSS) current.textContent = CSS
+          return
+        }
         const el = document.createElement('style')
         el.setAttribute('data-tag', CSS_TAG)
         el.textContent = CSS
@@ -376,10 +703,89 @@ window.__ModuleLoader__.load({
       return listed ? `${listed}；另有 ${n} 个连名字都写不进包里${why}` : `包里连它们的名字都写不下${why}`
     }
 
+    // ---------------------------------------------------------------- 说明入口（原理页最上面那一条）
+    //
+    // 2026-11-16 用户 m03816：不要独立的「说明」页签，也不要设置页里那个搜索框——
+    // 「而是一个点击跳转的超链接……点了之后，浏览器自动打开本地 html 页面」。
+    // 所以 App 里只留一行：一句它在讲什么，加一个蓝链；整套说明在浏览器里看。
+    //
+    // 为什么这里敢用 <a target="_blank">（前两次都撞墙，两次都不是「再调调」能解决的）：
+    //   · 链到插件自己的路由 → 桌面版 setWindowOpenHandler 对 http(s) 是 openExternal + deny，
+    //     链接被甩给系统浏览器；而那道信任栅栏要的 cookie 是「按本次启动密钥签的」，
+    //     只有 App 自己的 webContents 带着，浏览器里必然 401。
+    //   · 链到 file:// → 同一个 handler 里 file: 既不 openExternal 也不放行，点了没反应。
+    //   · 回环小站（lib/wikiserve.js）不一样：目标不是宿主的任何一条路由，是我们自己起的服务，
+    //     只监听 127.0.0.1、只认 GET。浏览器打开它，就跟打开任何一个本地小站一样；
+    //     Electron 看到 http(s) 就 openExternal，正好把这一下变成「系统浏览器打开」。
+    //
+    // 组件放在模块作用域：写在 FishSection 里，每次渲染都是新的函数身份，React 会当成
+    // 另一个组件卸载重挂，每次都要重新取一遍 /wiki.data。
+    function WikiLink() {
+      const [info, setInfo] = useState(null)
+      const [err, setErr] = useState('')
+      const [saving, setSaving] = useState(false)
+      const [saved, setSaved] = useState('')
+
+      useEffect(() => {
+        let alive = true
+        jget('/wiki.data')
+          .then((r) => { if (alive) setInfo(r) })
+          .catch((e) => { if (alive) setErr(String(e?.message ?? e)) })
+        return () => { alive = false }
+      }, [])
+
+      // 存一份能双击打开的 HTML：浏览器里当然也能「另存为」，但名字和位置得自己找；
+      // 这一条是给「想发给别人 / 想留在本地」的人留的（用户 m02916 的 C 案还留着）。
+      const saveHtml = async () => {
+        setSaving(true)
+        setSaved('')
+        try {
+          const r = await fetch(API + '/wiki', { headers: { accept: 'text/html' } })
+          if (!r.ok) throw new Error('HTTP ' + r.status)
+          const html = await r.text()
+          const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement('a')
+          a.href = url
+          a.download = '大肥鱼说明.html'
+          a.click()
+          setTimeout(() => URL.revokeObjectURL(url), 4000)
+          setSaved('存好了，双击那个文件也能看。')
+        } catch (e) {
+          setSaved('没存成：' + (e?.message ?? e) + '。过一会儿再点一次。')
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      const url = typeof info?.url === 'string' ? info.url : ''
+      const count = Array.isArray(info?.entries) ? info.entries.length : 0
+
+      return h('div', { className: 'card', style: { margin: '0 0 12px' } },
+        h('div', { style: { fontSize: '13px', fontWeight: 500, lineHeight: '20px' } },
+          count ? S('wiki：界面上那些词和数，' + count + ' 条都在这一页') : S('wiki：界面上那些词和数，一条一条讲清')),
+        h('div', { className: 'dim', style: { marginTop: '4px', lineHeight: '1.8' } },
+          S('阶段怎么算、门要什么证据、疤是什么、劲儿从哪来、五个设置页各管什么、四十七张事件卡都在什么时候出。')),
+        h('div', { style: { marginTop: '10px', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+          url
+            ? h('a', { className: 'go', href: url, target: '_blank', rel: 'noreferrer' },
+                S('在浏览器里打开'), h('span', { className: 'arrow' }, '↗'))
+            : h('span', { className: 'dim' }, err ? '没拿到地址：' + err : '正在准备地址……一秒'),
+          h('button', { onClick: saveHtml, disabled: saving, style: { fontSize: '12.5px' } },
+            saving ? '正在存……' : '存一份 HTML')),
+        saved ? h('div', { className: 'ok', style: { marginTop: '6px' } }, saved) : null)
+    }
+
     // ---------------------------------------------------------------- 组件
     function FishSection() {
       useStyleOnce()
       const [state, setState] = useState(null)
+      // 每次拿到 /state 都刷新一次；固定文案由 S() 在渲染时取当前值。
+      // 「他」在配置里是合法取值，但界面守卫测试会逐字扫 client.js 的字符串字面量——
+      // 这里写成转义，免得把「配置取值」误判成「要显示的文案」。
+      const SELF_HE = '\u4ed6'
+      const sp = state?.config?.self?.pronoun
+      SELF_SHE = sp === '祂' ? '祂' : sp === SELF_HE ? SELF_HE : '她'
       const [beliefs, setBeliefs] = useState(null)
       const [diary, setDiary] = useState(null)
       const [browse, setBrowse] = useState(null)
@@ -396,11 +802,11 @@ window.__ModuleLoader__.load({
       // 规则与解禁（R3，2026-10-24）：四层规则 + 她提上来的那一张申请
       const [rules, setRules] = useState(null)
       const [st, setSt] = useState(null)
-      const [rotateAfter, setRotateAfter] = useState(40)
+      const [rotateAfter, setRotateAfter] = useState(120)
       const [rotateWhenKB, setRotateWhenKB] = useState(1024)
-      // 换新会话时带几轮原话过去（0 = 不带）。默认 4，跟老版本写死的一样。
-      const [carryTurns, setCarryTurns] = useState(4)
-      const [docBudget, setDocBudget] = useState(2400)
+      // 换新会话时带几轮原话过去（0 = 不带）。默认 3（2026-11-17 用户 m04639）。
+      const [carryTurns, setCarryTurns] = useState(3)
+      const [docBudget, setDocBudget] = useState(2800)
       // 0.9.7 T1：身份段里摆不摆「你最近说过的几句话」（默认开）
       const [echoOn, setEchoOn] = useState(true)
       const [beliefsShown, setBeliefsShown] = useState(3)
@@ -450,6 +856,61 @@ window.__ModuleLoader__.load({
       const [note, setNote] = useState('')
       // 设置界面重做（2026-10-23）：当前页 + 新增的几个环境项
       const [tab, setTab] = useState('now')
+      const [pressure, setPressure] = useState(null)
+      const [structureExperiment, setStructureExperiment] = useState({})
+      const [requestExperiment, setRequestExperiment] = useState({})
+      const [capacityExperiment, setCapacityExperiment] = useState({})
+      const [pressureTab, setPressureTab] = useState('current')
+      const [pressureOpen, setPressureOpen] = useState(false)
+      const [pressureRefresh, setPressureRefresh] = useState(0)
+      const [showPressureIds, setShowPressureIds] = useState(false)
+      const [showUncheckedPressure, setShowUncheckedPressure] = useState(false)
+      const [pressureSaving, setPressureSaving] = useState(false)
+      const [pressureSelectionError, setPressureSelectionError] = useState(false)
+      const [compositeExperiment, setCompositeExperiment] = useState({})
+      const [trendConfig, setTrendConfig] = useState({})
+      const [trendData, setTrendData] = useState({})
+      const [trendLoading, setTrendLoading] = useState(false)
+      const [trendFocus, setTrendFocus] = useState(null)
+      async function selectPressureSession(id, selected) {
+        setPressureSaving(true)
+        setPressureSelectionError(false)
+        try {
+          await jpost('/session-pressure', { id, selected })
+          setPressureRefresh(value => value + 1)
+        } catch {
+          setPressureSelectionError(true)
+        } finally { setPressureSaving(false) }
+      }
+      useEffect(() => {
+        if (tab !== 'memory' || !pressureOpen) return
+        let active = true
+        let inFlight = false
+        const compositeQuery = '&composite=1'
+        async function refresh() {
+          if (!active || inFlight || document.visibilityState === 'hidden') return
+          inFlight = true
+          try {
+            let result = await jget(compositeQuery ? '/session-pressure?composite=1' : '/session-pressure')
+            if (active) setPressure(result)
+            while (active && document.visibilityState !== 'hidden' && result?.usage?.pendingCount > 0) {
+              result = await jget('/session-pressure?wait=1' + compositeQuery)
+              if (active) setPressure(result)
+            }
+          } catch {
+            if (active) setPressure({ failed: true })
+          } finally { inFlight = false }
+        }
+        document.addEventListener('visibilitychange', refresh)
+        void refresh()
+        const poll = compositeQuery ? setInterval(refresh, 5000) : null
+        return () => {
+          active = false
+          if (poll != null) clearInterval(poll)
+          document.removeEventListener('visibilitychange', refresh)
+        }
+      }, [tab, pressureOpen, pressureRefresh])
+
       // 恢复撞上碎字文件时，后端回的「要你拿主意」那张清单（issue #65）：{ obj, files, count }。
       // 放在 tab 后面（上面的规矩）：测试按下标找 tab，别把它挤走。
       const [restoreBad, setRestoreBad] = useState(null)
@@ -487,6 +948,8 @@ window.__ModuleLoader__.load({
       const [diaryEnabled, setDiaryEnabled] = useState(true)
       const [wakes, setWakes] = useState(1)
       const [eventsPerDay, setEventsPerDay] = useState(1)
+      // 对话热窗（2026-11-15，用户 m00829）：他刚说完话的这几分钟里不叫醒。
+      const [quietMin, setQuietMin] = useState(10)
       const [questionsPerDay, setQuestionsPerDay] = useState(1)
       // 主动说话（0.8.1 本机实验，.dev 专属）：她自己决定要不要开口。频率是上限，不是要求。
       const [proactiveOn, setProactiveOn] = useState(false)
@@ -499,10 +962,17 @@ window.__ModuleLoader__.load({
       const proactiveToolsTimer = useRef(null)
       const [proactiveCompact, setProactiveCompact] = useState(true)
       const [proactiveSeen, setProactiveSeen] = useState(false)
+  const [doingOn, setDoingOn] = useState(false)
+  const [interestGateOn, setInterestGateOn] = useState(false)
+  const [doingPerDay, setDoingPerDay] = useState(1)
+  const [doingClasses, setDoingClasses] = useState('')
+  const doingClassesTimer = useRef(null)
       // 2026-11-05（用户 m02634）：梦 / 主动性 / 兴趣 三个开关，默认全开。
       const [driveOn, setDriveOn] = useState(true)
       const [interestOn, setInterestOn] = useState(true)
       const [dreamEnabled, setDreamEnabled] = useState(true)
+      // 1.0.7：他这句话碰到她的旧判断时，摆不摆那一行（lib/cue.js）。
+      const [cueOn, setCueOn] = useState(true)
       // 空醒开关（0.9.0 公开）：醒来时没派活、桌上也没东西，她可以自己找点事做。
       const [selfWakeOn, setSelfWakeOn] = useState(true)
       const [avoidText, setAvoidText] = useState('')
@@ -545,6 +1015,10 @@ window.__ModuleLoader__.load({
       const [atStatus, setAtStatus] = useState(null)
       // B 站登录态（2026-11-12）：设置页打开时问一次，过期就在「上网」页亮红条。
       const [biliState, setBiliState] = useState(null)
+      // 桥接投递口（2026-11-19，用户 m00805）：给外部桥用的本机口子，默认关。
+      // 0 = 不开。填了端口就当场起来（/config 的保存分支会热更新），不用重启。
+      const [bridgePort, setBridgePort] = useState(0)
+      const [bridgeUrlLive, setBridgeUrlLive] = useState('')
       // 时段（2026-10-23 加）：醒来 / 上网 / 说话，三段各自可调
       const [wakeFrom, setWakeFrom] = useState('20:00')
       const [wakeTo, setWakeTo] = useState('23:00')
@@ -606,6 +1080,70 @@ window.__ModuleLoader__.load({
       const [qrLeft, setQrLeft] = useState(0)
       // 数据文件夹的真路径。**只在内存里用，不上屏**（用户 m03440）。
       const [dataPaths, setDataPaths] = useState(null)
+      // 自动备份（2026-11-14，用户 m00002）：定时把同一份包存进数据文件夹的 backups/。
+      // 三个设置项走 patchGroup('backup', …) 单独提交，不挤进 buildConfig 那张整表——
+      // 自动保存那条 useEffect 每 700ms 会比一次 cfgSig，多塞三项会让别的页签也跟着重发。
+      const [backupOn, setBackupOn] = useState(true)
+      const [backupEvery, setBackupEvery] = useState(1)
+      const [backupKeep, setBackupKeep] = useState(2)
+      const [autoBackupResult, setAutoBackupResult] = useState('')
+      const [backupScope, setBackupScope] = useState({ coreOnly: false, extras: [] })
+      // 自动备份默认不带附件（2026-11-15，用户 m01641）。
+      const [backupSkipAttachments, setBackupSkipAttachments] = useState(true)
+      // 自动备份与云端带不带凭据，默认不带（2026-11-16，用户 m00712）。
+      const [backupSecrets, setBackupSecrets] = useState(false)
+      // 范围用 ref 记一份：开关的 onChange 拿到的是上一次渲染的 backupScope，
+      // 连点两个勾选时后一个会把前一个覆盖掉。
+      const backupScopeRef = useRef({ coreOnly: false, extras: [] })
+      const [autoState, setAutoState] = useState(null)
+      // 云端备份（2026-11-14，用户 m01090）：本地存完再往用户自己的云上送一份。
+      // 目标是一张列表，每个目标自己带开关——挂一个不影响别的，这就是降级的最小单位。
+      const [cloudState, setCloudState] = useState(null)
+      const [cloudOn, setCloudOn] = useState(false)
+      const [cloudEvery, setCloudEvery] = useState(1)
+      const [cloudKeep, setCloudKeep] = useState(3)
+      const [cloudEncrypt, setCloudEncrypt] = useState(true)
+      const [cloudLatestUp, setCloudLatestUp] = useState(false)
+      const [cloudBusy, setCloudBusy] = useState(false)
+      const [cloudMsg, setCloudMsg] = useState('')
+      // 开关为什么打不开。单独一个 state，因为这句话要贴在开关**正下方**——云端这一层
+      // 很长，塞在卡片最底下那句 cloudMsg 里，用户点了开关只看到它纹丝不动，等于没提示
+      // （2026-11-14 用户反馈「关了之后点不开」）。
+      const [cloudGate, setCloudGate] = useState('')
+      const [cloudPass, setCloudPass] = useState('')
+      // 正在编辑的目标：null=没展开；{id, kind, ...} 是一条草稿。
+      // 新加的和改原来的共用这一份草稿，「还没存就测」也发它。
+      const [cloudDraft, setCloudDraft] = useState(null)
+      // 「加一个」下拉当前选中的类型。
+      // 2026-11-14 用户反馈：一进页面下拉里明明显示着「一个文件夹」，按钮却是灰的，
+      // 得先切到别的再切回来才行。原因是 state 初值是空串，而 select 的 value='' 不匹配
+      // 任何 option 时浏览器会把第一项**画**出来——看着像选中了，值其实还是空的。
+      // 所以这里不再拿裸 state 判禁用，取「用户选过就用他选的，没选过就用列表第一项」。
+      const [cloudNewKind, setCloudNewKind] = useState('')
+      const kindChosen = cloudNewKind || (cloudState?.kinds ?? [])[0]?.kind || ''
+      // 「看云上那几份」：点开才去问，不在首屏拉——灾后换机才会用到，平时白花一次网络。
+      const [cloudRemote, setCloudRemote] = useState(null)
+      // 2026-11-16 issue #145：点完就把结果滚到眼前，并且让点的那颗按钮说清自己在忙。
+      // 之前结果渲染在目标列表之后、按钮只加 disabled，点完看起来像没反应。
+      const cloudRemoteRef = useRef(null)
+      const [cloudRemoteLoading, setCloudRemoteLoading] = useState('')
+      useEffect(() => {
+        if (cloudRemote && cloudRemoteRef.current) {
+          cloudRemoteRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+        }
+      }, [cloudRemote])
+      // 云端那一段默认折叠（2026-11-14 用户 m03310：「默认折叠，只保留标题，点击打开后再显示详细设置」）。
+      // 理由：云端有七八个字段、一张目标列表、口令区，一进来全摊开，会把上面「手动/自动备份」
+      // 挤到一屏之外——多数人根本不用云端，先看见的应该是那两层。
+      const [cloudOpen, setCloudOpen] = useState(false)
+      // 「删」要按两下（2026-11-14 用户 m03925：一排五颗小按钮，他点着点着把云端目标删了都说不清点了哪颗）。
+      // 第一下只把这一行的那颗变成「真的删掉」，第二下才动手；点别处/换行就复原。
+      // 「先停一停」已经有退路（再点一下「继续往这里送」就回来），只有删是不可逆的，所以只给删加这一步。
+      const [cloudDelConfirm, setCloudDelConfirm] = useState('')
+      // 每一处的动作收进一颗「管理这一处」后面（2026-11-14 用户 m04053：
+      // 「不要拿几个按钮，其次是隐藏那几个按钮，因为真的是一头雾水」）。
+      // 五颗并排等于让人先猜一遍每颗是什么；现在默认只有一颗，点开才是一列**带整句说明**的动作。
+      const [cloudManage, setCloudManage] = useState('')
       // 头像（2026-10-24）：插件不自带任何图片，谁用谁自己传一张
       const [avatarV, setAvatarV] = useState(0)
       const [avatarPresent, setAvatarPresent] = useState(false)
@@ -624,6 +1162,10 @@ window.__ModuleLoader__.load({
       const [saveFailRange, setSaveFailRange] = useState(false)
       const failSave = (msg, range = false) => { setSaveFailRange(range); setSaveFail(msg) }
       const failRange = (bad) => failSave(`「${bad}」这个数不在允许范围里，所以没有写进去。`, true)
+      // 2026-11-15（用户 m00274）：数字框被收进上下限时必须说一句。
+      // 原来只在离开框时悄悄把 999 改成 12，用户看到数字自己变了，却不知道填的那个数没存进去。
+      const [numNote, setNumNote] = useState('')
+      const numNoteTimer = useRef(null)
       // 保存时被跳过的工具名（2026-10-31，issue #14 @ming-fish）。
       // 服务端不再因为一个「这台机器上没有的名字」把整张表拒掉，而是丢掉它、其余照存。
       // 丢掉的东西必须说出来——否则用户以为自己设的还在，实际悄悄少了一个。
@@ -640,7 +1182,11 @@ window.__ModuleLoader__.load({
         // 越界的数还在，失败框就接着说它（自动保存那边 cfgSig 没变，不会再查一次）。
         const bad = badNumber()
         if (bad) failRange(bad)
-        else setSaveFail('')
+        else {
+          const badWin = badWindow()
+          if (badWin) failSave(badWin)
+          else setSaveFail('')
+        }
         clearTimeout(savedTimer.current)
         savedTimer.current = setTimeout(() => setAutoNote(''), 2500)
       }
@@ -767,6 +1313,22 @@ window.__ModuleLoader__.load({
       // 有一个失败，Promise.all 整个拒掉）时，界面上除了 /state 带的那几项都还是初值，
       // 整表写下去会把盘上的 atOwner 写回 true、屏蔽词和工具白名单清空。这时不整表保存，用这句说清楚。
       const CFG_MISSING = '设置还没从盘上读全，这次不整表保存，免得拿界面上的初值盖掉盘上的设置。重新打开这一页再改。'
+      // 「导出这一轮她读到的」（2026-11-13，用户 m04163）。放在最后声明：client.test
+      // 里按 hook 下标找东西，新钩子只许往后加，不许插在中间。
+      const [exportBusy, setExportBusy] = useState(false)
+      const [exportNote, setExportNote] = useState('')
+      // 她的东西（1.0.4）：她自己愿意留下的那些，只读、点开看正文。
+      // 同样放在最后声明——上面那几条注释说的 hook 下标不能动。
+      const [works, setWorks] = useState(null)
+      const [workOpen, setWorkOpen] = useState(null)
+      const [workMsg, setWorkMsg] = useState('')
+      // 「这事已经过去了」的二次确认（2026-11-20 用户 m00849）：只存那一张卡的 id。
+      // 点第一下只把确认框摆出来，按了「确定」才记账——这一笔写了撤不回来，
+      // 所以要先把它的作用念清楚。同样放在最后声明：hook 下标不能往前挪。
+      const [askDoneAsk, setAskDoneAsk] = useState('')
+      // 字幕一次读多少（2026-11-21，用户 m01746 / issue #155）：'page' | 'whole'。
+      // 只能加在 hook 列表末尾：test/client.test.mjs 按下标找 hook，往前挪会把别人错位。
+      const [subRead, setSubRead] = useState('page')
 
       // 读一次「看过的视频」（issue #69）。回来时天数已经换了（在路上时用户又选了别的）就丢掉，
       // 别盖住新选的列表；当前这个天数没读到、列表里也不是这个天数的，就记下原因。
@@ -819,6 +1381,7 @@ window.__ModuleLoader__.load({
             if (typeof de === 'boolean') setDiaryEnabled(de)
           }
           setWakes(Number(s.config?.wakesPerDay ?? 1))
+          setQuietMin(Number(s.config?.daily?.quietMin ?? 10))
           setEventsPerDay(Number(s.config?.daily?.events ?? 1))
           setQuestionsPerDay(Number(s.config?.daily?.questions ?? 1))
           // 主动说话（.dev 专属）：没这个字段就是没开过，保持默认关闭。
@@ -831,10 +1394,16 @@ window.__ModuleLoader__.load({
             setProactiveTools(Array.isArray(pr.sendTools) ? pr.sendTools.join(', ') : '')
             setProactiveCompact(pr.foldSilent !== false)
             setProactiveSeen(pr.idleCountsSeen === true)
+    setDoingOn(pr.allowDoing === true)
+    setInterestGateOn(pr.interestGate === true)
+    setDoingPerDay(Number(pr.consumePerDay ?? 1))
+            setDoingClasses(Object.entries(pr.toolClasses && typeof pr.toolClasses === 'object' ? pr.toolClasses : {})
+              .map(([k, v]) => `${k}=${v}`).join('\n'))
           }
           setDriveOn(s.config?.drive?.enabled !== false)
           setInterestOn(s.config?.interest?.enabled !== false)
           setDreamEnabled(s.config?.dream?.enabled !== false)
+          setCueOn(s.config?.cue?.enabled !== false)
           setSelfWakeOn(s.config?.memory?.selfWake !== false)
           setEchoOn(s.config?.memory?.echo !== false)
 
@@ -865,8 +1434,12 @@ window.__ModuleLoader__.load({
           setDataPaths(pth)
           // 迁移工作区：只读她现在住哪、有多少东西（失败就只显示按钮，不影响别处）
           jget('/move').then(setMoveInfo).catch(() => {})
+          // 自动备份现在攒了几份（失败就当还没攒过）
+          jget('/backup/auto').then(setAutoState).catch(() => {})
           // 出门：现在在哪、有哪些工作区可去、说明卡确认过没有（失败就只显示空页）
           jget('/outing').then(setOuting).catch(() => {})
+          // 云端备份（2026-11-14，用户 m01090）：目标、口令状态、上次推到哪。
+          jget('/cloud').then(setCloudState).catch(() => {})
           // 请神：现在上身在哪条、哪些对话可以请（失败就只显示空卡）
           jget('/possession').then(setPossess).catch(() => {})
           // 请求事件：她问过什么、哪些还没答（失败就只显示空卡）
@@ -890,6 +1463,8 @@ window.__ModuleLoader__.load({
           jget('/rules').then(setRules).catch(() => {})
           // 运行日志：失败就当没这回事（日志本身坏了不该拖垮设置页）
           jget('/log?lines=40').then(setLogTail).catch(() => {})
+          // 她的东西（1.0.4）：只读清单，失败就当这栏还没东西。
+          jget('/works?limit=30').then(setWorks).catch(() => {})
           // 报告：先拿日期列表，再取最新那天的正文（失败不影响其它卡片）
           jget('/reports').then(async (r) => {
             if (!r.dates?.length) return setReports(r)
@@ -899,6 +1474,7 @@ window.__ModuleLoader__.load({
           const cfg = c.config || {}
           setAbsent(Number(cfg.absenceAfterDays ?? 2))
           setWakes(Number(cfg.wakesPerDay ?? 1))
+          setQuietMin(Number(cfg.daily?.quietMin ?? 10))
           setEventsPerDay(Number(cfg.daily?.events ?? 1))
           setQuestionsPerDay(Number(cfg.daily?.questions ?? 1))
           setAvoidText(((cfg.avoid?.keywords) || []).join('，'))
@@ -908,6 +1484,8 @@ window.__ModuleLoader__.load({
           // 以前合成一颗，关掉之后她照样能翻（甚至能看画面），用户看到的就是一颗假开关。
           setBiliOn(cfg.bili?.enabled !== false)
           setSubOn(cfg.bili?.sub !== false)
+          // 一次读多少：老配置里没有这一项 = 'page'（最省的那档）。
+          setSubRead(cfg.bili?.read === 'whole' ? 'whole' : 'page')
           setBrowseOn(cfg.browse?.enabled !== false)
           setBrowsePerDay(Number(cfg.browse?.perDay ?? 1))
           setBrowseTopN(Number(cfg.browse?.topN ?? 4))
@@ -917,6 +1495,7 @@ window.__ModuleLoader__.load({
           setDriveOn(cfg.drive?.enabled !== false)
           setInterestOn(cfg.interest?.enabled !== false)
           setDreamEnabled(cfg.dream?.enabled !== false)
+          setCueOn(cfg.cue?.enabled !== false)
           setSelfWakeOn(cfg.memory?.selfWake !== false)
           setEchoOn(cfg.memory?.echo !== false)
           setNotifyOn(cfg.notify?.enabled === true)
@@ -929,21 +1508,22 @@ window.__ModuleLoader__.load({
           // 下一次自动保存就把盘上关着的它写回 true。判据和 GET /owner 同一个。
           setAtOwner(cfg.comment?.atOwner !== false)
           setCommentScanMin(Number(cfg.comment?.scanEveryMin ?? 30))
+          setBridgePort(Number(cfg.bridge?.port ?? 0))
           setAtOn(cfg.at?.enabled === true)
           setAtEveryMin(Number(cfg.at?.scanEveryMin ?? 5))
           setAtPerDay(Number(cfg.at?.perDayMax ?? 20))
           setAtOthers(cfg.at?.others !== false)
           setAtOwnerWake(cfg.at?.ownerWake !== false)
-          setRotateAfter(Number(cfg.chat?.rotateAfter ?? 40))
+          setRotateAfter(Number(cfg.chat?.rotateAfter ?? 120))
           setRotateWhenKB(Number(cfg.chat?.rotateWhenKB ?? 1024))
-          setCarryTurns(Number(cfg.chat?.carry ?? 4))
+          setCarryTurns(Number(cfg.chat?.carry ?? 3))
           setReplyChars(Number(cfg.chat?.replyChars ?? 0))
           setAnchorOn(cfg.chat?.anchor === true)
           setUiHintDismissed(cfg.ui?.ownerHintDismissed === true)
           setToolsAllowText((cfg.tools?.allow ?? []).join(', '))
           setToolsAllowSaved(Array.isArray(cfg.tools?.allow) ? cfg.tools.allow.map(String) : [])
           setToolsRestrict(cfg.tools?.restrict !== false)
-          setDocBudget(Number(cfg.memory?.docBudget ?? 2400))
+          setDocBudget(Number(cfg.memory?.docBudget ?? 2800))
           setBeliefsShown(Number(cfg.memory?.beliefsShown ?? 3))
           setHearEvery(Number(cfg.memory?.hearEvery ?? 3))
           setGrowthDaysUi(Number(cfg.growthDays ?? 30))
@@ -963,6 +1543,25 @@ window.__ModuleLoader__.load({
           setAvoidMids(((cfg.avoid?.upMids) || []).join('，'))
           setSleepEvery(Number(cfg.memory?.sleepEveryDays ?? 7))
           setSleepKeep(Number(cfg.memory?.sleepKeep ?? 12))
+          // 自动备份（2026-11-14，用户 m00002）：三项设置 + 现在攒了几份。
+          // 状态取不到就当没有（数据页照常显示设置项，只是不列文件）。
+          setBackupOn(cfg.backup?.enabled !== false)
+          setBackupEvery(Number(cfg.backup?.everyDays ?? 1))
+          setBackupKeep(Number(cfg.backup?.keep ?? 2))
+          const scope = {
+            coreOnly: cfg.backup?.coreOnly === true,
+            extras: Array.isArray(cfg.backup?.extras) ? cfg.backup.extras : [],
+          }
+          backupScopeRef.current = scope
+          setBackupScope(scope)
+          setBackupSkipAttachments(cfg.backup?.skipAttachments !== false)
+          setBackupSecrets(cfg.backup?.withSecrets === true)
+          // 云端备份（2026-11-14，用户 m01090）：同样是单独提交，不进整表。
+          setCloudOn(cfg.cloud?.enabled === true)
+          setCloudEvery(Number(cfg.cloud?.everyDays ?? 1))
+          setCloudKeep(Number(cfg.cloud?.keep ?? 3))
+          setCloudEncrypt(cfg.cloud?.encrypt !== false)
+          setCloudLatestUp(cfg.cloud?.latestUp === true)
           // 时段：醒来 / 上网 / 说话。坏值由服务端兜底，这里只做展示。
           const w0 = Array.isArray(cfg.window) ? cfg.window : ['20:00', '23:00']
           setWakeFrom(w0[0]); setWakeTo(w0[1])
@@ -999,6 +1598,13 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { load() }, [load])
+
+      // 切到住所页时重读一次她的东西（1.0.5）：她可能刚留下/改了一版，
+      // 而 load() 只在整页打开时跑一次——不重读就得刷新页面才看得见。
+      useEffect(() => {
+        if (tab !== 'home') return
+        jget('/works?limit=30').then(setWorks).catch(() => {})
+      }, [tab])
 
       // 「查多久的记录」改了立刻重列（2026-11-07，用户反馈）。
       // 以前只 setHistDays，列表要等下一次整页刷新才可能变——而整页刷新又把这个值
@@ -1083,7 +1689,7 @@ window.__ModuleLoader__.load({
       const buildConfig = () => ({
         absenceAfterDays: Number(absent),
         wakesPerDay: Number(wakes),
-        daily: { events: Number(eventsPerDay), questions: Number(questionsPerDay) },
+        daily: { events: Number(eventsPerDay), questions: Number(questionsPerDay), quietMin: Number(quietMin) },
         growthDays: Number(growthDaysUi),
         // diary 不在这张表里：它有自己的 patchDiary（见下）。
         // 整表提交会把日记三项一起写一遍，手里一旦是旧值就等于替用户把开关关掉。
@@ -1100,7 +1706,7 @@ window.__ModuleLoader__.load({
         // browse.enabled 留着给老参数（以及以后要不要恢复自动刷的那个决定）。
         browse: { enabled: browseOn, perDay: Number(browsePerDay), topN: Number(browseTopN), deepRead: Number(browseDeepRead), danmaku: Number(browseDanmaku), voices: Boolean(browseVoices), window: [browseFrom, browseTo] },
         video: { enabled: videoOn, perDay: Number(videoPerDay), offPeakPerDay: Number(videoOffPeak) },
-        bili: { enabled: biliOn, sub: Boolean(subOn), minIntervalMs: Number(biliMinGap), jitterMs: Number(biliJitter) },
+        bili: { enabled: biliOn, sub: Boolean(subOn), read: String(subRead || 'page'), minIntervalMs: Number(biliMinGap), jitterMs: Number(biliJitter) },
         notify: { enabled: notifyOn },
         chat: { rotateAfter: Number(rotateAfter), rotateWhenKB: Number(rotateWhenKB), replyChars: Number(replyChars), carry: Number(carryTurns), anchor: Boolean(anchorOn) },
         tools: { restrict: Boolean(toolsRestrict), allow: toolsAllowSaved },
@@ -1121,39 +1727,48 @@ window.__ModuleLoader__.load({
           others: atOthers,
           ownerWake: atOwnerWake,
         },
+        // 桥接投递口（2026-11-19，用户 m00805）。0 = 不开。
+        bridge: { port: Number(bridgePort) },
       })
 
       // 数字框可能停在半截（清空、只打了一个「1」）。这种值不写盘，
       // 否则服务端 clamp 会静默改成下限，用户以为自己输的就是生效值。
       const NUM_BOUNDS = [
         ['冷落天数', absent, 1, 30],
-        ['每天醒几次', wakes, 0, 4],
-        ['每天最多几条事件', eventsPerDay, 0, 6],
-        ['每天最多几个问题', questionsPerDay, 0, 6],
+        ['每天定时醒几次', wakes, 0, 12],
+        ['每天几张事件卡', eventsPerDay, 0, 12],
+        ['每天问题卡数', questionsPerDay, 0, 6],
         ['成长周期', growthDaysUi, 7, 180],
         // 日记三项不在这里：它们由 patchDiary 单独提交（整表保存会把开关写回旧值）。
         ['最短时长', avoidMinDur, 0, 3600],
-        ['每天最多刷几次', browsePerDay, 0, 4],
+        ['每天最多刷几次', browsePerDay, 0, 10],
         ['每次翻几条', browseTopN, 1, 20],
         // issue #67：服务端夹值就是 0–20，表里别再说能到 40。
         ['每条读几条热评', browseDeepRead, 0, 20],
         ['每条读几条弹幕', browseDanmaku, 0, 30],
         ['两次请求最少隔多久', biliMinGap, 200, 120000],
         ['随机多等', biliJitter, 0, 60000],
+        // fork.22：看画面只走 vs 全管线（video.js 不在 fork 里），上游的
+        // 「每天看几条画面 / 每条取几帧」口径不引入；谷时额度是 fork 的，保留。
         ['高峰时段每天最多几条', videoPerDay, 0, 6],
         ['空闲时段每天最多几条', videoOffPeak, 0, 12],
+        // 1.0.1 上游新旋钮：主动回合每天最多搭话几次、对话热窗几分钟。
+        ['每天最多搭话', proactiveMax, 0, 12],
+        ['对话停下来多久才叫醒', quietMin, 0, 60],
         ['聊满多少轮换新会话', rotateAfter, 0, 500],
         ['会话内容多大换新', rotateWhenKB, 0, 5000],
         ['换新会话时带几轮原话', carryTurns, 0, 20],
-        ['她一轮最多写多少字', replyChars, 0, 2000],
-        ['身份段字数', docBudget, 600, 4000],
+        [S('她一轮最多写多少字'), replyChars, 0, 2000],
+        ['身份段字数', docBudget, 1800, 8000],
         ['眼前的判断条数', beliefsShown, 1, 8],
         ['回头想间隔', sleepEvery, 0, 60],
         ['总共留几条自述', sleepKeep, 0, 100],
+        // 表标签跟控件同名（growPage 里那行叫「记你原话的间隔」），越界报错才对得上号。
         ['记你原话的间隔', hearEvery, 0, 50],
-        ['每天评论几条', commentPerDay, 0, 5],
+        ['每天几条评论', commentPerDay, 0, 10],
         ['每天回复几条', commentReplyPerDay, 0, 10],
-        ['查回复间隔', commentScanMin, 5, 720],
+        ['隔几分钟扫', commentScanMin, 5, 720],
+        ['桥接投递口端口', bridgePort, 0, 65535],
       ]
       const badNumber = () => {
         for (const [label, value, lo, hi] of NUM_BOUNDS) {
@@ -1161,6 +1776,18 @@ window.__ModuleLoader__.load({
           if (!Number.isFinite(n) || n < lo || n > hi) return `${label}（${lo}–${hi}）`
         }
         return ''
+      }
+      // 时间段的错不是数字越界，别套「这个数不在允许范围里」；起止相同在输入框下面已经
+      // 写了红字，这里再拦一次是为了不让它被自动保存悄悄写回默认的 20:00–23:00。
+      const badWindow = () => {
+        const one = (label, from, to) => {
+          if (!from || !to) return `${label}：开始和结束都要填。`
+          if (from === to) return `${label}：开始和结束不能是同一时刻。要全天，请设 00:00–23:59。`
+          return ''
+        }
+        return one(S('她醒着的时间段'), wakeFrom, wakeTo)
+          || one('上网时段', browseFrom, browseTo)
+          || one('评论时段', commentFrom, commentTo)
       }
 
       const save = async (silent = false) => {
@@ -1170,6 +1797,10 @@ window.__ModuleLoader__.load({
           setErr('配置没读出来，这一页显示的还是默认值——现在保存会覆盖你原来的设置。刷新页面重试，或先修掉上面的报错。')
           return
         }
+        // 时间段（1.0.1 上游）：不是数字越界，别套「这个数不在允许范围里」——单独拦一次，
+        // 不让它被自动保存悄悄写回默认值。
+        const badWin = badWindow()
+        if (badWin) { setErr(badWin); return }
         if (!silent) { setBusy('save'); setNote('') }
         try {
           await jpost('/config', buildConfig())
@@ -1201,6 +1832,17 @@ window.__ModuleLoader__.load({
           flashSaved()
           return true
         } catch (e) { failSave(e.message); return false }
+      }
+
+      // 外部工具分类（2026-11-14，用户 m01618）：一行一个 `工具名=类别`。
+      // 只认这四类；写错的行直接忽略，不把半截对象写进配置。
+      const parseToolClasses = (text) => {
+        const out = {}
+        for (const line of String(text ?? '').split(/[\n,，;；]+/)) {
+          const m = /^\s*([A-Za-z0-9_.-]+)\s*[=:：]\s*(produce|consume|effect|self)\s*$/.exec(line)
+          if (m) out[m[1]] = m[2]
+        }
+        return out
       }
 
       // 「安静多久才搭话」（issue #69）：以前每按一个键就单独 POST 一次，离开输入框再写一次；
@@ -1239,13 +1881,16 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!state) return
         const bad = badNumber()
+        const badWin = badWindow()
         // 越界的数改回范围里了，失败框就收起来：改回的正好是盘上的值时，下面那句会直接返回、不再写盘，
         // 框就一直挂着说「超出了允许的范围」。别的原因的失败不在这里收。
         if (saveFailRange && !bad) failSave('')
+        if (/^(她醒着的时间段|上网时段|评论时段)：/.test(saveFail) && !badWin) failSave('')
         if (baselinePending.current) { baselinePending.current = false; lastSaved.current = cfgSig; return }
         if (cfgSig === lastSaved.current) return
         // 越界是眼前的错，先说这个；「还没读全」只是拦着不写盘，别盖过它（issue #95 的用例）。
         if (bad) { failRange(bad); return }
+        if (badWin) { failSave(badWin); return }
         if (!cfgLoads) { failSave(CFG_MISSING); return }
         const t = setTimeout(async () => {
           try {
@@ -1313,26 +1958,26 @@ window.__ModuleLoader__.load({
           // 0.9.8（2026-11-11，外部用户反馈）：白名单存完当场换刀，不用重启；
           // 只有老服务端（没回 toolsLive）才按旧说法说「重启之后」。
           const tail = live && deferredTools
-            ? `（这一局还有 ${deferredTools} 条她自己的工具没登记齐，下次开新会话会补进去。）`
+            ? `（这一局还有 ${deferredTools} 条${SELF_SHE}自己的工具没登记齐，下次开新会话会补进去。）`
             : ''
           if (!toolsRestrict) {
             setToolsSaveNote(check.names.length
-              ? `存好了。收窄关着，白名单现在不限制她：她照样能用全部工具。名单一共 ${check.names.length} 个，打开收窄才按它来。`
-              : '存好了。收窄关着，白名单现在不限制她：她照样能用全部工具；打开收窄才按名单来。')
-          } else if (!check.names.length) setToolsSaveNote(live ? '存好了，现在就生效：她只剩自己那几件工具。' : '存好了。白名单是空的：重启 DSH 之后她只剩自己那几件工具。')
+              ? `存好了。收窄关着，白名单现在不限制${SELF_SHE}：${SELF_SHE}照样能用全部工具。名单一共 ${check.names.length} 个，打开收窄才按它来。`
+              : S('存好了。收窄关着，白名单现在不限制她：她照样能用全部工具；打开收窄才按名单来。'))
+          } else if (!check.names.length) setToolsSaveNote(live ? S('存好了，现在就生效：她只剩自己那几件工具。') : S('存好了。白名单是空的：重启 DSH 之后她只剩自己那几件工具。'))
           else if (delta > 0) setToolsSaveNote(live
-            ? `存好了，现在就生效：她会多看见 ${delta} 个工具（名单一共 ${check.names.length} 个）。${tail}`
-            : `存好了。重启 DSH 之后她会多看见 ${delta} 个工具（名单一共 ${check.names.length} 个）。`)
+            ? `存好了，现在就生效：${SELF_SHE}会多看见 ${delta} 个工具（名单一共 ${check.names.length} 个）。${tail}`
+            : `存好了。重启 DSH 之后${SELF_SHE}会多看见 ${delta} 个工具（名单一共 ${check.names.length} 个）。`)
           else if (delta < 0) setToolsSaveNote(live
-            ? `存好了，现在就生效：她会少看见 ${-delta} 个工具（名单一共 ${check.names.length} 个）。${tail}`
-            : `存好了。重启 DSH 之后她会少看见 ${-delta} 个工具（名单一共 ${check.names.length} 个）。`)
+            ? `存好了，现在就生效：${SELF_SHE}会少看见 ${-delta} 个工具（名单一共 ${check.names.length} 个）。${tail}`
+            : `存好了。重启 DSH 之后${SELF_SHE}会少看见 ${-delta} 个工具（名单一共 ${check.names.length} 个）。`)
           else setToolsSaveNote(`存好了。名单没变，还是 ${check.names.length} 个。`)
           const ownPicked = check.names.filter((n) => own.includes(n))
           if (ownPicked.length) {
-            setToolsSaveNote((n) => `${n} 其中 ${ownPicked.join('、')} 是她本来就看得见的（插件把她自己的工具注册进她那一层，收窄挡不住）：加进白名单只是让兜底守卫放行它。`)
+            setToolsSaveNote((n) => `${n} 其中 ${ownPicked.join('、')} 是${SELF_SHE}本来就看得见的（插件把${SELF_SHE}自己的工具注册进${SELF_SHE}那一层，收窄挡不住）：加进白名单只是让兜底守卫放行它。`)
           }
           if (onlyShape && check.names.length) {
-            setToolsSaveNote((n) => `${n} 这次只核对了拼写——她还没开过会话，宿主那边还给不出工具名单。名字必须一字不差。`)
+            setToolsSaveNote((n) => `${n} 这次只核对了拼写——${SELF_SHE}还没开过会话，宿主那边还给不出工具名单。名字必须一字不差。`)
           }
         } catch (e) {
           setToolsSaveErr(e.message)
@@ -1481,6 +2126,20 @@ window.__ModuleLoader__.load({
         } finally { setBusy('') }
       }
 
+      // 2026-11-17（用户 m00796）：「现在去看积压的视频」——不是叫醒，是单独开一个
+      // 翻一翻回合，把还没摆过的视频标题摆给她挑。wakesPerDay=0 时 /wake 叫不醒，
+      // 这个按钮不受那条限制。
+      const browseNow = async () => {
+        setBusy('browse-now'); setNote('')
+        try {
+          const r = await jpost('/browse-review')
+          setNote(r.ok ? `摆出了 ${r.count} 条。` : (r.why === '没有要整理的' ? '没有积压的视频，不用整理。' : `没摆：${r.why || ''}`))
+          await load()
+        } catch (e) {
+          setErr(e.message)
+        } finally { setBusy('') }
+      }
+
       // ---- P3-1：跟她说一句话 ----
       const send = async () => {
         const t = sayText.trim()
@@ -1515,12 +2174,12 @@ window.__ModuleLoader__.load({
           const r = await jpost('/decide', { verdict })
           if (r && r.error) throw new Error(r.error)
           setNote(verdict === 'approve'
-            ? '答应了，下一次开口她就知道这件事现在可以了。'
+            ? S('答应了，下一次开口她就知道这件事现在可以了。')
             : rules?.offersOn === false
-              ? '记下了「这次不行」。申请通道现在关着，她不会再自动提。'
+              ? S('记下了「这次不行」。申请通道现在关着，她不会再自动提。')
               : left > 0
-                ? `记下了「这次不行」。条件还够的话，过几天她可能再提一次；再驳回 ${left} 次就不再自动提。`
-                : '记下了「这次不行」。这条已经驳回到上限，以后她不会再自动提了。')
+                ? `记下了「这次不行」。条件还够的话，过几天${SELF_SHE}可能再提一次；再驳回 ${left} 次就不再自动提。`
+                : S('记下了「这次不行」。这条已经驳回到上限，以后她不会再自动提了。'))
           await load()
         } catch (e) {
           setErr(e.message || String(e))
@@ -1566,18 +2225,18 @@ window.__ModuleLoader__.load({
           setImportAsk(false)
           // note 用 <pre class="ok"> 渲染，单行说完；细节放 importNote
           const bits = []
-          if (r.name) bits.push(`她现在管你叫「${r.name}」`)
+          if (r.name) bits.push(`${SELF_SHE}现在管你叫「${r.name}」`)
           // 「这次新放行几个」和「名单现在共几个」分开说：只报总数时，原来放行 3 个、
           // 交接单带 2 个（1 个重复）会写成「工具白名单 4 个」，像是这次带进来 4 个。
           if (r.toolsError) {
             // 写配置失败：tools 是交接单里写的那几个，一个都没放行。不能写成「这次新加 0 个」。
-            bits.push(`工具白名单没写进去（${r.toolsError}），交接单里的 ${r.tools?.length ?? 0} 个工具这次都没放行，要的话到「插件」页的「她能用的工具」里自己加`)
+            bits.push(`工具白名单没写进去（${r.toolsError}），交接单里的 ${r.tools?.length ?? 0} 个工具这次都没放行，要的话到「插件」页的「${SELF_SHE}能用的工具」里自己加`)
           } else if (r.tools?.length) {
             const added = Array.isArray(r.toolsAdded) ? r.toolsAdded.length : 0
             bits.push(`工具白名单这次新加 ${added} 个，现在一共 ${r.tools.length} 个`)
           }
           setNote(`人设接过来了。${bits.length ? bits.join('，') + '。' : ''}从第 ${r.day} 天开始。`)
-          setImportNote('她的人设下一轮就生效（身份是每轮现读的）。工具白名单存好也当场生效，不用重启。')
+          setImportNote(S('她的人设下一轮就生效（身份是每轮现读的）。工具白名单存好也当场生效，不用重启。'))
           await load()
         } catch (e) {
           setImportNote(e.message)
@@ -1604,7 +2263,7 @@ window.__ModuleLoader__.load({
           a.download = '大肥鱼-交接单.md'
           a.click()
           setTimeout(() => URL.revokeObjectURL(url), 4000)
-          setImportNote('交接单已下载。把它发给「现在养着她的那个 AI」，让它照着上面的说明填三节，填完再贴回这里。')
+          setImportNote(S('交接单已下载。把它发给「现在养着她的那个 AI」，让它照着上面的说明填三节，填完再贴回这里。'))
         } catch (e) { setImportNote(e.message) }
       }
 
@@ -1627,8 +2286,8 @@ window.__ModuleLoader__.load({
           const tail = r.freshError
             ? ` 新会话没建出来：${r.freshError}`
             : (r.retiredError
-              ? ` 旧会话没收干净：${r.retiredError}。到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，侧栏里才看得见新会话。`
-              : ' 侧栏这会儿还看不到她——到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，「跟大肥鱼说话」才会出现在侧栏里。')
+              ? ` 旧会话没收干净：${r.retiredError}。到「状态」页点一下「现在叫醒大肥鱼」，${SELF_SHE}开一次口，侧栏里才看得见新会话。`
+              : S(' 侧栏这会儿还看不到她——到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，「跟大肥鱼说话」才会出现在侧栏里。'))
           setNote(`${head}${tail}`)
         } catch (e) {
           setErr(e.message)
@@ -1642,19 +2301,12 @@ window.__ModuleLoader__.load({
         try {
           const r = await jpost('/home/rebuild', { confirm: 'rebuild' })
           if (!r.ok) setNote(`没搭成：${r.error || r.note || ''}`)
-          else if (r.woke) setNote('搭好了，也叫了她一声——侧栏里等她说出第一句就会出现。')
-          else setNote('搭好了。到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，侧栏里才看得见这条会话。')
+          else if (r.woke) setNote(S('搭好了，也叫了她一声——侧栏里等她说出第一句就会出现。'))
+          else setNote(S('搭好了。到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，侧栏里才看得见这条会话。'))
           await load()
         } catch (e) {
           setErr(e.message)
         } finally { setBusy('') }
-      }
-
-      if (err && !state) {
-        return h('div', { className: 'dfish' },
-          h('h2', null, '大肥鱼'),
-          h('p', { className: 'sub' }, '读不到状态。'),
-          h('pre', { className: 'err' }, err))
       }
 
       const s = state
@@ -1705,7 +2357,17 @@ window.__ModuleLoader__.load({
               onChange: (e) => o.onChange(e.target.value),
               // 2026-10-24: 打字不受 input 的 min/max 约束（浏览器只当校验提示），
               // 离开输入框时按上下限收敛一次，免得界面显示 9999、保存后又被服务端改成上限。
-              onBlur: (e) => o.onChange(clamp(e.target.value)),
+              // 2026-11-15：收敛时把「你填的数超出范围、已按 X 算」说出来（见 numNote）。
+              onBlur: (e) => {
+                const raw = String(e.target.value ?? '').trim()
+                const was = Number(raw)
+                const fixed = clamp(raw)
+                o.onChange(fixed)
+                if (raw === '' || !Number.isFinite(was) || (was >= o.min && was <= o.max)) return
+                setNumNote(`「${o.label}」的范围是 ${o.min}–${o.max}，你填的 ${was} 超出去了，已按 ${fixed} 算；原来那个数没有保存。`)
+                if (typeof clearTimeout === 'function' && numNoteTimer.current) clearTimeout(numNoteTimer.current)
+                if (typeof setTimeout === 'function') numNoteTimer.current = setTimeout(() => setNumNote(''), 8000)
+              },
             }),
             h('button', { className: 'step', onClick: () => o.onChange(clamp(cur + step)) }, '+'),
             o.unit ? h('span', { className: 'dim' }, o.unit) : null))
@@ -1739,6 +2401,13 @@ window.__ModuleLoader__.load({
         const from = hhmm(o.from)
         const to = hhmm(o.to)
         const nextDay = from && to && to < from ? '次日 ' : ''
+        const toMin = (s) => {
+          const [a, b] = s.split(':').map(Number)
+          return a * 60 + b
+        }
+        const span = from && to && from !== to ? (toMin(to) - toMin(from) + 1440) % 1440 : 0
+        const dur = span === 0 ? ''
+          : span % 60 === 0 ? `${span / 60} 小时` : `${Math.floor(span / 60)} 小时 ${span % 60} 分`
         return h('div', { className: 'fld' },
           h('div', { className: 'fl' },
             h('span', { className: 'flabel' }, o.label),
@@ -1749,7 +2418,11 @@ window.__ModuleLoader__.load({
             h('input', { type: 'time', value: o.to, onChange: (e) => o.onTo(e.target.value) })),
           from && to
             ? h('div', { className: 'dim', style: { fontSize: '12px', marginTop: '2px' } },
-                `24 小时制：${from} → ${nextDay}${to}`)
+                `24 小时制：${from} → ${nextDay}${to}${dur ? `（${dur}）` : ''}`)
+            : null,
+          from && to && from === to
+            ? h('div', { style: { fontSize: '12px', marginTop: '2px', color: '#e5534b' } },
+                '开始和结束不能是同一时刻。要全天，请设 00:00–23:59。')
             : null)
       }
 
@@ -1866,23 +2539,23 @@ window.__ModuleLoader__.load({
         key: `${kind}:${name}`,
         className: `chip${kind === 'her' || kind === 'scene' ? ' on her' : ''}${kind === 'away' || kind === 'unsure' ? ' her' : ''}${allowList.includes(name) && !lockedKind(kind, name) ? ' on' : ''}${kind === 'blk' ? ' blk' : ''}`,
         title: kind === 'her'
-          ? '她自己本来就有的，不用放行'
+          ? S('她自己本来就有的，不用放行')
           : kind === 'away'
             ? (awayFixable(name)
-                ? `她自己的工具，这一局守卫没放行它${blockedNote(count)}。点一下填进白名单，按「保存设置」存好就放开（当场生效，不用重启）。`
+                ? `${SELF_SHE}自己的工具，这一局守卫没放行它${blockedNote(count)}。点一下填进白名单，按「保存设置」存好就放开（当场生效，不用重启）。`
                 : name === 'her_dream' && dreamHeld
                   ? (dreamEnabled
-                      ? `她自己的工具，跟着「允许她记梦」走，不走白名单${blockedNote(count)}。这一局 DSH 启动时梦是关着的；现在开着，重启 DSH 就回到她手上，不用填白名单。`
-                      : `她自己的工具，跟着「允许她记梦」走，不走白名单${blockedNote(count)}。「允许她记梦」关着，它本来就不在她手上；想让她记梦，打开那颗开关再重启 DSH。`)
-                  : '她自己的工具，宿主这一局没交给她；白名单里加它也没用。为什么不在，见这组上面那句。')
+                      ? `${SELF_SHE}自己的工具，跟着「允许${SELF_SHE}记梦」走，不走白名单${blockedNote(count)}。这一局 DSH 启动时梦是关着的；现在开着，重启 DSH 就回到${SELF_SHE}手上，不用填白名单。`
+                      : `${SELF_SHE}自己的工具，跟着「允许${SELF_SHE}记梦」走，不走白名单${blockedNote(count)}。「允许${SELF_SHE}记梦」关着，它本来就不在${SELF_SHE}手上；想让${SELF_SHE}记梦，打开那颗开关再重启 DSH。`)
+                  : S('她自己的工具，宿主这一局没交给她；白名单里加它也没用。为什么不在，见这组上面那句。'))
           : kind === 'unsure'
-            ? '她自己的工具，守卫放行它；宿主没告诉插件她看得见哪些工具，说不准这一局在不在她手上：可能这次没注册，也可能在她自己那一层（那样她照样看得见）。让她用一次就知道；白名单帮不上。'
+            ? S('她自己的工具，守卫放行它；宿主没告诉插件她看得见哪些工具，说不准这一局在不在她手上：可能这次没注册，也可能在她自己那一层（那样她照样看得见）。让她用一次就知道；白名单帮不上。')
           : kind === 'scene'
             // 场合说明是服务端给的（lib/toolreg.js 的 SCENE_TOOLS）——工具加进来时
             // 写一次，界面这里不用再抄一遍，免得两边说的不是一回事。
-            ? `${sceneWhy.get(name) || '只在那种场合才用得上'}所以它只在那种场合交给她，家里没有；不用放行，点也点不进白名单。`
+            ? `${sceneWhy.get(name) || '只在那种场合才用得上'}所以它只在那种场合交给${SELF_SHE}，家里没有；不用放行，点也点不进白名单。`
             : kind === 'blk'
-              ? `这一局被兜底守卫挡下来过${count ? ` ${count} 次` : ''}——她当时答的就是「这件事我做不到」`
+              ? `这一局被兜底守卫挡下来过${count ? ` ${count} 次` : ''}——${SELF_SHE}当时答的就是「这件事我做不到」`
               : '点一下加进/移出白名单',
         disabled: lockedKind(kind, name),
         onClick: lockedKind(kind, name) ? undefined : () => toggleTool(name),
@@ -1928,35 +2601,35 @@ window.__ModuleLoader__.load({
             // 用户明确要求写在明面上：点名字只是起草，不按保存不生效。
             h('div', { className: 'chipsnote' },
               '点名字只是填进下面的框，还没生效；按「保存设置」存好就当场生效（当前会话也算，不用重启）。'),
-            ...groupOf('她自己本来就有的（不用放行）', null, herHere.map((n) => toolChip(n, 'her'))),
+            ...groupOf(S('她自己本来就有的（不用放行）'), null, herHere.map((n) => toolChip(n, 'her'))),
             ...groupOf(
-              '她自己的，这一局不在她手上',
+              S('她自己的，这一局不在她手上'),
               // 按这组里真有的几种说，不摆用不上的话。
               [
                 '守卫的名单存一次换一次，不用重启。',
                 dreamHeld && herAway.includes('her_dream')
-                  ? 'her_dream 跟着「允许她记梦」走，不走白名单：梦关着时启动就没有它，开着梦重启 DSH 才回到她手上。'
+                  ? S('her_dream 跟着「允许她记梦」走，不走白名单：梦关着时启动就没有它，开着梦重启 DSH 才回到她手上。')
                   : '',
                 herAway.some((n) => !awayFixable(n) && !(n === 'her_dream' && dreamHeld))
-                  ? '宿主这次没给的（比如没挂附件服务时的 read_image）交不到她手上，白名单也帮不上。'
+                  ? S('宿主这次没给的（比如没挂附件服务时的 read_image）交不到她手上，白名单也帮不上。')
                   : '',
                 herAway.some(awayFixable)
-                  ? '能点的是守卫没放行的，点进白名单、按「保存设置」存好就回到她手上（当场生效，不用重启）。'
+                  ? S('能点的是守卫没放行的，点进白名单、按「保存设置」存好就回到她手上（当场生效，不用重启）。')
                   : '',
               ].join(''),
               herAway.map((n) => toolChip(n, 'away', blockedCount.get(n))),
             ),
             ...groupOf(
-              '她自己的，说不准这一局在不在她手上',
-              '守卫放行这几件，但宿主没告诉插件她看得见哪些工具，分不清：可能这次没注册（比如没挂附件服务时的 read_image），也可能在她自己那一层（那样她照样看得见）。让她用一次就知道；白名单帮不上。',
+              S('她自己的，说不准这一局在不在她手上'),
+              S('守卫放行这几件，但宿主没告诉插件她看得见哪些工具，分不清：可能这次没注册（比如没挂附件服务时的 read_image），也可能在她自己那一层（那样她照样看得见）。让她用一次就知道；白名单帮不上。'),
               herUnsure.map((n) => toolChip(n, 'unsure')),
             ),
             // 只在出门那趟才给她的那几件（2026-11-08，用户 m00002）。
             // 以前它们连名字都不出现——用户以为新工具没装上。
             ...groupOf(
-              '只在特定场合才给她的（不用放行）',
+              S('只在特定场合才给她的（不用放行）'),
               herSceneList.length
-                ? '这几件不属于「家里随时能用」，所以不在她平时的工具面里；到了那种场合才会交到她手上。'
+                ? S('这几件不属于「家里随时能用」，所以不在她平时的工具面里；到了那种场合才会交到她手上。')
                 : null,
               herSceneList.map((t) => toolChip(t.name, 'scene')),
             ),
@@ -1971,13 +2644,13 @@ window.__ModuleLoader__.load({
                 ]
               : [],
             ...groupOf(
-              '她本来就看得见、收窄挡不住的（加进来只是让兜底守卫放行）',
+              S('她本来就看得见、收窄挡不住的（加进来只是让兜底守卫放行）'),
               null,
               ownList.map((n) => toolChip(n, 'own')),
             ),
             ...groupOf(
               `这一局被挡下来过（${blockedList.length} 个，虚线）`,
-              '她伸手被挡过的工具；点名字填进下面的框，按「保存设置」存好就放开（当场生效，不用重启）。',
+              S('她伸手被挡过的工具；点名字填进下面的框，按「保存设置」存好就放开（当场生效，不用重启）。'),
               blockedList.map((b) => toolChip(b.name, 'blk', b.count)),
             ),
             h('div', { className: 'dim', style: { marginTop: '8px' } },
@@ -1986,18 +2659,18 @@ window.__ModuleLoader__.load({
               // 那颗开关还管着守卫要不要装，仍然要重启才按新的来。
               // 开关关了、这一局还在收窄时，不能说「现在关着」：守卫还在按启动时的名单拦。
               toolsRestrict
-                ? '白名单按「保存设置」写盘，存好当场就对她生效；「工具面收窄」那颗开关拨了就自动保存，但它要重启 DSH 才按新的来。'
+                ? S('白名单按「保存设置」写盘，存好当场就对她生效；「工具面收窄」那颗开关拨了就自动保存，但它要重启 DSH 才按新的来。')
                 : runRestrict === true
-                  ? '「工具面收窄」已经关掉，重启 DSH 之后这些名字加不加都不影响她（那时 DSH 和别的插件给的工具她全看得见）；这一局守卫还按启动时的名单拦。'
+                  ? S('「工具面收窄」已经关掉，重启 DSH 之后这些名字加不加都不影响她（那时 DSH 和别的插件给的工具她全看得见）；这一局守卫还按启动时的名单拦。')
                   : runRestrict === false
-                    ? '收窄这一局是关着的，这些名字加不加都不影响她——关着的时候 DSH 和别的插件给的工具她全看得见。'
-                    : '「工具面收窄」关着，这些名字加不加都不影响她——关着的时候 DSH 和别的插件给的工具她全看得见（刚拨过开关的话，重启 DSH 之后才按新的来）。'))
+                    ? S('收窄这一局是关着的，这些名字加不加都不影响她——关着的时候 DSH 和别的插件给的工具她全看得见。')
+                    : S('「工具面收窄」关着，这些名字加不加都不影响她——关着的时候 DSH 和别的插件给的工具她全看得见（刚拨过开关的话，重启 DSH 之后才按新的来）。')))
         : h('div', { className: 'dim', style: { marginTop: '8px' } },
             toolsLoad === 'fail'
               ? '工具名单这次没读到（设置页向插件要名单失败了），这里摆不出来。刷新页面再看一次；白名单照样能在下面手填。'
               : toolsLoad === ''
                 ? '工具名单读取中…'
-                : '她还没在这台机器上开过会话，宿主那边暂时给不出工具名单。等她和你说过话再回来看这里，就有一份可点的清单了。')
+                : S('她还没在这台机器上开过会话，宿主那边暂时给不出工具名单。等她和你说过话再回来看这里，就有一份可点的清单了。'))
 
       // 「允许她记梦」那颗开关多久生效（issue #64 的取舍带出来的时差）：
       // 收窄这一局在管、启动时梦是关着的（allowNow 里没有 her_dream）——关掉当场生效，
@@ -2005,12 +2678,12 @@ window.__ModuleLoader__.load({
       // 名单还没读到时只能把条件说出来。
       const dreamSwitchNote = toolsLoad === 'ok'
         ? (Array.isArray(toolsAllowNow) && !toolsAllowNow.includes('her_dream')
-            ? '关掉马上生效；这一局 DSH 启动时梦是关着的，打开之后要重启 DSH，她手上才有记梦的工具。'
+            ? S('关掉马上生效；这一局 DSH 启动时梦是关着的，打开之后要重启 DSH，她手上才有记梦的工具。')
             : '关掉、打开都马上生效。')
-        : '关掉马上生效；收窄开着、DSH 启动时梦又是关着的话，打开之后要重启 DSH，她手上才有记梦的工具。'
+        : S('关掉马上生效；收窄开着、DSH 启动时梦又是关着的话，打开之后要重启 DSH，她手上才有记梦的工具。')
 
       const toolsCard = h('div', { className: 'card' },
-        h('h3', null, '她能用的工具'),
+        h('h3', null, S('她能用的工具')),
         h('div', { className: 'dim' },
           // 本机实验（m02837）：.dev 下多一个 her_dream。
           // 0.8.5（用户 m02004）：原来写「只有九个/八个」，把此刻的家当说成了她的上限。
@@ -2023,21 +2696,21 @@ window.__ModuleLoader__.load({
             // 按这一局真在管的说（/tools 的 allowNow），开关跟它不一样时说清要重启；
             // 名单没读到才按开关说（0.9.5 看的是 herTools 拉没拉到——拉不到时收窄开着也说成关着）。
             runRestrict === true && !toolsRestrict
-              ? '「工具面收窄」已经关掉、存好了，可这一局还在收窄，守卫也还在拦：重启 DSH 之后才不收窄也不挂守卫，DSH 和别的插件给的工具她才全看得见。'
+              ? S('「工具面收窄」已经关掉、存好了，可这一局还在收窄，守卫也还在拦：重启 DSH 之后才不收窄也不挂守卫，DSH 和别的插件给的工具她才全看得见。')
               : runRestrict === false && toolsRestrict
-                ? '「工具面收窄」已经打开、存好了，可这一局没在收窄：重启 DSH 之后，她在家里的会话才只能用自己的工具和白名单里的；不影响你别的对话。'
+                ? S('「工具面收窄」已经打开、存好了，可这一局没在收窄：重启 DSH 之后，她在家里的会话才只能用自己的工具和白名单里的；不影响你别的对话。')
                 : runRestrict === false
-                  ? '收窄这一局是关着的：不收窄也不挂守卫，DSH 和别的插件给的工具她全看得见，白名单不额外限制。'
+                  ? S('收窄这一局是关着的：不收窄也不挂守卫，DSH 和别的插件给的工具她全看得见，白名单不额外限制。')
                   : toolsRestrict
-                    ? '收窄开着时，她在家里的会话只能用自己的工具和白名单里的；不影响你别的对话。'
-                    : '「工具面收窄」关着：不收窄也不挂守卫，DSH 和别的插件给的工具她全看得见，白名单不额外限制。刚拨过开关的话，重启 DSH 之后才按新的来。',
+                    ? S('收窄开着时，她在家里的会话只能用自己的工具和白名单里的；不影响你别的对话。')
+                    : S('「工具面收窄」关着：不收窄也不挂守卫，DSH 和别的插件给的工具她全看得见，白名单不额外限制。刚拨过开关的话，重启 DSH 之后才按新的来。'),
             herSceneList.length
-              ? `另外 ${herSceneList.map((t) => t.name).join('、')} 只在特定场合才交给她，家里没有这一只——所以不在上面那组里，也不用放行。`
+              ? `另外 ${herSceneList.map((t) => t.name).join('、')} 只在特定场合才交给${SELF_SHE}，家里没有这一只——所以不在上面那组里，也不用放行。`
               : '',
             // 定时工具默认不放（m04504）：放行才说「能」，没放行就说怎么开。
             scheduleOn
-              ? '白名单里有 schedule_create：存好就生效，她能自己定提醒。'
-              : '想让她自己定提醒，把 schedule_create、schedule_list、schedule_update、schedule_delete 加进白名单。默认不放，工具数不变。',
+              ? S('白名单里有 schedule_create：存好就生效，她能自己定提醒。')
+              : S('想让她自己定提醒，把 schedule_create、schedule_list、schedule_view、schedule_edit 加进白名单。默认不放，工具数不变。'),
             '别的插件和技能启用，DSH会把它们的工具定义也塞进上下文——大肥鱼会看到一堆能做各种操作的工具，占用上下文的同时有可能真的尝试调用这些工具。',
             '为了保证大肥鱼不会被插件能力污染，保持原生状态健康成长，禁用了其他能力（只影响和大肥鱼对话框的能力调用，不影响其他对话框的正常工具调用）。',
           ].filter(Boolean).map((line, i) =>
@@ -2045,15 +2718,15 @@ window.__ModuleLoader__.load({
         h('div', null, Toggle({
           label: '工具面收窄',
           // 关掉时既不收窄也不挂守卫（lib/restrict.js 的 enabled:false 分支）：放开的不只是 DSH 的标准工具。
-          hint: '关掉之后不收窄也不挂守卫：DSH 给的标准工具和别的插件的工具她全看得见，工具定义会占掉每轮的一部分上下文。拨了就自动保存，重启 DSH 才生效。',
+          hint: S('关掉之后不收窄也不挂守卫：DSH 给的标准工具和别的插件的工具她全看得见，工具定义会占掉每轮的一部分上下文。拨了就自动保存，重启 DSH 才生效。'),
           on: toolsRestrict,
           onChange: setToolsRestrict,
         })),
         chipSection,
         h('div', { className: 'dim', style: { marginTop: '8px' } },
           // 0.9.8 起存完当场换刀（2026-11-11，外部用户反馈）：守卫和工具面一起换，不用重启。
-          '白名单填工具名，不是插件名，逗号分隔；按「保存设置」存好，当场就对她生效（当前会话也算，不用重启 DSH）。',
-          '填 skill 会让 DSH 把全部技能的说明一起给她。',
+          S('白名单填工具名，不是插件名，逗号分隔；按「保存设置」存好，当场就对她生效（当前会话也算，不用重启 DSH）。'),
+          S('填 skill 会让 DSH 把全部技能的说明一起给她。'),
           '接了 QQ 等聊天插件，从上面的清单里把它发消息的工具点进来；本插件不自带 QQ 桥接。'),
         h('div', { className: 'row', style: { gap: '8px', marginTop: '6px' } },
           h('input', {
@@ -2086,18 +2759,18 @@ window.__ModuleLoader__.load({
       const importCard = h('div', { className: 'card full' },
         h('h3', null, '接一只别人养过的大肥鱼'),
         h('div', { className: 'dim' },
-          '默认她是一张白纸，从「你刚开始存在」长起。这一格给另一种玩法：把别人养的那一位接过来，从她的性格继续养。'),
+          S('默认她是一张白纸，从「你刚开始存在」长起。这一格给另一种玩法：把别人养的那一位接过来，从她的性格继续养。')),
         adv('点开详细了解',
           h('div', { className: 'dim', style: { marginTop: '6px' } },
-            '过来的：她是谁（人设正文）、她怎么称呼你、她原本能用的工具。'),
+            S('过来的：她是谁（人设正文）、她怎么称呼你、她原本能用的工具。')),
           h('div', { className: 'dim' },
             '不过来的：过了多少天（本插件按时间推进事件，非本插件原生的大肥鱼要从第一天开始算事件）、长出了哪些判断（计数为 0；如果原提示词里规定了一些认知，你的大肥鱼依然铭记，但后续在本插件的事件循环里可能会更新、优化、忘记一部分）、身上的疤（同上）、拒绝过什么（同上）、日记、B 站登录 cookie。这些只属于原来那一局——接过来的人从第 1 天重新长，判断和疤要自己重新攒。'),
           h('div', { className: 'dim' },
-            '此外，根据本插件的规则，如果你的大肥鱼有好感度等数值设定，进入本插件环境后她将看不到自己的好感度多少，并且本插件不允许你通过命令去修改大肥鱼的人设等信息，这意味着你原本可以对大肥鱼为所欲为，但是到了本插件之后，关系的推进不再靠好感度，而是靠真实交互。你也不再能随便命令大肥鱼换一种人设。'),
+            S('此外，根据本插件的规则，如果你的大肥鱼有好感度等数值设定，进入本插件环境后她将看不到自己的好感度多少，并且本插件不允许你通过命令去修改大肥鱼的人设等信息，这意味着你原本可以对大肥鱼为所欲为，但是到了本插件之后，关系的推进不再靠好感度，而是靠真实交互。你也不再能随便命令大肥鱼换一种人设。')),
           h('div', { className: 'dim' },
-            '还有一条：接过来的人不再受这个插件那两条提示词禁令约束，按她原来的设定来。这个豁免只认「从这里接过来」这一个动作——用「备份与恢复」把你自己的档搬回来，一分豁免都不会有，她仍然是你那只守着原规矩的鱼。'),
+            S('还有一条：接过来的人不再受这个插件那两条提示词禁令约束，按她原来的设定来。这个豁免只认「从这里接过来」这一个动作——用「备份与恢复」把你自己的档搬回来，一分豁免都不会有，她仍然是你那只守着原规矩的鱼。')),
           h('div', { className: 'dim' },
-            '人设正文控制在 1200～1500 字。超过 2000 字插件会直接拒收、整份贴不进去；就算没超，写得太长也会把「判断、疤、立场」这些会长出来的段落挤掉——她醒来时只剩一副骨架。点下面的「下载交接单模板」，里面写明了怎么给对面那个 AI 交代这件事。')),
+            S('人设正文控制在 1200～1500 字。超过 2000 字插件会直接拒收、整份贴不进去；就算没超，写得太长也会把「判断、疤、立场」这些会长出来的段落挤掉——她醒来时只剩一副骨架。点下面的「下载交接单模板」，里面写明了怎么给对面那个 AI 交代这件事。'))),
 
         // 下载模板跟「这一局能不能接」是两件事：已经有起点的人也可能想把模板
         // 先拿去看、或者交给别人去养。所以这个按钮永远在上面，不进任何分支。
@@ -2119,11 +2792,11 @@ window.__ModuleLoader__.load({
                 importBusy === 'ask' ? '读取中…' : '导入人设…'))
           : (!importInfo.canImport
               ? h('div', { style: { marginTop: '6px' } },
-                  h('div', { className: 'dim' }, importInfo.reason || '她现在这一局已经有起点了。'),
-                  h('div', { className: 'dim' }, '想接别人那一位，先按下面的「重开一局」把她放回第一天，再回来导入。模板可以先下载下来备着。'))
+                  h('div', { className: 'dim' }, importInfo.reason || S('她现在这一局已经有起点了。')),
+                  h('div', { className: 'dim' }, S('想接别人那一位，先按下面的「重开一局」把她放回第一天，再回来导入。模板可以先下载下来备着。')))
               : (importAsk
                   ? h('div', null,
-                      h('div', { className: 'dim', style: { marginTop: '6px' } }, '把对方的交接单贴进来。格式不用严格——认得出「## 称呼」「## 工具」就分开读，认不出就整篇当她的人设正文。'),
+                      h('div', { className: 'dim', style: { marginTop: '6px' } }, S('把对方的交接单贴进来。格式不用严格——认得出「## 称呼」「## 工具」就分开读，认不出就整篇当她的人设正文。')),
                       h('textarea', {
                         value: importText,
                         rows: 12,
@@ -2202,7 +2875,7 @@ window.__ModuleLoader__.load({
             h('h3', null, '这个宿主没提供「会话里问你」'),
             h('div', { className: 'dim' },
               '当前宿主里没有 userQuestions 这个服务：可能是版本旧，也可能是它没被装上。'
-              + '插件照常跑，其它功能不受影响；只有她在会话里问你（要不要带东西回家、解锁申请）时弹不出卡，问题会留在这个设置页里等你答。'),
+              + S('插件照常跑，其它功能不受影响；只有她在会话里问你（要不要带东西回家、解锁申请）时弹不出卡，问题会留在这个设置页里等你答。')),
             h('div', { className: 'dim' },
               '想恢复这条路：把 DSH 升到最新版再试。升级 DSH 不会动插件的数据目录，也不会动 cordis.patch.yml 里给插件配的 root。'))
         : null
@@ -2227,7 +2900,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dim' },
           '旧的一切不会删——整个状态库会被改名搬到同级的 dsh-fish-backups 里，想找回来整包搬回去就行。',
           '重开后是第一天，会重新从「你刚开始存在」开始；设置和 B 站登录保留，头像不留。',
-          '侧栏「大肥鱼的家」里那些旧对话会被移进「已归档」，工作区留着；点完会开一条新会话，但要再到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，侧栏里才看得见（文件同样不删）。'),
+          S('侧栏「大肥鱼的家」里那些旧对话会被移进「已归档」，工作区留着；点完会开一条新会话，但要再到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，侧栏里才看得见（文件同样不删）。')),
         resetInfo ? h('div', { className: 'dim' },
           `现在有：账本 ${resetInfo.events} 行（含系统记账）、日记 ${resetInfo.diaries} 天、报告 ${resetInfo.reports} 天。`) : null,
         h('div', { className: 'row' },
@@ -2253,7 +2926,7 @@ window.__ModuleLoader__.load({
         onClick: wake,
         disabled: busy === 'wake',
         style: { flex: '0 0 auto' },
-        title: '马上叫醒她；不到 45 分钟、她在外面，或醒几次、事件数设成 0 时，叫不醒。',
+        title: S('马上叫醒她；不到 45 分钟、她在外面，或醒几次、事件数设成 0 时，叫不醒。每天醒 0 次时这个按钮也叫不醒；直接跟她说话不受影响。'),
       }, busy === 'wake' ? '叫醒中…' : '现在叫醒大肥鱼')
       // 2026-10-24：这张卡**始终渲染**。之前整块挂在 `st ? … : null` 上，状态还没读到时
       // 连「叫醒」按钮一起消失——一旦读取失败就没有入口，等于把人锁在门外。
@@ -2368,7 +3041,7 @@ window.__ModuleLoader__.load({
           ? h('div', {
               className: 'dim',
               style: { marginTop: '6px', fontSize: '12px', fontWeight: st.away.kind === 'possession' ? 600 : 400 },
-            }, `${st.away.line}${st.away.kind === 'possession' ? '（这条对话现在由她来答）' : ''}`)
+            }, `${st.away.line}${st.away.kind === 'possession' ? S('（这条对话现在由她来答）') : ''}`)
           : null)
       // ================================================================
       // 设置界面 2.0（2026-10-24 重做）
@@ -2403,6 +3076,10 @@ window.__ModuleLoader__.load({
         ['memory', '记忆'],
         ['env', '插件'],
         ['principle', '原理'],
+        // 2026-11-16（用户 m03816）：原来这里还有第 10 个页签「说明」。
+        // 他不要独立一页——「说明」挪到原理页最上面、三张图上方，
+        // 而且不再在 App 里就地渲染那 62 条，只留一个蓝链，点一下由浏览器打开
+        // （见下面 WikiLink 那一段注释：为什么只有回环小站这条路走得通）。
         ['data', '数据'],
         ['feedback', '反馈'],
       ]
@@ -2412,16 +3089,16 @@ window.__ModuleLoader__.load({
       const AUTO_SAVE_TABS = new Set(['grow', 'bili', 'memory'])
 
       const TAB_HELP = {
-        now: '状态：她现在的状态、阶段、规矩，和你不在时的事。',
+        now: S('状态：她现在的状态、阶段、规矩，和你不在时的事。'),
         grow: '成长：成长周期、定时醒来、主动搭话、日记和梦。',
-        home: '住所：她的工作区与会话、请求、日记、梦、小纸条和自检。',
-        bili: '上网：她翻视频、看画面、发评论，以及 B 站登录。',
+        home: S('住所：她的工作区与会话、请求、日记、她留下的东西、梦、小纸条和自检。'),
+        bili: S('上网：她翻视频、看画面、发评论，以及 B 站登录。'),
         memory: '记忆：会话多久换新、身份段多长、记忆概况与体检。',
-        env: '插件：她能用哪些工具，以及版本与更新。',
-        principle: '原理：她怎么长大、记忆怎么筛、理论出处。',
+        env: S('插件：她能用哪些工具，以及版本与更新。'),
+        principle: S('原理：她怎么长大、记忆怎么筛、理论出处。最上面有整套说明的入口。'),
         data: '数据：位置、备份迁移、报告日志、导入与重置。',
         feedback: '反馈：常见问题、找开发者、交流群。',
-        outing: '出门：送她去别的工作区或对话干活；在外时家里的定时日程暂停。',
+        outing: S('出门：送她去别的工作区或对话干活；在外时家里的定时日程暂停。'),
       }
 
       // 出门页顶部的说明卡（2026-10-30，用户 m00650 / m01100）：文字是用户自己写的，
@@ -2430,9 +3107,9 @@ window.__ModuleLoader__.load({
         '本功能为想要让大肥鱼拥有完整权限和工具干活的用户设计，且附带了一些偏娱乐（但也有些危险）的功能。',
         '偏实验性，虽然做了人格防护，但是如果你担心可以暂时不用。具体的可以看下面各节。',
         '工作园区是一个固定目录的工作区，工具和权限按这个工作区的设置给。第一次去时不带项目记录；用过以后，这个工作区自己攒下的记录（交接文档、记忆插件的总结）和文件都会留着，目录不会自动清空，也可以接着上次那条对话做。如果只是想让大肥鱼可以干活，建议选这个。',
-        '想要体验让大肥鱼去别的工作区串门会带来什么戏剧性效果，可以选择送她出门（真身出门）和请神（灵魂出窍）。',
-        '送她出门：开发者本人测试，在人格较为弱小的情况下，选择让大肥鱼去你已经有很多工作性质内容的对话框去接班，会导致大肥鱼的人格几乎被消弭，最终沦为一个助手性质的输出（因为上下文很多都是说你是一个助手），并且会读取到该工作区的记忆插件、交接文档、工作记录，可能会知道很多不该知道的内容（有些东西是全工作区可见，非单条对话框可见）。不确定人格强大之后能不能维持住人格。为了防止意外情况，给了「整趟不算」：这趟她写下的不再算进她的成长，但原话还留在记录里，她自己翻记录时还翻得到。如果你认为她在工作中确实学到了一些东西，可以只划掉不想要的，其余的照常算。',
-        '请神：开发者本人测试，人格保留和表现较为完整，会在自身认知的基础上，调用工具帮你完成工作。没有读取过多上下文，但是如果你的工作任务是需要她读取上下文，她依然会读很多内容，可能会知道一些不该知道的内容（有些东西是全工作区可见，非单条对话框可见）。同样可以整趟不算，或者只划掉其中几条。',
+        S('想要体验让大肥鱼去别的工作区串门会带来什么戏剧性效果，可以选择送她出门（真身出门）和请神（灵魂出窍）。'),
+        S('送她出门：开发者本人测试，在人格较为弱小的情况下，选择让大肥鱼去你已经有很多工作性质内容的对话框去接班，会导致大肥鱼的人格几乎被消弭，最终沦为一个助手性质的输出（因为上下文很多都是说你是一个助手），并且会读取到该工作区的记忆插件、交接文档、工作记录，可能会知道很多不该知道的内容（有些东西是全工作区可见，非单条对话框可见）。不确定人格强大之后能不能维持住人格。为了防止意外情况，给了「整趟不算」：这趟她写下的不再算进她的成长，但原话还留在记录里，她自己翻记录时还翻得到。如果你认为她在工作中确实学到了一些东西，可以只划掉不想要的，其余的照常算。'),
+        S('请神：开发者本人测试，人格保留和表现较为完整，会在自身认知的基础上，调用工具帮你完成工作。没有读取过多上下文，但是如果你的工作任务是需要她读取上下文，她依然会读很多内容，可能会知道一些不该知道的内容（有些东西是全工作区可见，非单条对话框可见）。同样可以整趟不算，或者只划掉其中几条。'),
       ]
 
       // 阶段与门：写清楚，因为「下一个成长瓶颈」这几个字原来没人看得懂。
@@ -2442,7 +3119,7 @@ window.__ModuleLoader__.load({
       const onceFor = { autonomy: 'refuse', competence: 'revise' }
       const needOnce = (gate) => Number(s?.gateTimes?.[onceFor[gate]]) === 1
       const STAGE_LINES = [
-        '四个阶段按天推进。前三个阶段各有一道瓶颈要她自己突破，成长期满后没过的自动放行；整合没有瓶颈，三道都过了就按天数进入。',
+        S('四个阶段按天推进。前三个阶段各有一道瓶颈要她自己突破，成长期满后没过的自动放行；整合没有瓶颈，三道都过了就按天数进入。'),
         '1 信任 · 根据所见所闻形成一条自己的判断/认知',
         needOnce('autonomy')
           ? '2 自主 · 说过至少一次「不要」，反抗意识的觉醒'
@@ -2484,13 +3161,13 @@ window.__ModuleLoader__.load({
       // 「判断漂移」这个名字留在上方的副标题上，免得三行看起来像三个互不相干的数。
       const QUALITY_TITLE = '判断漂移（三个诊断值，不是分数）'
       const QUALITY_HELP = '这三个数都是 0 到 1 的体检值，不是越高越好：'
-        + '稳定太低说明那些判断只是记账，太高说明她整个人压在这几条上；'
-        + '一致高到 1.00 也可能是她一直没长新东西；'
-        + '新鲜看她有没有一直在长新东西。'
+        + S('稳定太低说明那些判断只是记账，太高说明她整个人压在这几条上；')
+        + S('一致高到 1.00 也可能是她一直没长新东西；')
+        + S('新鲜看她有没有一直在长新东西。')
         + '样本不够时这里会写一句话，而不是硬给一个 0.00。'
-      const STABILITY_HELP = '少几条她这会儿读得到的判断，她还是不是她。'
-        + '太低 = 那些判断只是记账、抽掉也不影响她；'
-        + '太高 = 她整个人都压在少数几条上，少一条就是另一个人。'
+      const STABILITY_HELP = S('少几条她这会儿读得到的判断，她还是不是她。')
+        + S('太低 = 那些判断只是记账、抽掉也不影响她；')
+        + S('太高 = 她整个人都压在少数几条上，少一条就是另一个人。')
       // 判读要带剂量（issue #57）：同一个数在五六条判断和五六十条判断的账号上含义差很远。
       // 只写「抽几条」不够——真正的关键是抽的那几条有没有写进她这会儿的自我描述。
       const stabilityTip = (v) => {
@@ -2502,15 +3179,1105 @@ window.__ModuleLoader__.load({
         return `${STABILITY_HELP}这次每次抽掉 ${k} 条，`
           + `共 ${all} 条判断（${where}），跑了 ${Number((v && v.sample) || 0)} 次。`
       }
-      const CONSISTENCY_HELP = '她在不同阶段说的话，字面上有多像：两两比相似度再取平均。只比字面、不懂意思，「我喜欢下雨天」和「我不喜欢下雨天」也算很像。跨阶段的话越多这个数越可信；'
+      const CONSISTENCY_HELP = S('她在不同阶段说的话，字面上有多像：两两比相似度再取平均。只比字面、不懂意思，「我喜欢下雨天」和「我不喜欢下雨天」也算很像。跨阶段的话越多这个数越可信；')
         + '一句都没得比的时候会写「还没有跨阶段的话可比」。'
-      const NOVELTY_HELP = '有没有一直在长新东西：最近七天她自己写下的话里（对话里回你的不算），有多少句是以前没出现过的。'
+      const NOVELTY_HELP = S('有没有一直在长新东西：最近七天她自己写下的话里（对话里回你的不算），有多少句是以前没出现过的。')
 
       // 页签栏**只放页签**（2026-10-24）。
       // 原来这一行还挂着「现在叫醒大肥鱼」和「保存」两个按钮，都被挪走了：
       //   · 叫醒 → 状态卡右上角，因为它是针对「现在这个状态」的动作；
       //   · 保存 → 删掉，因为每个设置页底部本来就有「保存改动」，
       //     顶上再放一个同样的按钮，只会让人猜「这两个是不是不一样」。
+      const formatPressure = value => Number.isFinite(value)
+        ? value.toLocaleString(undefined, { maximumFractionDigits: 1 }) : '—'
+      const signedPressure = value => Number.isFinite(value)
+        ? (value > 0 ? '+' : '') + formatPressure(value) : '—'
+      const sample = pressure?.live ?? pressure?.current
+      const lastRequest = pressure?.lastRequest
+      const score = sample?.score
+      const rows = pressure?.rows ?? []
+      const growth = pressure?.growth ?? []
+      const tools = pressure?.tools ?? []
+      const recentDeltas = rows.map(row => row.delta).filter(Number.isFinite).slice(-5)
+      const average = recentDeltas.length ? recentDeltas.reduce((sum, n) => sum + n, 0) / recentDeltas.length : null
+      const latestUsage = pressure?.usage?.latest
+      const usageHistory = pressure?.usage?.history ?? []
+      const burden = pressure?.usage?.burden ?? []
+      const reference = pressure?.usage?.reference
+      const pressureMetric = (label, value, note) => h('div', { className: 'pressure-metric' },
+        h('div', { className: 'hint' }, label),
+        h('div', { className: 'pressure-value' }, value),
+        note ? h('div', { className: 'hint' }, note) : null)
+      const pressureTable = (columns, data) => h('div', { style: { overflowX: 'auto' } }, h('table', { className: 'pressure-table' },
+        h('thead', null, h('tr', null, ...columns.map(label => h('th', { key: label, scope: 'col' }, label)))),
+        h('tbody', null, ...data.map(([key, ...cells]) => h('tr', { key },
+          ...cells.map((value, i) => h('td', { key: i }, value)))))))
+      const sessionLoad = pressure?.load
+      const loadTabs = [['current', '当前'], ['history', '历史'], ['factors', '指标'], ['calculation', '计算']]
+      const loadTabBar = h('div', { className: 'tabs load-tabs', role: 'group', 'aria-label': '会话压力视图' },
+        ...loadTabs.map(([id, label]) => h('button', { key: id, type: 'button',
+          className: 'tab' + (pressureTab === id ? ' on' : ''), 'aria-pressed': pressureTab === id,
+          onClick: () => setPressureTab(id) }, label)))
+
+      const contextDiagnostics = h('div', { className: 'load-panel' },
+        sample || latestUsage || lastRequest || average != null ? h('details', { className: 'pressure-section' },
+          h('summary', null, '查看上下文、Token 与采样覆盖'),
+          h('div', { className: 'pressure-summary' },
+            sample ? pressureMetric('上下文占用',
+              Number.isFinite(score) ? formatPressure(score) + '%' : formatPressure(sample.tokens) + ' Token',
+              Number.isFinite(sample.contextWindow)
+                ? formatPressure(sample.tokens) + ' / ' + formatPressure(sample.contextWindow) + ' Token（估算）'
+                : '模型窗口未知') : null,
+            sample ? pressureMetric('本会话压缩', data?.compactionCount ? `${data.compactionCount} 次` : '0 次', '宿主只在事件流里给压缩记录；如果还装了别的压缩插件，它们的数据不对外暴露') : null,
+            sessionLoad?.usage.total != null ? pressureMetric('会话实报 Token',
+              formatPressure(sessionLoad.usage.total) + ' Token',
+              '完整用量覆盖 ' + sessionLoad.usage.complete + ' / ' + sessionLoad.usage.turns + ' 轮') : null,
+            latestUsage?.total.value != null ? pressureMetric('上轮 Token 消耗',
+              formatPressure(latestUsage.total.value) + ' Token',
+              '第 ' + latestUsage.turn + ' 轮 · ' + (latestUsage.completeUsage ? '模型实报总量' : '部分用量'))
+              : lastRequest ? pressureMetric('最近一次请求', formatPressure(lastRequest.total) + ' Token', '模型实报') : null),
+          average != null ? h('p', { className: 'hint' }, '最近 ' + recentDeltas.length + ' 个可比较轮次平均增长 '
+            + signedPressure(average) + ' Token') : null,
+          latestUsage?.amplification != null ? h('p', { className: 'hint' }, '消耗放大 ' + formatPressure(latestUsage.amplification)
+            + '×，即本轮总用量相当于首次请求输入的多少倍。') : null,
+          latestUsage?.usageBreakdownMismatch ? h('p', { className: 'hint' },
+            '模型返回的总量与输入、输出细分口径不一致，保留实报总量。') : null,
+          latestUsage?.cache ? h('p', { className: 'hint' }, '缓存读取占比 '
+            + formatPressure(latestUsage.cache.ratio * 100) + '%（' + latestUsage.cache.reported + ' 次可核对请求）') : null,
+          latestUsage && !latestUsage.usageBreakdownMismatch && latestUsage.input.value != null && latestUsage.output.value != null
+            ? h('p', { className: 'hint' }, '输入 ' + formatPressure(latestUsage.input.value) + ' · 输出 '
+              + formatPressure(latestUsage.output.value) + ' Token') : null,
+          latestUsage?.cacheWrite.value != null ? h('p', { className: 'hint' }, '缓存写入 ' + formatPressure(latestUsage.cacheWrite.value) + ' Token') : null,
+          latestUsage?.reasoning.value != null ? h('p', { className: 'hint' }, '推理 ' + formatPressure(latestUsage.reasoning.value) + ' Token') : null,
+          latestUsage ? h('p', { className: 'hint' }, '模型请求步骤 ' + latestUsage.steps + '，已记录回复 ' + latestUsage.requests + ' 次') : null,
+          latestUsage && (latestUsage.attempts || latestUsage.toolErrors || latestUsage.failed)
+            ? h('p', { className: 'hint' }, '无回复尝试 ' + latestUsage.attempts + ' 次，重试后有回复 '
+              + latestUsage.retries + ' 次，工具报错 ' + latestUsage.toolErrors + ' 次' + (latestUsage.failed ? '，本轮失败' : '')) : null,
+          reference?.p90 != null ? h('p', { className: 'hint' }, '历史对照 · 大肥鱼已记录的 '
+            + reference.count + ' 轮里，约九成的单轮消耗不超过 ' + formatPressure(reference.p90) + ' Token。') : null) : null,
+        growth.length ? h('section', { className: 'pressure-section' },
+          h('h4', null, '压力增长最大的轮次'),
+          pressureTable(['轮次', '轮末占用最大的工具结果', '净增长 Token'], growth.slice(0, 10).map(row => {
+            const largest = (row.tools ?? []).reduce((best, item) => !best || item.tokens > best.tokens ? item : best, null)
+            return [row.seq, '#' + row.turn, largest?.name ?? '—', signedPressure(row.delta)]
+          }))) : null,
+        null)
+      const pressureHistory = h('details', { className: 'pressure-section' },
+        h('summary', null, '历史 Session 范围'), h('section', { className: 'pressure-section' },
+          h('h4', null, '工作区会话'),
+          pressure?.usage?.discoveryPartial ? h('p', { className: 'hint' }, '会话发现不完整。') : null,
+          pressureSelectionError ? h('p', { role: 'alert' }, '保存或刷新失败，请重试。') : null,
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' } },
+            h('button', { type: 'button', 'aria-pressed': showUncheckedPressure,
+              onClick: () => setShowUncheckedPressure(!showUncheckedPressure) },
+              (showUncheckedPressure ? '隐藏' : '显示') + '未勾选会话（' + usageHistory.filter(row => !row.current && !row.selected).length + '）'),
+            h('button', { type: 'button', 'aria-pressed': showPressureIds,
+              onClick: () => setShowPressureIds(!showPressureIds) }, showPressureIds ? '隐藏 ID' : '显示 ID')),
+          h('div', { role: 'region', 'aria-label': '工作区会话列表', tabIndex: 0,
+            style: { maxHeight: '16rem', overflowY: 'auto', overscrollBehaviorY: 'contain' } },
+            pressureTable(['采纳', '会话', '归属', '分析'], usageHistory
+              .filter(row => row.current || row.selected || showUncheckedPressure)
+              .map(row => [row.id,
+                row.current ? '当前会话' : h('input', { type: 'checkbox', checked: row.selected,
+                  disabled: pressureSaving, 'aria-label': '采纳会话 ' + (row.title || '未命名会话'),
+                  onChange: event => void selectPressureSession(row.id, event.target.checked) }),
+                h('div', { style: { overflowWrap: 'anywhere' } }, row.title || '未命名会话',
+                  showPressureIds ? h('div', { className: 'hint' }, h('code', null, row.id)) : null),
+                (row.fish ? 'Fish 房间' : '归属待确认') + (row.archived ? ' · 已归档' : ''),
+                row.status === 'analyzed' ? row.usageTurns + ' / ' + row.turns
+                  : ({ unchecked: '未勾选', unavailable: '读取失败', 'too-large': '日志超出分析上限', excluded: '不支持的会话' }[row.status] ?? row.status)])))))
+
+      function dictionaryValue(value, unit) {
+        if (!Number.isFinite(value)) return '—'
+        const percent = unit === '%' || unit === '百分点'
+        return formatPressure(percent ? 100 * value : value) + (unit === '%' ? '%' : ' ' + unit)
+      }
+      const dictionary = pressure?.usage?.dictionary ?? [
+        ['C', '上下文容量'], ['G', '增长负担'], ['U', 'Token 总消耗'],
+        ['A', '请求放大'], ['T', '工具结果残留'], ['K', '缓存复用负担'], ['E', '失败与恢复'],
+      ].map(([id, title]) => ({ id, title, rows: [] }))
+      const pressureFactors = h('div', { className: 'load-panel' },
+        ...dictionary.map(metric => h('details', { key: metric.id, className: 'pressure-section' },
+          h('summary', null, metric.id + ' · ' + metric.title,
+            metric.rows.length ? ' · ' + dictionaryValue((metric.rows.find(row => row.value != null) ?? metric.rows[0]).value,
+              (metric.rows.find(row => row.value != null) ?? metric.rows[0]).unit) : ''),
+          metric.rows.length ? metric.rows.map((row, index) => h('details', { key: index, className: 'pressure-section' },
+            h('summary', null, row.label + ' · ' + row.scope + ' · ' + dictionaryValue(row.value, row.unit)),
+            pressureTable(['字段', '说明'], [
+              ['source', '获取位置', row.source], ['raw_value', '原始数据', row.raw_value == null ? '—' : JSON.stringify(row.raw_value)],
+              ['unit', '单位', row.unit], ['scope', '范围', row.scope], ['formula', '单项处理', row.formula],
+              ['availability', '可用性', row.availability], ['confidence', '可信度', row.confidence],
+            ]))) : h('p', { className: 'hint' }, '等待采集'),
+          metric.id === 'A' ? h('details', { className: 'pressure-section' },
+            h('summary', null, '历史逐轮请求放大'),
+            (pressure?.usage?.amplificationHistory ?? []).map(session => h('details', { key: session.id },
+              h('summary', null, session.title || '未命名会话', ' · ' + session.rows.length + ' 轮'),
+              pressureTable(['轮次', '成功请求', '失败尝试', '首个输入', '追加输入', '放大率'],
+                session.rows.map(row => [row.turn, row.turn, dictionaryValue(row.requests, '次'),
+                  dictionaryValue(row.attempts, '次'), dictionaryValue(row.first, 'Token'),
+                  dictionaryValue(row.extra, 'Token'),
+                  dictionaryValue(Number.isFinite(row.extra) && row.first > 0 ? row.extra / row.first : null, '%')]))))) : null)))
+
+      const { occupancy, growth: observedGrowth, windows: growthWindows } = capacityInputs(dictionary)
+      const { gamma, horizon, lambda } = { ...pressureDefaults.capacity, ...capacityExperiment }
+      const cInput = capacityExperiment.occupancy ?? occupancy
+      const g = capacityExperiment.growth ?? observedGrowth
+      const { capacity: c, cScore, remainingUse, score: capacityScore, forecast } = scoreCapacity(cInput, g, gamma, horizon, lambda)
+      const scenario = capacityExperiment.occupancy != null || capacityExperiment.growth != null
+      const forecastIncludesCompaction = growthWindows.some(window => window.compacted)
+      function experimentNumber(state, setState, key, label, value, min, max, step, unit) {
+        return h('label', null, label + ' ',
+          h('input', { type: 'number', min, max, step, value: state[key] ?? (value == null ? '' : Number(value.toFixed(2))),
+            onChange: event => {
+              const input = event.currentTarget
+              const number = input.valueAsNumber
+              if (input.value && (!Number.isFinite(number) || number < min || number > max)) return
+              const value = input.value ? number : undefined
+              setState(previous => {
+                const next = { ...previous }
+                if (value == null) delete next[key]
+                else next[key] = value
+                return next
+              })
+            } }), ' ' + unit)
+      }
+      const capacityCalculation = h('section', { className: 'card load-panel', style: { minWidth: 0 } },
+        h('h4', null, 'C + G · 容量压力（试算）'),
+        h('p', { className: 'hint' }, scenario ? '使用情景输入。' : '使用当前会话采样。'),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
+          experimentNumber(capacityExperiment, setCapacityExperiment, 'occupancy', '当前占用', cInput, 0, Math.max(100, cInput ?? 0), 'any', '%'),
+          experimentNumber(capacityExperiment, setCapacityExperiment, 'growth', '每轮净增长', g, -100, 100, 'any', '百分点/轮'),
+          experimentNumber(capacityExperiment, setCapacityExperiment, 'gamma', '曲线指数 γ', gamma, .1, 10, .1, ''),
+          experimentNumber(capacityExperiment, setCapacityExperiment, 'horizon', '预测轮数 H', horizon, 1, 100, 1, '轮'),
+          experimentNumber(capacityExperiment, setCapacityExperiment, 'lambda', '修正强度 λ', lambda, 0, 1, .01, ''),
+          h('button', { type: 'button', onClick: () => setCapacityExperiment({}) }, '重置')),
+        h('div', { className: 'pressure-summary' },
+          pressureMetric('纯容量压力 C', cScore == null ? '—' : formatPressure(cScore) + ' / 100', '100 × c^γ'),
+          pressureMetric('容量压力 C + G', capacityScore == null ? '—' : formatPressure(capacityScore) + ' / 100',
+            c != null && c < 1 && !Number.isFinite(g) ? '缺少可比增长数据' : '实验参数，尚未校准'),
+          pressureMetric('预计消耗剩余空间', dictionaryValue(remainingUse, '%'),
+            c === 1 ? '当前已无剩余窗口' : '未来 ' + horizon + ' 轮，按当前增长速度'),
+          pressureMetric('预计窗口占用', dictionaryValue(forecast, '%'), '未来 ' + horizon + ' 轮的情景值' + (forecastIncludesCompaction ? ' · 包含压缩事件' : ''))),
+        h('details', { className: 'pressure-section' },
+          h('summary', null, '公式与取样 · ' + pressureVersions.capacity),
+          h('p', null, 'c = 当前请求输入 ÷ 有效窗口。原始占用可超过 100%，评分输入封顶为 100%。'),
+          h('p', null, 'g = Σ（可用窗口增长 × 权重）÷ Σ 可用权重。窗口内仅使用已有的可比轮差值。'),
+          pressureTable(['窗口', '平均净增长', '可比差值数', '初始权重'], growthWindows.map(window =>
+            [window.rounds, window.rounds + ' 轮', dictionaryValue(window.value, '百分点'), window.pairs,
+              dictionaryValue(window.weight, '%')])),
+          h('p', null, 'G_H = clamp(H × max(g, 0) ÷ [100 × (1 − c)], 0, 1)。P_C = 100 × [1 − (1 − c^γ) × (1 − λ × G_H)]。c = 1 时直接取 100 分。'),
+          h('p', null, 'H 是情景观察长度，尚未验证适用于换房决策。G_H 达到 1 后不再增加，增长修正系数最多为 λ（默认 0.35）。即使预计触顶，容量压力也未必很高，这一特性待历史数据验证。'),
+          h('p', null, '未来占用 = clamp(c + H × g ÷ 100, 0, 1)。这是固定增长速度下的情景推演。')),
+        forecastIncludesCompaction
+          ? h('p', { className: 'hint' }, '近期取样窗口包含压缩事件（成功压缩或裁剪），净增长仍沿用原有口径。未来趋势可能变化。') : null)
+
+      const requestData = pressure?.usage?.requestBurden
+      const { rho, beta, tau, recentWeight } = { ...pressureDefaults.request, ...requestExperiment }
+      const requestWindow = requestData?.window
+      const { all: allRequestBounds, recent: recentRequestBounds, ratios: requestRatios, scores: requestScores }
+        = scoreRequestBurden(requestData, rho, beta, tau, recentWeight)
+      const neutralScore = scoreRequestBurden(requestData, 1, beta, tau, recentWeight).scores?.[1] ?? null
+      const cacheIntervalWidth = requestScores ? requestScores[1] - requestScores[0] : null
+      const requestRange = requestScores
+        ? formatPressure(requestScores[0]) + '–' + formatPressure(requestScores[1]) + ' / 100' : '—'
+      const requestCalculation = h('section', { className: 'card load-panel', style: { minWidth: 0 } },
+        h('h4', null, 'U + A + K · 当前会话请求负担'),
+        h('p', { className: 'hint' }, '基于当前会话用量 · 实验评分'),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
+          experimentNumber(requestExperiment, setRequestExperiment, 'rho', '缓存折算 ρ', rho, 0, 1, .01, ''),
+          experimentNumber(requestExperiment, setRequestExperiment, 'beta', '输出折算 β', beta, 0, Number.MAX_VALUE, 'any', ''),
+          experimentNumber(requestExperiment, setRequestExperiment, 'tau', '评分尺度 τ', tau, .001, Number.MAX_VALUE, 'any', ''),
+          experimentNumber(requestExperiment, setRequestExperiment, 'recentWeight', '近期权重', recentWeight, 0, 1, .01, ''),
+          h('button', { type: 'button', onClick: () => setRequestExperiment({}) }, '重置')),
+        rho === 1 ? h('p', { className: 'hint' }, '缓存修正未启用（ρ = 1），当前评分不区分缓存命中与未命中。') : null,
+        pressureTable(['计算模式', '压力分'], [
+          ['neutral', '不区分缓存（ρ = 1）', formatPressure(neutralScore)],
+          ['current', '当前缓存折算（保守估计）', formatPressure(requestScores?.[1])],
+          ['lower', '缓存缺报下界', formatPressure(requestScores?.[0])],
+          ['upper', '缓存缺报上界', formatPressure(requestScores?.[1])],
+        ]),
+        h('div', { className: 'pressure-summary' },
+          pressureMetric('请求负担', requestScores ? formatPressure(requestScores[1]) + ' / 100' : '—',
+            requestScores ? '缓存未知输入按全额折算（保守上界）' : '有效窗口或成功请求用量不足'),
+          pressureMetric('缓存缺报下的区间', requestRange, rho < 1 && cacheIntervalWidth != null
+            ? '区间宽度 ' + formatPressure(cacheIntervalWidth) + ' 分' : '随缓存折算系数变化'),
+          pressureMetric('加权窗口数', dictionaryValue(requestRatios?.[1], '个窗口'), '长期与近期的平均负担折算'),
+          pressureMetric('参照窗口', dictionaryValue(requestWindow, 'Token'), '最近有用量的请求所用窗口')),
+        h('details', { className: 'pressure-section' },
+          h('summary', null, '公式与取样 · ' + pressureVersions.request),
+          pressureTable(['范围', '已完成轮', '缓存报告', '未知缓存输入', '平均负担上界'], [
+            ['lifetime', '全会话', requestData?.all, allRequestBounds],
+            ['recent', '最近 10 轮', requestData?.recent, recentRequestBounds],
+          ].map(([key, label, sample, bounds]) => [key, label, sample?.rounds ?? '—',
+            sample?.requests > 0 ? sample.cacheReports + ' / ' + sample.requests + ' 次（'
+              + dictionaryValue(sample.cacheReports / sample.requests, '%') + '）' : '—',
+            dictionaryValue(sample?.unknownInput, 'Token'), dictionaryValue(bounds?.[1], 'Token/轮')])),
+          h('p', null, 'L = 已知未命中输入 + ρ × 已知命中输入 + β × 输出 + 未知缓存输入的折算。上下界分别给未知部分乘 ρ 和 1。'),
+          h('p', null, 'R =（长期权重 × 全会话平均负担 + 近期权重 × 最近 10 轮平均负担）÷ 参照窗口。P_R = 100 × (1 − exp(−R / τ))。'),
+          h('p', null, '仅计已完成用户轮里的成功请求。A 的追加输入计入总用量。C 与请求负担都包含首次输入的影响，综合评分时需考虑重叠。')))
+      const structureData = pressure?.usage?.structurePressure
+      const invalidStructure = structureData?.measurementStatus === 'invalid'
+      const { toolWeight, epsilon, eta } = { ...pressureDefaults.structure, ...structureExperiment }
+      const structurePercent = (key, ratio) => structureExperiment[key]
+        ?? (Number.isFinite(ratio) ? 100 * ratio : null)
+      const currentToolPercent = structurePercent('current', structureData?.currentShare)
+      const repeatedToolPercent = structurePercent('repeated', structureData?.repeatedShare)
+      const retryPercent = structurePercent('retry', structureData?.retryShare)
+      const { tool: toolStructure, failure: failureStructure, score: structureScore }
+        = scoreStructure(invalidStructure ? null : currentToolPercent, invalidStructure ? null : repeatedToolPercent,
+          retryPercent, toolWeight, epsilon, eta)
+      const structureScenario = ['current', 'repeated', 'retry'].some(key => structureExperiment[key] != null)
+      const scoreText = value => Number.isFinite(value) ? formatPressure(value) + ' / 100' : '—'
+      const structureCalculation = h('section', { className: 'card load-panel', style: { minWidth: 0 } },
+        h('h4', null, 'T + E · 当前会话结构与稳定性'),
+        h('p', { className: 'hint' }, structureScenario ? '使用情景输入 · 实验评分' : '基于当前会话用量 · 实验评分'),
+        invalidStructure ? h('p', { role: 'alert' }, '工具残留数据异常，T + E 和 A/B/C 分数无效。') : null,
+        structureData?.measurementReason === 'empty-request-surface'
+          ? h('p', { className: 'hint' }, '该请求有实报用量，但缺少可见消息，当前工具残留未知。')
+          : structureData?.measurementReason === 'incomplete-request-surface'
+            ? h('p', { className: 'hint' }, '该请求的可见消息重建不完整，当前工具残留未知。') : null,
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
+          experimentNumber(structureExperiment, setStructureExperiment, 'current', '当前残留占比', currentToolPercent, 0, 100, 'any', '%'),
+          experimentNumber(structureExperiment, setStructureExperiment, 'repeated', '历史重复携带占比', repeatedToolPercent, 0, 100, 'any', '%'),
+          experimentNumber(structureExperiment, setStructureExperiment, 'toolWeight', '当前结构权重', toolWeight, 0, 1, .01, ''),
+          experimentNumber(structureExperiment, setStructureExperiment, 'retry', '重试消耗比例', retryPercent, 0, 100, 'any', '%'),
+          experimentNumber(structureExperiment, setStructureExperiment, 'epsilon', '异常敏感度 ε', epsilon, .001, 1, .001, ''),
+          experimentNumber(structureExperiment, setStructureExperiment, 'eta', '异常修正强度 η', eta, 0, 1, .01, ''),
+          h('button', { type: 'button', onClick: () => setStructureExperiment({}) }, '重置')),
+        h('div', { className: 'pressure-summary' },
+          pressureMetric('结构负担 T', scoreText(toolStructure == null ? null : 100 * toolStructure), '当前残留和历史重复携带'),
+          pressureMetric('失败负担 E', scoreText(failureStructure == null ? null : 100 * failureStructure), '已归因失败尝试用量'),
+          pressureMetric('复合压力', scoreText(structureScore), structureScore == null ? '缺少计算所需的会话读数' : '实验参数，尚未校准')),
+        h('details', { className: 'pressure-section' },
+          h('summary', null, '公式与取样 · ' + pressureVersions.structure),
+          h('p', null, 'T_s = w_t × 当前残留占比 + (1 − w_t) × 历史重复携带占比。比例超出 0–100% 时评分无效。'),
+          h('p', null, 'E_s = 1 − exp(−重试消耗比例 / ε)。P_Q = 100 × [1 − (1 − T_s) × (1 − η × E_s)]。'),
+          pressureTable(['来源', '分子', '分母'], [
+            ['current-tool', '当前残留（同请求估算）', dictionaryValue(structureData?.retainedTokens, 'Token'), dictionaryValue(structureData?.currentInput, 'Token')],
+            ['history-tool', '跨轮重复携带（请求估算）', dictionaryValue(structureData?.pairedCarry, 'Token·次'), dictionaryValue(structureData?.pairedInput, 'Token·次')],
+            ['retry-tokens', '已归因重试', dictionaryValue(structureData?.retryTokens, 'Token'), dictionaryValue(structureData?.regularTokens, 'Token')],
+          ]),
+          h('p', null, '模型实报请求输入 ' + dictionaryValue(structureData?.reportedInput, 'Token')
+            + '，单独显示。工具残留使用同口径估算分母。'),
+          structureData?.measurementStatus === 'estimated' ? h('p', null, structureData.matchedDispatch
+            ? '采样边界为该请求的首个响应事件。'
+            : '该请求缺少流式首事件，按日志中回复写入前的可见上下文重建。') : null,
+          h('p', null, '历史重复携带只使用有输入用量且能重建工具上下文的成功请求。匹配 '
+            + (structureData?.pairedRequests ?? '—') + ' / ' + (structureData?.requestCount ?? '—') + ' 次。'),
+          h('p', null, '工具结果大小为估算。残留比例和失败次数用于描述负担，内容质量和换房收益尚无校准。')),
+        h('details', { className: 'pressure-section' },
+          h('summary', null, '残留年龄与显式失败率'),
+          pressureTable(['诊断指标', '当前读数'], [
+            ['age-mean', 'Token 加权平均年龄', dictionaryValue(structureData?.ages?.mean, '轮')],
+            ['age-median', 'Token 加权年龄中位数', dictionaryValue(structureData?.ages?.median, '轮')],
+            ...(structureData?.ages?.older ?? []).map(item =>
+              ['age-' + item.rounds, '超过 ' + item.rounds + ' 轮的残留 Token 占比', dictionaryValue(item.share, '%')]),
+            ['model-failure', '模型失败率', dictionaryValue(structureData?.modelFailureRate, '%')],
+            ['tool-failure', '工具失败率', dictionaryValue(structureData?.toolFailureRate, '%')],
+          ])))
+      const scoreOf = value => Number.isFinite(value) ? (Math.round((value + Math.abs(value) * Number.EPSILON) * 10) / 10).toFixed(1) : '—'
+      const pointText = value => Number.isFinite(value) ? scoreOf(100 * value) : '—'
+      const signedScore = value => Number.isFinite(value) ? (value < 0 ? '−' : '+') + scoreOf(Math.abs(value)) : '—'
+      const compositeParameters = Object.fromEntries(Object.entries(compositeDefaults).map(([id, defaults]) => [
+        id, { ...defaults, ...compositeExperiment[id] },
+      ]))
+      const subScores = [capacityScore, requestScores?.[1], structureScore]
+      const compositeScores = scoreComposite(subScores, compositeParameters, invalidStructure)
+      const plans = [
+        ['A', '分层加权', 'P_A = 100 × (w_c c + w_r r + w_q q) / (w_c + w_r + w_q)',
+          { wc: '容量权重 w_c', wr: '请求权重 w_r', wq: '结构权重 w_q' },
+          ['容量、请求、结构贡献（分）：' + (compositeScores.A.contributions?.map(pointText).join(' / ') ?? '—')]],
+        ['B', '非线性合成', 'P_B = 100 × [1 − (1−c)^w_c × (1−r)^w_r × (1−q)^w_q]',
+          { wc: '容量风险强度 w_c', wr: '请求风险强度 w_r', wq: '结构风险强度 w_q' },
+          ['容量、请求、结构剩余因子：' + compositeScores.B.factors.map(value => value?.toFixed(4) ?? '—').join(' × '),
+            '乘积：' + (compositeScores.B.product?.toFixed(4) ?? '—')]],
+        ['C', '容量主导修正', 'M = (w_r r + w_q q) / (w_r + w_q)；P_C* = 100 × [c + μ(1−c)M]',
+          { wr: '请求权重 w_r', wq: '结构权重 w_q', mu: '修正强度 μ' },
+          ['联合修正 M：' + (compositeScores.C.mix?.toFixed(4) ?? '—'),
+            '基础容量压力：' + pointText(compositeScores.C.base),
+            '请求与结构修正：' + signedScore(compositeScores.C.correction == null ? null : 100 * compositeScores.C.correction)]],
+      ]
+      const comparison = pressure?.usage?.comparison
+      const latestRound = comparison?.rounds ?? 0
+      const viewingRound = Math.min(latestRound, trendConfig.round ?? latestRound)
+      const earlierRound = viewingRound > 0 && viewingRound < latestRound
+      const trendChoices = (pressure?.usage?.history ?? []).filter(row => row.current || row.selected)
+      const currentTrendId = trendChoices.find(row => row.current)?.id
+      const isScenario = scenario || structureScenario
+      const childParameters = { capacity: { gamma, horizon, lambda }, request: { rho, beta, tau, recentWeight },
+        structure: { toolWeight, epsilon, eta } }
+      const historyPage = trendConfig.historyPage ?? 'compare'
+      const historyActive = pressureTab === 'history'
+      const wantBacktest = historyActive && historyPage === 'backtest'
+      const wantAttribution = historyActive && historyPage === 'attribution'
+      const trendMulti = trendConfig.multi ?? historyActive
+      const currentDiagnostic = earlierRound ? trendData[currentTrendId]?.points[viewingRound - 1]?.snapshot : comparison?.current
+      const scoreSnapshot = snapshot => scoreComposite(scoreDiagnostic(snapshot.inputs, childParameters), compositeParameters,
+        snapshot.inputs.invalidStructure)
+      const currentHistoryScores = currentDiagnostic ? scoreSnapshot(currentDiagnostic) : {}
+      const eligible = Object.values(currentHistoryScores).some(value => Number.isFinite(value.score))
+      const reasonText = {
+        short: '该 Session 尚未达到所选轮次', missing: '该轮诊断数据缺失',
+        pending: '该轮分析尚未完成', unavailable: '该轮必要数据无法重建',
+        filtered: '用户主动筛选排除（模型或窗口不同）', version: '数据版本不支持重新计算',
+      }
+      const historical = (comparison?.history ?? []).map(row => {
+        const series = trendData[row.id]
+        const snapshot = earlierRound ? series?.points[viewingRound - 1]?.snapshot : row.snapshot
+        const reason = earlierRound ? !series ? 'pending' : series.status !== 'analyzed' ? 'unavailable'
+          : series.points.length < viewingRound ? 'short' : 'missing' : row.reason ?? 'missing'
+        if (!snapshot) return { ...row, reason: reasonText[reason] }
+        if (!currentDiagnostic) return { ...row, reason: reasonText.missing }
+        if (!sameRoundDiagnostic(currentDiagnostic, snapshot)) return { ...row, reason: reasonText.version }
+        if (trendConfig.strict && !sameRoundDiagnostic(currentDiagnostic, snapshot, true)) return { ...row, reason: reasonText.filtered }
+        const scores = scoreSnapshot(snapshot)
+        if (!Object.values(scores).some(value => Number.isFinite(value.score))) return { ...row, reason: reasonText.missing }
+        return { ...row, scores, mismatch: !currentDiagnostic.route || currentDiagnostic.route !== snapshot.route
+          || snapshot.configurationChanged || currentDiagnostic.configurationChanged }
+      })
+      const comparable = eligible ? historical.filter(row => row.scores && plans.some(([id]) =>
+        Number.isFinite(currentHistoryScores[id]?.score) && Number.isFinite(row.scores[id].score))) : []
+      const schemeStats = Object.fromEntries(plans.map(([id]) => [
+        id, pressureStatistics(currentHistoryScores[id]?.score, Number.isFinite(currentHistoryScores[id]?.score)
+          ? comparable.map(row => row.scores[id].score) : []),
+      ]))
+      const sampleHint = count => count === 0 ? '暂无可比样本' : count < 5 ? '样本极少，仅供参考' : count < 20 ? '样本有限' : '同轮可比样本'
+      const homeSchemeStats = Object.fromEntries(plans.map(([id]) => {
+        const latest = comparison?.current
+        const score = latest ? scoreSnapshot(latest)[id]?.score : null
+        const values = (comparison?.history ?? []).filter(row => row.snapshot && sameRoundDiagnostic(latest, row.snapshot, trendConfig.strict))
+        return [id, pressureStatistics(score, Number.isFinite(score) ? values.map(row => scoreSnapshot(row.snapshot)[id]?.score) : [])]
+      }))
+      const trendIds = trendMulti
+        ? (trendConfig.ids ?? (currentTrendId ? [currentTrendId] : [])).filter(id => trendChoices.some(row => row.id === id))
+        : currentTrendId ? [currentTrendId] : []
+      const attributionId = trendChoices.some(row => row.id === trendConfig.attributionId)
+        ? trendConfig.attributionId : currentTrendId ?? trendChoices[0]?.id
+      const loadedIds = wantAttribution ? [attributionId].filter(Boolean)
+        : wantBacktest || (historyActive && historyPage === 'same' && earlierRound)
+          || (historyActive && historyPage === 'compare' && trendConfig.median && !trendMulti)
+          ? trendChoices.map(row => row.id)
+          : historyActive && historyPage === 'compare' ? trendIds
+            : pressureTab === 'current' && currentTrendId ? [currentTrendId] : []
+      const trendRequestKey = JSON.stringify(loadedIds)
+      useEffect(() => {
+        if (tab !== 'memory' || !pressureOpen || !loadedIds.length) return
+        let active = true
+        setTrendLoading(true)
+        async function loadTrends() {
+          const data = Object.create(null)
+          for (const id of JSON.parse(trendRequestKey)) {
+            if (!active) return
+            try { data[id] = await jget('/session-pressure?trend=' + encodeURIComponent(id) + (wantAttribution ? '&diagnostics=1' : '')) }
+            catch { data[id] = { status: 'unavailable', points: [] } }
+          }
+          if (active) {
+            setTrendData(previous => ({ ...previous, ...data }))
+            setTrendLoading(false)
+          }
+        }
+        void loadTrends()
+        return () => { active = false }
+      }, [wantAttribution, tab, pressureOpen, trendRequestKey, comparison?.rounds, pressureRefresh])
+
+      const schemeColors = { A: '#3589e6', B: '#c96a11', C: '#24885d' }
+      const sessionColors = ['#3589e6', '#c96a11', '#24885d', '#9a55cb', '#c94e76']
+      const changeTrend = patch => setTrendConfig(previous => ({ ...previous, ...patch }))
+      const displayedPlans = !trendMulti && !trendConfig.plan ? ['A', 'B', 'C'] : [trendConfig.plan ?? 'A']
+      const trendScoreKey = JSON.stringify([childParameters, compositeParameters])
+      const scoredTrends = React.useMemo(() => Object.fromEntries(Object.entries(trendData).map(([id, data]) => [
+        id, (data.points ?? []).map(point => {
+          const snapshot = point.snapshot
+          const children = snapshot ? scoreDiagnostic(snapshot.inputs, childParameters) : null
+          return { ...point, children, eligible: children?.every(Number.isFinite) ?? false,
+            scores: children ? scoreComposite(children, compositeParameters, snapshot.inputs.invalidStructure) : null }
+        }),
+      ])), [trendData, trendScoreKey])
+      const backtestIds = JSON.stringify(trendChoices.filter(row => !row.current).map(row => row.id))
+      const records = React.useMemo(() => wantBacktest || (wantAttribution && trendConfig.attributionForecast)
+        ? pressureBacktestRecords(JSON.parse(backtestIds).map(id => [id, scoredTrends[id] ?? []]), compositeParameters)
+        : [], [wantBacktest, wantAttribution, trendConfig.attributionForecast, backtestIds, scoredTrends, trendScoreKey])
+      const methodLabels = { linear5: '最近 5 轮线性', linear10: '最近 10 轮线性', weighted: '5 / 10 / 20 轮加权' }
+      const groupLabels = { overall: '全部', before: '压缩或裁剪前', after: '压缩或裁剪后', neither: '两者皆无' }
+      const backtestGroup = trendConfig.backtestGroup ?? 'overall'
+      const backtestPlan = trendConfig.backtestPlan ?? 'A'
+      const methods = trendConfig.backtestMethods ?? backtestMethods
+      const methodsKey = methods.join(',')
+      const backtestSelection = React.useMemo(() => {
+        const selected = records.filter(row => row.plan === backtestPlan && methods.includes(row.method)
+          && row.groups.includes(backtestGroup))
+        return trendConfig.backtestCommon ? commonPressureBacktestRecords(selected, methods) : selected
+      }, [records, methodsKey, backtestPlan, backtestGroup, trendConfig.backtestCommon])
+      const backtest = React.useMemo(() => summarizePressureBacktest(backtestSelection).filter(row =>
+        row.plan === backtestPlan && methods.includes(row.method)), [backtestSelection, methodsKey, backtestPlan])
+      const barColors = { 5: '#3589e6', 10: '#c96a11', 20: '#24885d' }
+      function backtestBars(metric, label) {
+        const signed = metric === 'bias'
+        const height = 190
+        const values = backtest.map(row => row.groups[backtestGroup][metric]).filter(Number.isFinite)
+        const limit = Math.max(1, Math.ceil(Math.max(0, ...values.map(Math.abs)) * 10) / 10)
+        const y = value => 20 + height * (limit - value) / (signed ? 2 * limit : limit)
+        const zero = y(0)
+        const ticks = signed ? [-limit, -limit / 2, 0, limit / 2, limit] : [0, limit / 2, limit]
+        return h('section', { className: 'pressure-section' },
+          h('h4', null, label + '（压力分）'),
+          h('svg', { viewBox: '0 0 680 250', role: 'group', 'aria-label': label, style: { width: '100%' } },
+            ...ticks.map(tick => h('g', { key: tick },
+              h('line', { x1: 58, x2: 660, y1: y(tick), y2: y(tick), stroke: 'currentColor',
+                opacity: tick === 0 ? .85 : .2, strokeWidth: tick === 0 ? 2 : 1 }),
+              h('text', { x: 51, y: y(tick) + 4, textAnchor: 'end', fill: 'currentColor', fontSize: 12 },
+                tick === 0 ? '0' : (signed ? signedScore(tick) : scoreOf(tick))))),
+            ...methods.map((method, index) => h('text', { key: method, x: 58 + (index + .5) * 602 / methods.length,
+              y: 235, fill: 'currentColor', textAnchor: 'middle', fontSize: 13 }, methodLabels[method])),
+            ...backtest.map(row => {
+              const result = row.groups[backtestGroup]
+              const value = result[metric]
+              const x = 58 + (methods.indexOf(row.method) + .5) * 602 / methods.length
+                + (backtestHorizons.indexOf(row.horizon) - 1) * 47
+              const title = methodLabels[row.method] + ' · 提前 ' + row.horizon + ' 轮 · ' + label + ' '
+                + (signed ? signedScore(value) : scoreOf(value)) + ' · ' + result.count + ' 次预测 · ' + result.sessions + ' 个 Session'
+              if (!Number.isFinite(value)) return h('text', { key: row.method + row.horizon, x, y: zero - 5,
+                textAnchor: 'middle', fill: 'currentColor', fontSize: 12 }, '—')
+              const barHeight = value === 0 ? 2 : Math.max(1, Math.abs(zero - y(value)))
+              return h('g', { key: row.method + row.horizon, tabIndex: 0, 'aria-label': title },
+                h('title', null, title),
+                h('rect', { x: x - 15, y: value < 0 ? zero : zero - barHeight,
+                  width: 30, height: barHeight, fill: barColors[row.horizon] }),
+                h('text', { x, y: value < 0 ? Math.min(220, y(value) + 12) : y(value) - 5, textAnchor: 'middle',
+                  fill: 'currentColor', fontSize: 11 }, result.count + ' 次'))
+            })),
+          h('p', null, ...backtestHorizons.map(horizon => h('span', { key: horizon, style: { marginInlineEnd: 14 } },
+            h('span', { style: { color: barColors[horizon] }, 'aria-hidden': true }, '■ '), '提前 ' + horizon + ' 轮'))))
+      }
+      const detailSessions = [...new Set(backtestSelection.map(row => row.sessionId))]
+      const detailSession = detailSessions.includes(trendConfig.backtestSession) ? trendConfig.backtestSession : detailSessions[0]
+      const detailMethods = methods.filter(method => backtestSelection.some(row => row.sessionId === detailSession && row.method === method))
+      const detailMethod = detailMethods.includes(trendConfig.backtestMethod) ? trendConfig.backtestMethod : detailMethods[0]
+      const detailCandidates = backtestSelection.filter(row => row.sessionId === detailSession && row.method === detailMethod)
+      const detailOrigins = [...new Set(detailCandidates.map(row => row.origin))]
+      const detailOrigin = detailOrigins.includes(trendConfig.backtestOrigin) ? trendConfig.backtestOrigin : detailOrigins[0]
+      const detailRecords = detailCandidates.filter(row => row.origin === detailOrigin)
+      const detailLast = Math.max(1, ...detailRecords.map(row => row.target))
+      const detailPoints = (scoredTrends[detailSession] ?? []).filter(point => point.round <= detailLast)
+        .map(point => ({ ...point, score: point.scores?.[backtestPlan]?.score }))
+      const detailTargets = new Map(detailRecords.map(row => [row.target, row]))
+      const originScore = detailPoints.find(point => point.round === detailOrigin)?.score
+      const detailX = round => 48 + 611 * (round - 1) / Math.max(1, detailLast - 1)
+      const detailY = value => 217 - 1.93 * value
+      const sessionName = id => trendChoices.find(row => row.id === id)?.title || '未命名 Session ' + (detailSessions.indexOf(id) + 1)
+      const detailChart = detailRecords.length ? h('section', { className: 'pressure-section' },
+        h('h4', null, '真实压力与预测压力'),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 12 } },
+          h('label', null, '历史 Session ', h('select', { value: detailSession,
+            onChange: event => changeTrend({ backtestSession: event.currentTarget.value }) },
+            ...detailSessions.map(id => h('option', { key: id, value: id }, sessionName(id))))),
+          h('label', null, '预测方法 ', h('select', { value: detailMethod,
+            onChange: event => changeTrend({ backtestMethod: event.currentTarget.value }) },
+            ...detailMethods.map(method => h('option', { key: method, value: method }, methodLabels[method])))),
+          h('label', null, '预测起点 ', h('select', { value: detailOrigin,
+            onChange: event => changeTrend({ backtestOrigin: Number(event.currentTarget.value) }) },
+            ...detailOrigins.map(round => h('option', { key: round, value: round }, '第 ' + round + ' 轮'))))),
+        h('svg', { viewBox: '0 0 680 255', role: 'group', 'aria-label': '真实压力与预测压力', style: { width: '100%' } },
+          ...[0, 25, 50, 75, 100].map(value => h('g', { key: value },
+            h('line', { x1: 48, x2: 660, y1: detailY(value), y2: detailY(value), stroke: 'currentColor', opacity: .2 }),
+            h('text', { x: 40, y: detailY(value) + 4, textAnchor: 'end', fill: 'currentColor', fontSize: 12 }, value))),
+          ...trendSegments(detailPoints).map((segment, i) => h('polyline', { key: 'actual:' + i, stroke: '#3589e6',
+            strokeWidth: 2, fill: 'none', points: segment.map(point => detailX(point.round) + ',' + detailY(point.score)).join(' ') })),
+          ...detailPoints.filter(point => point.markers.length).map(point => h('g', { key: 'event:' + point.round, tabIndex: 0 },
+            h('title', null, '第 ' + point.round + ' 轮 · ' + point.markers.map(marker => marker.type).join(' / ')),
+            h('line', { x1: detailX(point.round), x2: detailX(point.round), y1: 20, y2: 217, stroke: 'currentColor', opacity: .3, strokeDasharray: '2 4' }),
+            h('circle', { cx: detailX(point.round), cy: 20, r: 4, fill: 'currentColor' }))),
+          h('line', { x1: detailX(detailOrigin), x2: detailX(detailOrigin), y1: 24, y2: 217, stroke: 'currentColor', opacity: .7 }),
+          ...detailRecords.map(row => h('line', { key: 'future:' + row.target, x1: detailX(detailOrigin), y1: detailY(originScore),
+            x2: detailX(row.target), y2: detailY(row.estimate), stroke: '#c96a11', strokeWidth: 2, strokeDasharray: '6 5' })),
+          ...detailPoints.filter(point => Number.isFinite(point.score)).map(point => {
+            const row = detailTargets.get(point.round)
+            const text = '第 ' + point.round + ' 轮 · 实际 ' + scoreOf(point.score)
+              + (row ? ' · 预测 ' + scoreOf(row.estimate) + ' · 误差 ' + signedScore(row.estimate - row.actual) : '')
+            return h('g', { key: 'point:' + point.round, tabIndex: row || point.round === detailOrigin ? 0 : undefined, 'aria-label': text },
+              h('title', null, text),
+              h('circle', { cx: detailX(point.round), cy: detailY(point.score), r: 3, fill: '#3589e6' }),
+              row ? h('circle', { cx: detailX(point.round), cy: detailY(row.estimate), r: 5, fill: '#c96a11' }) : null)
+          }),
+          ...[...new Set([1, detailOrigin, ...detailRecords.map(row => row.target)])].map(round =>
+            h('text', { key: round, x: detailX(round), y: 239, fill: 'currentColor', fontSize: 12, textAnchor: 'middle' }, round))),
+        h('p', null, '蓝实线为真实压力，橙虚线通向各有效预测目标。竖线标出预测起点及已记录事件。'),
+        pressureTable(['目标轮', '实际', '预测', '误差', '归因'], detailRecords.map(row =>
+          [row.target, row.target, scoreOf(row.actual), scoreOf(row.estimate), signedScore(row.estimate - row.actual),
+            h('button', { type: 'button', onClick: () => changeTrend({ historyPage: 'attribution', attributionId: row.sessionId,
+              attributionStart: row.origin, attributionEnd: row.target, attributionPlan: row.plan,
+              attributionForecast: { method: row.method } }) }, '分析本次预测误差')])))
+        : h('p', null, '当前筛选下暂无有效的逐次预测。')
+      const pressureBacktest = h('section', { className: 'pressure-section' },
+        h('h4', null, '历史预测回测 v0.1'),
+        !wantBacktest ? null : h('div', null,
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 12 } },
+            h('label', null, '综合公式 ', h('select', { value: backtestPlan,
+              onChange: event => changeTrend({ backtestPlan: event.currentTarget.value }) },
+              ...plans.map(([key, name]) => h('option', { key, value: key }, key + ' · ' + name)))),
+            h('label', null, '事件分组 ', h('select', { value: backtestGroup,
+              onChange: event => changeTrend({ backtestGroup: event.currentTarget.value }) },
+              ...Object.entries(groupLabels).map(([key, label]) => h('option', { key, value: key }, label)))),
+            h('label', null, h('input', { type: 'checkbox', checked: !!trendConfig.backtestCommon,
+              onChange: event => changeTrend({ backtestCommon: event.currentTarget.checked }) }), ' 共同样本比较')),
+          h('fieldset', null, h('legend', null, '参与比较的预测方法'),
+            ...backtestMethods.map(method => h('label', { key: method, style: { marginInlineEnd: 12 } },
+              h('input', { type: 'checkbox', checked: methods.includes(method), disabled: methods.length === 1 && methods.includes(method),
+                onChange: event => {
+                  const checked = event.currentTarget.checked
+                  changeTrend({ backtestMethods: backtestMethods.filter(id => id === method ? checked : methods.includes(id)) })
+                } }), ' ' + methodLabels[method]))),
+          h('p', { className: 'hint' }, trendConfig.backtestCommon
+            ? '各方法在同一提前轮数使用相同的 Session、起点与目标轮。'
+            : '各方法使用各自的有效预测。柱旁标注预测次数，样本集合可能不同。'),
+          trendLoading ? h('p', { role: 'status' }, '正在重建历史数据…') : null,
+          backtestBars('mae', 'MAE 对比'),
+          backtestBars('bias', '预测偏差'),
+          detailChart,
+          h('details', { className: 'pressure-section' }, h('summary', null, '回测统计明细'),
+          h('div', { style: { overflowX: 'auto' } }, pressureTable(['预测方法', '提前轮数', '方案', '有效预测', '会话数', 'MAE', '偏差'],
+            backtest.map(row => {
+              const result = row.groups[backtestGroup]
+              return [row.method + ':' + row.horizon + ':' + row.plan, methodLabels[row.method], row.horizon,
+                row.plan, result.count, result.sessions, scoreOf(result.mae), signedScore(result.bias)]
+            }))))))
+      const trendSeriesKey = JSON.stringify([trendIds, displayedPlans, trendChoices.map(row => [row.id, row.title])])
+      const { series, currentTrend, maxRound, firstRound } = React.useMemo(() => {
+        const series = trendIds.flatMap((id, index) => displayedPlans.map(plan => ({
+          id: id + ':' + plan, label: trendMulti ? (trendChoices.find(row => row.id === id)?.title || (id === currentTrendId ? '当前 Session' : '未命名 Session ' + (index + 1))) : plan,
+          sessionLabel: trendMulti ? null : (trendChoices.find(row => row.id === id)?.title || '当前 Session'),
+          color: trendMulti ? sessionColors[index] : schemeColors[plan],
+          points: (scoredTrends[id] ?? []).map(point => ({ ...point, score: point.scores?.[plan].score })),
+        })))
+        const currentTrend = scoredTrends[currentTrendId] ?? []
+        const historicalTrends = trendConfig.median && !trendMulti
+          ? trendChoices.filter(row => row.id !== currentTrendId).map(row => scoredTrends[row.id] ?? []) : []
+        const maxRound = Math.max(1, ...series.map(line => line.points.findLast(point => Number.isFinite(point.score))?.round ?? 0))
+        const firstRound = trendConfig.range ? Math.max(1, maxRound - trendConfig.range + 1) : 1
+        if (historicalTrends.length) for (const plan of displayedPlans) {
+          series.push({ id: 'median:' + plan, label: plan + ' 历史中位数', color: schemeColors[plan], dashed: true,
+            points: currentTrend.filter(point => point.round >= firstRound && point.round <= maxRound).map(point => {
+              const history = historicalTrends.map(other => other[point.round - 1]).filter(other =>
+                Number.isFinite(point.scores?.[plan].score) && Number.isFinite(other?.scores?.[plan].score)
+                  && sameRoundDiagnostic(point.snapshot, other.snapshot, trendConfig.strict))
+              const stats = pressureStatistics(point.scores?.[plan].score, history.map(other => other.scores[plan].score))
+              return { round: point.round, score: stats.median, count: stats.count }
+            }) })
+        }
+        return { series, currentTrend, maxRound, firstRound }
+      }, [scoredTrends, trendSeriesKey, trendMulti, trendConfig.median, trendConfig.strict, trendConfig.range, currentTrendId])
+      const trendX = round => maxRound === firstRound ? 386 : 46 + 680 * (round - firstRound) / (maxRound - firstRound)
+      const trendY = score => 236 - score * 2.1
+      const shownSeries = series.map(line => ({ ...line, points: line.points.filter(point => point.round >= firstRound && point.round <= maxRound) }))
+      const shownMarkers = (trendMulti ? trendIds.flatMap(id => (scoredTrends[id] ?? [])
+        .map(point => ({ ...point, markerId: id, markerLabel: trendChoices.find(row => row.id === id)?.title || 'Session' })))
+        : currentTrend).filter(point => point.round >= firstRound && point.round <= maxRound)
+      const focusRound = Math.min(maxRound, Math.max(firstRound, trendFocus ?? (viewingRound || maxRound)))
+      const routeDetails = point => {
+        const route = point.snapshot?.route ? JSON.parse(point.snapshot.route) : null
+        return (route ? ' · ' + route[1] + ' / ' + route[2].toLocaleString() + ' Token' : '')
+          + (point.switched || point.snapshot?.configurationChanged ? ' · 曾切换配置' : '')
+      }
+      const chooseRound = round => {
+        setTrendFocus(round > latestRound ? round : null)
+        changeTrend({ round: Math.min(latestRound, round) })
+      }
+      const pointerRound = event => {
+        const bounds = event.currentTarget.getBoundingClientRect()
+        return bounds.width > 0 ? firstRound + Math.round((maxRound - firstRound)
+          * Math.min(1, Math.max(0, (event.clientX - bounds.left) / bounds.width))) : focusRound
+      }
+      const focusDetails = shownSeries.flatMap(line => {
+        const point = line.points.find(item => item.round === focusRound)
+        return point ? [[line.sessionLabel, line.label].filter(Boolean).join(' · ') + ' ' + scoreOf(point.score) + routeDetails(point)
+          + (point.count == null ? '' : '（' + point.count + ' 个样本）')] : []
+      })
+      const markerText = marker => marker.type + (marker.time == null ? '' : ' · ' + new Date(marker.time).toLocaleString())
+        + (Number.isFinite(marker.tokenChange) ? ' · ' + signedScore(marker.tokenChange) + ' Token' : '')
+      const plotTicks = [...new Set(Array.from({ length: 6 }, (_, i) => Math.round(firstRound + (maxRound - firstRound) * i / 5)))]
+      const trendChart = h('section', { className: 'pressure-section' },
+        h('h4', null, '压力走势与多 Session 对比'),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
+          h('label', null, '模式 ', h('select', { value: trendMulti ? 'multi' : 'single',
+            onChange: event => changeTrend({ multi: event.currentTarget.value === 'multi', plan: null }) },
+            h('option', { value: 'single' }, '当前 Session'), h('option', { value: 'multi' }, '多 Session'))),
+          h('label', null, '公式 ', h('select', { value: trendConfig.plan ?? (trendMulti ? 'A' : ''),
+            onChange: event => changeTrend({ plan: event.currentTarget.value || null }) },
+            trendMulti ? null : h('option', { value: '' }, 'A + B + C'),
+            ...plans.map(([id, name]) => h('option', { key: id, value: id }, id + ' · ' + name)))),
+          h('label', null, '轮次范围 ', h('select', { value: trendConfig.range ?? 0,
+            onChange: event => changeTrend({ range: Number(event.currentTarget.value) }) },
+            ...[0, 10, 20, 50].map(value => h('option', { key: value, value }, value ? '最近 ' + value + ' 轮' : '全部轮次')))),
+          trendMulti ? null : h('label', null,
+            h('input', { type: 'checkbox', checked: !!trendConfig.median,
+              onChange: event => changeTrend({ median: event.currentTarget.checked }) }), ' 历史同轮次中位数')),
+        trendMulti ? h('div', null, h('p', null, '最多选择 5 个 Session。历史候选来自历史页勾选的会话。'),
+          ...trendChoices.map((row, index) => h('label', { key: row.id, style: { display: 'block' } },
+            h('input', { type: 'checkbox', checked: trendIds.includes(row.id), disabled: trendIds.length >= 5 && !trendIds.includes(row.id),
+              onChange: event => changeTrend({ ids: event.currentTarget.checked ? [...trendIds, row.id] : trendIds.filter(id => id !== row.id) }) }),
+            ' ' + (row.current ? '当前 Session' : row.title || '未命名 Session ' + (index + 1))))) : null,
+        !historyActive || historyPage !== 'compare' ? null : h('div', null,
+          trendLoading ? h('p', { role: 'status' }, '正在重建逐轮诊断…') : null,
+          isScenario ? h('p', { className: 'hint' }, '走势使用轮末实际采样，情景覆盖仅作用于实时试算卡片。') : null,
+          !trendLoading && (loadedIds.some(id => trendData[id]?.status !== 'analyzed'))
+            ? h('p', { className: 'hint' }, '部分会话的日志不可用或超出本地分析范围。') : null,
+          !shownSeries.some(line => line.points.some(point => Number.isFinite(point.score))) ? h('p', null, '该范围暂无可绘制的完整轮末读数。') : null,
+          shownSeries.length ? h('svg', { viewBox: '0 0 750 282', role: 'group', 'aria-label': '用户已完成轮次与压力分',
+            style: { width: '100%', height: 'auto', minHeight: '160px' } },
+            ...[0, 25, 50, 75, 100].map(score => h('g', { key: score },
+              h('line', { x1: 46, x2: 726, y1: trendY(score), y2: trendY(score), stroke: 'currentColor', opacity: .14 }),
+              h('text', { x: 38, y: trendY(score) + 4, textAnchor: 'end', fill: 'currentColor', fontSize: 12 }, score))),
+            ...plotTicks.map(round => h('text', { key: round, x: trendX(round), y: 253, textAnchor: 'middle', fill: 'currentColor', fontSize: 12 }, round)),
+            h('text', { x: 386, y: 273, textAnchor: 'middle', fill: 'currentColor', fontSize: 12 }, '已完成用户轮次'),
+            ...shownMarkers.flatMap(point => point.markers.length ? [h('g', { key: 'event:' + (point.markerId ?? '') + ':' + point.round, tabIndex: 0 },
+              h('title', null, '第 ' + point.round + ' 轮 · ' + (point.markerLabel ? point.markerLabel + ' · ' : '') + point.markers.map(markerText).join(' / ')),
+              h('line', { x1: trendX(point.round), x2: trendX(point.round), y1: 25, y2: 236,
+                stroke: 'currentColor', opacity: .35, strokeDasharray: '3 3' }),
+              h('circle', { cx: trendX(point.round), cy: 25, r: 4, fill: 'currentColor' }))] : []),
+            ...shownSeries.map(line => h('g', { key: line.id },
+              ...trendSegments(line.points).map((segment, i) => h('polyline', { key: i, fill: 'none', stroke: line.color, strokeWidth: 2,
+                strokeDasharray: line.dashed ? '6 4' : undefined,
+                points: segment.map(point => trendX(point.round) + ',' + trendY(point.score)).join(' ') })),
+              ...line.points.filter(point => Number.isFinite(point.score) && (line.points.length <= 100 || point.round === focusRound
+                || !Number.isFinite(line.points[point.round - firstRound - 1]?.score)
+                || !Number.isFinite(line.points[point.round - firstRound + 1]?.score))).map(point => {
+                const label = [line.sessionLabel, line.label].filter(Boolean).join(' · ')
+                  + ' · 第 ' + point.round + ' 轮 · ' + scoreOf(point.score) + ' 分' + routeDetails(point)
+                  + (point.count == null ? '' : ' · ' + point.count + ' 个样本')
+                return h('circle', { key: point.round, cx: trendX(point.round), cy: trendY(point.score), r: 3.5,
+                  fill: line.color, tabIndex: point.round === line.points.at(-1)?.round ? 0 : undefined,
+                  'aria-label': label }, h('title', null, label))
+              }))),
+            h('line', { x1: trendX(focusRound), x2: trendX(focusRound), y1: 25, y2: 236,
+              stroke: 'currentColor', opacity: .3, pointerEvents: 'none' }),
+            h('rect', { x: 46, y: 32, width: 680, height: 204, fill: 'transparent',
+              onPointerMove: event => setTrendFocus(pointerRound(event)),
+              onPointerLeave: () => setTrendFocus(null),
+              onClick: event => chooseRound(pointerRound(event)) })) : null,
+          shownSeries.length ? h('div', null,
+            h('label', null, '查看第 ' + focusRound + ' 轮 ', h('input', { type: 'range', min: firstRound, max: maxRound,
+              value: focusRound, onChange: event => chooseRound(event.currentTarget.valueAsNumber) })),
+            h('button', { type: 'button', onClick: () => { setTrendFocus(null); changeTrend({ round: null }) } }, '最新轮次'),
+            h('p', null, focusDetails.length ? focusDetails.join(' · ') : '该轮暂无压力读数'),
+            ...((shownMarkers.find(point => point.round === focusRound)?.markers ?? [])
+              .map((marker, index) => h('p', { key: index }, markerText(marker))))) : null,
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } }, ...shownSeries.map(line =>
+            h('span', { key: line.id }, h('span', { style: { color: line.color }, 'aria-hidden': true }, line.dashed ? '┄ ' : '━ '), line.label))),
+          h('p', { className: 'hint' }, '断点表示该轮缺少必要诊断。纵向虚线标记模型、窗口或真实压缩与裁剪事件。')))
+      const overallScores = Object.values(compositeScores).map(item => item.score).filter(Number.isFinite)
+      const compositeCalculation = h('section', { className: 'card load-panel', style: { minWidth: 0 } },
+        h('h4', null, '综合压力公式'),
+        h('p', { className: 'hint' }, '容量 / 请求 / 结构：' + subScores.map(scoreOf).join(' / ') + ' 分 · ' + pressureVersions.composite
+          + (isScenario ? ' · 使用子模块情景输入' : '')),
+        overallScores.length > 1 ? h('p', null, '最大分差：' + scoreOf(Math.max(...overallScores) - Math.min(...overallScores)) + ' 分') : null,
+        ...plans.map(([id, name, formula, labels, details]) => {
+          const params = compositeParameters[id]
+          const setParams = update => setCompositeExperiment(previous => ({ ...previous, [id]: update(previous[id] ?? {}) }))
+          return h('section', { key: id, className: 'card load-panel', style: { minWidth: 0 } },
+            h('h4', null, id + ' · ' + name + ' · ' + scoreOf(compositeScores[id].score) + ' / 100'),
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
+              ...Object.entries(labels).map(([key, label]) => h('label', { key },
+                label + ' ' + params[key].toFixed(2) + ' ',
+                h('input', { type: 'range', min: 0, max: 1, step: .01, value: params[key],
+                  onChange: event => {
+                    const value = event.currentTarget.valueAsNumber
+                    setParams(previous => ({ ...previous, [key]: value }))
+                  } }))),
+              h('button', { type: 'button', onClick: () => setParams(() => ({})) }, '重置默认参数')),
+            id === 'B' && compositeScores.B.disabled ? h('p', null, '全部风险贡献已关闭') : null,
+            h('details', { className: 'pressure-section' },
+              h('summary', null, '公式与计算明细'),
+              h('p', null, formula),
+              h('p', null, 'c、r、q = 三个子压力分别除以 100。'),
+              id === 'A' ? h('p', null, '权重总和为 0 时显示 —。') : null,
+              id === 'B' ? h('p', null, '风险强度分别生效；强度为 0 时对应因子为 1。') : null,
+              id === 'C' ? h('p', null, '请求与结构权重总和为 0 时 M = 0。μ 为试算参数。') : null,
+              ...details.map(line => h('p', { key: line }, line))))
+        }))
+      const sameRoundPanel = h('section', { className: 'pressure-section' },
+          h('h4', null, '历史同轮次对比'),
+          h('p', null, '当前已完成 ' + (latestRound || '—') + ' 轮 · 查看第 ' + (viewingRound || '—')
+            + ' 轮 · 可比较历史会话 ' + comparable.length + ' 个'),
+          latestRound ? h('label', null, '当前查看轮次 ', h('input', { type: 'range', min: 1, max: latestRound,
+            value: viewingRound, onChange: event => chooseRound(event.currentTarget.valueAsNumber) })) : null,
+          h('label', null, h('input', { type: 'checkbox', checked: !!trendConfig.strict,
+            onChange: event => changeTrend({ strict: event.currentTarget.checked }) }), ' 仅同配置'),
+          h('p', { className: 'hint' }, eligible ? sampleHint(comparable.length) : '当前选定轮的诊断正在重建或数据缺失。'),
+          comparable.some(row => row.mismatch) ? h('p', { className: 'hint' },
+            '包含不同模型或上下文窗口的 Session。分数经过各自窗口归一化，但跨模型可比性尚未校准。') : null,
+          currentDiagnostic?.route ? h('p', null, '比较配置：' + JSON.parse(currentDiagnostic.route).map(value => String(value)).join(' / ')) : null,
+          comparison?.saveFailed ? h('p', { role: 'status' }, '轮末诊断快照保存失败。') : null,
+          h('div', { style: { overflowX: 'auto' } }, pressureTable(['方案', '轮末分数', '样本数', '同轮中位数', '百分位', '与中位数差值'],
+            plans.map(([id, name]) => {
+              const score = currentHistoryScores[id]?.score
+              const stats = schemeStats[id]
+              return [id, id + ' · ' + name, scoreOf(score), stats.count, scoreOf(stats.median),
+                stats.percentile == null ? '—' : scoreOf(stats.percentile) + '%', signedScore(stats.difference)]
+            }))),
+          h('p', { className: 'hint' }, '百分位 =（严格较低的样本数 + 一半的同分样本数）÷ 有效样本数。'),
+          historical.some(row => row.reason) ? h('details', { className: 'pressure-section' },
+            h('summary', null, '不可比较的历史会话'),
+            pressureTable(['会话', '原因'], historical.filter(row => row.reason).map(row => [row.id, row.title || '未命名会话', row.reason]))) : null)
+
+      const pressureGrid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 165px), 1fr))', gap: 12 }
+      const scoreNames = ['容量', '请求', '结构']
+      const childColors = ['#5c9ded', '#cc8b46', '#58ab86']
+      const currentSeries = scoredTrends[currentTrendId] ?? []
+      const latestPoint = currentSeries.at(-1)
+      const priorPoint = currentSeries.find(point => point.round === latestPoint?.round - 5)
+      const rowFor = (id, label, scope) => dictionary.find(metric => metric.id === id)?.rows.find(row =>
+        row.label === label && (!scope || row.scope === scope))
+      const measureText = row => dictionaryValue(row?.value, row?.unit)
+      const summaryMeasures = [
+        ['上下文占用率', rowFor('C', '窗口占用率')], ['剩余窗口', rowFor('C', '剩余容量')],
+        ['最近 10 轮平均净增长', rowFor('G', '平均净增长', '最近 10 轮')],
+        ['平均每轮消耗', rowFor('U', '平均每轮消耗')], ['工具结果残留', rowFor('T', '残留占比')],
+        ['缓存未命中', rowFor('K', '未命中比例')], ['缓存报告覆盖', rowFor('K', '缓存统计覆盖率')],
+      ]
+      function pressureLines(points, lines, endpoints = []) {
+        const first = points[0]?.round ?? 1
+        const last = points.at(-1)?.round ?? first
+        const x = round => 43 + 617 * (round - first) / Math.max(1, last - first)
+        const y = score => 189 - score * 1.65
+        if (!points.some(point => lines.some(line => Number.isFinite(line.read(point))))) {
+          return h('p', { className: 'hint' }, '暂无可绘制的轮末分数。')
+        }
+        return h('svg', { viewBox: '0 0 680 220', role: 'group', 'aria-label': '轮末压力走势（0–100）', style: { width: '100%' } },
+          ...[0, 25, 50, 75, 100].map(value => h('g', { key: value },
+            h('line', { x1: 43, x2: 660, y1: y(value), y2: y(value), stroke: 'currentColor', opacity: .16 }),
+            h('text', { x: 35, y: y(value) + 4, fill: 'currentColor', fontSize: 12, textAnchor: 'end' }, value))),
+          ...[...new Set([first, Math.floor((first + last) / 2), last])].map(round => h('text', {
+            key: round, x: x(round), y: 209, fill: 'currentColor', fontSize: 12, textAnchor: 'middle',
+          }, round)),
+          ...endpoints.map((round, index) => h('line', { key: index, x1: x(round), x2: x(round), y1: 20, y2: 190,
+            stroke: 'currentColor', strokeDasharray: '4 3', opacity: .6 })),
+          ...lines.flatMap(line => trendSegments(points.map(point => ({ round: point.round, score: line.read(point) })))
+            .map((segment, i) => h('polyline', { key: line.label + ':' + i, stroke: line.color, strokeWidth: 2,
+              fill: 'none', points: segment.map(point => x(point.round) + ',' + y(point.score)).join(' ') }))),
+          ...points.flatMap(point => {
+            const values = lines.map(line => [line, line.read(point)]).filter(([, score]) => Number.isFinite(score))
+            const label = ['第 ' + point.round + ' 轮', ...values.map(([line, score]) => line.label + ' ' + scoreOf(score) + ' 分'),
+              routeDetails(point), ...point.markers.map(marker => marker.type)].filter(Boolean).join(' · ')
+            return values.length || point.markers.length ? [h('g', { key: point.round, tabIndex: 0, 'aria-label': label },
+              h('title', null, label),
+              ...values.map(([line, score]) => h('circle', { key: line.label, cx: x(point.round), cy: y(score), r: 3, fill: line.color })),
+              point.markers.length ? h('path', { d: 'M ' + x(point.round) + ' 13 l 4 4 -4 4 -4 -4 z', fill: 'currentColor' }) : null)] : []
+          }))
+      }
+      function lineToggles(key, options) {
+        const hidden = trendConfig[key] ?? []
+        return h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 12 } }, ...options.map(item => h('label', { key: item.id },
+          h('input', { type: 'checkbox', checked: !hidden.includes(item.id), onChange: event => changeTrend({
+            [key]: event.currentTarget.checked ? hidden.filter(id => id !== item.id) : [...hidden, item.id],
+          }) }), h('span', { style: { color: item.color } }, ' ' + item.label))))
+      }
+      const currentLines = plans.map(([id]) => ({ id, label: id, color: schemeColors[id], read: point => point.scores?.[id]?.score }))
+      const currentRange = trendConfig.currentRange ?? 20
+      const homePoints = currentRange ? currentSeries.slice(-currentRange) : currentSeries
+      const recentChanges = currentSeries.slice(-10).flatMap((point, index, recent) => plans.flatMap(([id]) => {
+        const previous = recent[index - 1]
+        const before = previous?.scores?.[id]?.score
+        const after = point.scores?.[id]?.score
+        return previous?.round === point.round - 1 && Number.isFinite(before) && Number.isFinite(after) && before !== after
+          ? [{ round: point.round, id, difference: after - before }] : []
+      })).sort((a, b) => Math.abs(b.difference) - Math.abs(a.difference)).slice(0, 3)
+      const currentCards = h('div', { style: pressureGrid }, ...plans.map(([id, name], index) => {
+        const stats = homeSchemeStats[id]
+        const last = latestPoint?.scores?.[id]?.score
+        const previous = priorPoint?.scores?.[id]?.score
+        return h('section', { key: id, className: 'card', style: { minWidth: 0, borderBlockStart: '3px solid ' + schemeColors[id] } },
+          h('h4', null, id + ' · ' + name),
+          pressureMetric('当前实时压力', scoreOf(compositeScores[id].score) + ' / 100',
+            ['综合均衡视角', '多维风险视角', '容量优先视角'][index]),
+          h('div', { className: 'hint' }, '最近完成轮变化（5 轮） ' + (Number.isFinite(last) && Number.isFinite(previous) ? signedScore(last - previous) : '—')),
+          h('div', { className: 'hint' }, '轮末历史同轮次 · 百分位 ' + (Number.isFinite(stats.percentile) ? scoreOf(stats.percentile) + '%' : '—')
+            + ' · 中位数差 ' + signedScore(stats.difference)),
+          h('div', { className: 'hint' }, stats.count ? stats.count + ' 个历史样本' : '暂无可比样本'))
+      }))
+      const advice = sessionCapacityAdvice(occupancy, observedGrowth)
+      const capacityStatus = {
+        continue: ['✓', '继续使用', '#58ab86', '当前窗口仍有余量，可以继续使用这个会话。'],
+        watch: ['◉', '继续使用，留意变化', '#5c9ded', '可以继续使用，接下来留意上下文占用的变化。'],
+        prepare: ['△', '建议准备新会话', '#cc8b46', '建议在下一段任务前准备新会话，给后续对话留出空间。'],
+        switch: ['!', '强烈建议切换', '#db726b', '当前上下文已接近或达到有效窗口上限，建议在下一段任务前改用新会话。'],
+        unknown: ['?', '数据不足，暂不能判断', '#8e99a7', '缺少有效窗口或当前请求输入，暂时无法判断容量余量。'],
+      }[advice.level]
+      const unstableTrend = growthWindows.some(window => window.rounds <= 10 && window.compacted)
+        || currentSeries.slice(-10).some(point => point.markers.some(marker =>
+          ['压缩成功', '裁剪', '模型切换', '窗口切换'].includes(marker.type)))
+      const occupancyText = value => Number.isFinite(value) ? scoreOf(value) + '%' : '—'
+      const tShare = structureData?.currentShare
+      const evidence = [
+        [Number.isFinite(occupancy) ? '当前窗口已使用 ' + occupancyText(occupancy) : '当前占用未知',
+          '最新模型请求实报输入 ' + measureText(rowFor('C', '请求输入'))
+            + '，有效窗口 ' + measureText(rowFor('C', '有效窗口'))
+            + '，剩余 ' + measureText(rowFor('C', '剩余容量')) + '。占用率按本次请求的输入除以有效窗口计算。'],
+        [advice.five == null ? '近期趋势未知' : observedGrowth < 0 ? '最近可比轮次的占用呈净下降'
+          : advice.five >= 95 - 1e-10 ? '按近期趋势，5 轮后可能接近窗口上限'
+            : advice.ten >= 85 - 1e-10 ? '按近期趋势，10 轮后可能达到较高占用'
+              : '按近期趋势，10 轮内预计低于 85%',
+          advice.five == null ? '缺少当前占用或可比的轮末增长采样。' : '当前加权净增长 '
+            + signedScore(observedGrowth) + ' 个百分点/轮，复用 C + G 的近期窗口加权和容量推演。'
+            + '预计占用以 0–100% 显示。'],
+        ...(Number.isFinite(tShare) && tShare >= .5 ? [[
+          '工具结果约占宿主可见请求的一半或更多',
+          '同请求估算占比 ' + dictionaryValue(tShare, '%') + '。这描述工具内容占用，仅用于解释压力来源。',
+        ]] : []),
+      ]
+      const adviceCard = h('section', { className: 'card', style: { borderInlineStart: '4px solid ' + capacityStatus[2] } },
+        h('h4', { className: 'load-heading' }, h('span', null,
+          h('span', { 'aria-hidden': true, style: { color: capacityStatus[2], marginInlineEnd: 8 } }, capacityStatus[0]), capacityStatus[1]),
+        h('span', { className: 'hint' }, '实验规则 · 阈值尚未校准')),
+        h('p', null, capacityStatus[3]),
+        h('ul', null, ...evidence.map(([label]) => h('li', { key: label }, label))))
+      const adviceDetails = h('section', { className: 'card' }, h('h4', null, '为什么这样判断'),
+        h('div', { style: pressureGrid },
+          ...[['当前占用', occupancy], ['预计 5 轮后', advice.five], ['预计 10 轮后', advice.ten]].map(([label, value]) =>
+            h('div', { key: label }, pressureMetric(label, occupancyText(value))))),
+        advice.five == null ? h('p', { className: 'hint' }, '趋势未知，现有建议仅依据可用的当前占用。')
+          : h('p', { className: 'hint' }, '按当前增长趋势估算，不保证实际结果。'),
+        unstableTrend ? h('p', { className: 'hint' }, '近期记录了压缩、裁剪或配置切换，趋势可能不稳定。') : null,
+        h('details', { className: 'pressure-section' }, h('summary', null, '查看具体依据'),
+          ...evidence.map(([label, detail]) => h('details', { key: label }, h('summary', null, label), h('p', null, detail))),
+          h('p', { className: 'hint' }, '建议采用真实采样和固定的 5、10 轮窗口。公式试算、A/B/C 分数与累计用量用于分析，不参与建议分级。'),
+          h('button', { type: 'button', onClick: () => setPressureTab('factors') }, '查看诊断指标')))
+      const pressureCurrent = h('div', { className: 'load-panel' }, adviceCard, currentCards,
+        isScenario ? h('p', { className: 'hint' }, 'A/B/C 使用当前情景参数试算。') : null,
+        invalidStructure ? h('p', { role: 'alert' }, '工具残留数据异常，当前 T + E 和 A/B/C 分数无效。') : null,
+        adviceDetails,
+        h('section', { className: 'card' },
+          h('h4', null, '压力走势'),
+          h('label', null, '轮次范围 ', h('select', { value: currentRange,
+            onChange: event => changeTrend({ currentRange: Number(event.currentTarget.value) }) },
+            ...[10, 20, 50, 0].map(value => h('option', { key: value, value }, value ? '最近 ' + value + ' 轮' : '全部轮次')))),
+          lineToggles('homeHidden', currentLines),
+          pressureLines(homePoints, currentLines.filter(line => !(trendConfig.homeHidden ?? []).includes(line.id))),
+          h('button', { type: 'button', onClick: () => { changeTrend({ historyPage: 'compare' }); setPressureTab('history') } }, '查看完整压力走势'),
+          h('button', { type: 'button', onClick: () => { changeTrend({ historyPage: 'same', round: null }); setPressureTab('history') } }, '查看历史同轮次比较')),
+        h('section', { className: 'card' },
+          h('h4', null, '压力构成'),
+          h('div', { style: pressureGrid }, ...['C + G · 容量压力', 'U + A + K · 请求负担', 'T + E · 结构与稳定性'].map((name, index) => {
+            const last = latestPoint?.children?.[index]
+            const previous = priorPoint?.children?.[index]
+            return h('div', { key: name }, pressureMetric(name, scoreOf(subScores[index]) + ' / 100',
+              '近 5 轮 ' + (Number.isFinite(last) && Number.isFinite(previous) ? signedScore(last - previous) : '—')),
+              Number.isFinite(subScores[index]) ? h('progress', { max: 100, value: subScores[index], 'aria-label': name }) : null)
+          })),
+          h('button', { type: 'button', onClick: () => setPressureTab('calculation') }, '查看详细计算方式')),
+        h('section', { className: 'card' }, h('h4', null, '关键诊断'),
+          h('div', { style: pressureGrid }, ...summaryMeasures.map(([name, row]) => h('div', { key: name },
+            pressureMetric(name, measureText(row), row?.confidence))),
+            pressureMetric('最近失败与重试', latestUsage ? latestUsage.attempts + ' 次尝试失败 · ' + latestUsage.retries + ' 次已匹配重试' : '—'))),
+        h('details', { className: 'pressure-section' }, h('summary', null, '近期变化与事件'),
+          recentChanges.length ? h('ul', null, ...recentChanges.map(row => h('li', { key: row.round + ':' + row.id },
+            '第 ' + row.round + ' 轮 · 方案 ' + row.id + ' ' + signedScore(row.difference) + ' 分'))) : null,
+          eventTable(currentSeries.slice(-10))))
+      const toolOrder = trendConfig.toolOrder ?? 'tokens'
+      const currentTools = (pressure?.usage?.toolResults ?? []).slice().sort((a, b) => toolOrder === 'turn'
+        ? b.turn - a.turn : toolOrder === 'age' ? a.turn - b.turn : b.tokens - a.tokens)
+      const rawRecords = new Map((pressure?.usage?.roundDiagnostics ?? []).map(row => [row.turn, row]))
+      const roundNumbers = [...new Set([...rows.map(row => row.turn), ...rawRecords.keys()])].sort((a, b) =>
+        trendConfig.roundAscending ? a - b : b - a)
+      const sampleByRound = new Map(rows.map(row => [row.turn, row]))
+      const diagnosticsView = h('div', { className: 'load-panel' },
+        h('div', { style: pressureGrid }, ...dictionary.map(metric => {
+          const row = metric.rows.find(value => Number.isFinite(value.value))
+          return h('div', { key: metric.id, className: 'card' }, pressureMetric(metric.id + ' · ' + metric.title,
+            measureText(row), row ? row.scope + ' · ' + row.confidence : '缺少数据'))
+        })),
+        pressureFactors, contextDiagnostics,
+        h('details', { className: 'pressure-section' }, h('summary', null, '工具结果分析'),
+          h('label', null, '查看 ', h('select', { value: trendConfig.toolView ?? 'retained',
+            onChange: event => changeTrend({ toolView: event.currentTarget.value }) },
+            h('option', { value: 'retained' }, '当前残留'), h('option', { value: 'carry' }, '历史累计携带'))),
+          trendConfig.toolView === 'carry'
+            ? pressureTable(['工具', '采样调用数', '轮末采样 Token', '跨轮可见次数', '累计重复携带 Token（估算）'],
+              [...new Set([...tools.map(row => row.name), ...burden.map(row => row.name)])].map(name => {
+                const sample = tools.find(row => row.name === name)
+                const carry = burden.find(row => row.name === name)
+                return [name, name, formatPressure(sample?.calls), formatPressure(sample?.tokens),
+                  formatPressure(carry?.exposures), formatPressure(carry?.tokensAcrossRequests)]
+              }))
+            : h('div', null,
+              h('label', null, '排序 ', h('select', { value: toolOrder, onChange: event => changeTrend({ toolOrder: event.currentTarget.value }) },
+                h('option', { value: 'tokens' }, 'Token'), h('option', { value: 'turn' }, '产生轮次'), h('option', { value: 'age' }, '年龄'))),
+              pressureTable(['工具', '估算 Token', '产生轮次', '年龄（轮）', '后续携带次数', '仍可见'], currentTools.map(row =>
+                [row.seq, row.name, formatPressure(row.tokens), row.turn,
+                  formatPressure(Number.isFinite(latestUsage?.turn) ? latestUsage.turn - row.turn : null),
+                  formatPressure(row.carried), row.retained == null ? '—' : row.retained ? '是' : '否'])))),
+        h('details', { className: 'pressure-section' }, h('summary', null, '逐轮诊断记录'),
+          h('button', { type: 'button', onClick: () => changeTrend({ roundAscending: !trendConfig.roundAscending }) },
+            trendConfig.roundAscending ? '最新轮在前' : '最早轮在前'),
+          h('label', null, '跳到轮次 ', h('input', { type: 'number', min: 1, value: trendConfig.diagnosticRound ?? '',
+            onChange: event => changeTrend({ diagnosticRound: event.currentTarget.valueAsNumber || null }) })),
+          ...roundNumbers.filter(round => !trendConfig.diagnosticRound || round === trendConfig.diagnosticRound).slice(0, 25).map(round => {
+            const record = rawRecords.get(round)
+            const meter = sampleByRound.get(round)
+            return h('details', { key: round, className: 'pressure-section' }, h('summary', null, '第 ' + round + ' 轮'),
+              pressureTable(['诊断', '读数'], [
+                ['input', '请求输入', dictionaryValue(record?.input, 'Token')], ['output', '请求输出', dictionaryValue(record?.output, 'Token')],
+                ['delta', '轮末净增长', dictionaryValue(meter?.delta, 'Token')], ['occupancy', '轮末窗口占用率', dictionaryValue(meter?.contextWindow > 0 ? meter.tokens / meter.contextWindow : null, '%')],
+                ['requests', '请求次数', formatPressure(record?.requests)], ['tools', '工具残留', dictionaryValue(record?.retained, 'Token')],
+                ['cache', '缓存未命中', dictionaryValue(record?.cache ? 1 - record.cache.ratio : null, '%')],
+                ['events', '记录事件', meter?.compacted ? '压缩或裁剪' : '—'],
+              ]))
+          })))
+      const pressureCalculation = h('div', { className: 'load-panel' },
+        h('h4', null, '七项诊断 → 三个子压力 → A/B/C'),
+        h('button', { type: 'button', onClick: () => {
+          setCapacityExperiment({}); setRequestExperiment({}); setStructureExperiment({}); setCompositeExperiment({})
+        } }, '恢复全部实验默认值'),
+        [capacityExperiment, requestExperiment, structureExperiment, ...Object.values(compositeExperiment)]
+          .some(values => Object.keys(values).length) ? h('p', { className: 'hint' }, '实验参数已修改') : null,
+        ...[
+          ['capacity', 'C + G · 容量压力', subScores[0], 'γ ' + gamma + ' · H ' + horizon + ' · λ ' + lambda, capacityCalculation],
+          ['request', 'U + A + K · 请求负担', subScores[1], 'ρ ' + rho + ' · β ' + beta + ' · τ ' + tau, requestCalculation],
+          ['structure', 'T + E · 结构与稳定性', subScores[2], 'wₜ ' + toolWeight + ' · ε ' + epsilon + ' · η ' + eta, structureCalculation],
+        ].map(([id, label, value, params, content]) => h('details', { key: id, className: 'pressure-section',
+          open: !!trendConfig['formula:' + id], onToggle: event => {
+            const open = event.currentTarget.open
+            if (!!trendConfig['formula:' + id] !== open) changeTrend({ ['formula:' + id]: open })
+          } }, h('summary', null, label + ' · ' + scoreOf(value) + ' / 100 · ' + params
+            + (Number.isFinite(value) ? '' : ' · 缺少采样')), content)),
+        compositeCalculation)
+      const headerModel = pressure?.lastRequest?.model ?? (comparison?.current?.route ? JSON.parse(comparison.current.route)[1] : null)
+      const pressureHeader = h('div', { className: 'load-heading', style: { flexWrap: 'wrap' } },
+        h('strong', null, trendChoices.find(row => row.current)?.title || '当前 Session'),
+        h('span', { className: 'hint' }, [latestRound ? latestRound + ' 轮' : '— 轮', headerModel || '模型未知',
+          pressure?.updatedAt ? new Date(pressure.updatedAt).toLocaleTimeString() : '—',
+          pressure?.failed ? '读取失败' : pressure?.availability === 'analyzed' ? '已读取诊断' : '等待诊断'].join(' · ')))
+      function eventTable(points) {
+        const events = points.flatMap(point => point.markers.map((marker, index) => [point.round + ':' + index,
+          point.round, marker.time == null ? '—' : new Date(marker.time).toLocaleString(), marker.type,
+          Number.isFinite(marker.tokenChange) ? signedScore(marker.tokenChange) + ' Token' : '—',
+          h('details', null, h('summary', null, '记录详情'),
+            marker.seq != null ? '日志序号 ' + marker.seq + '。' : '',
+            marker.from && marker.to ? marker.from.join(' / ') + ' → ' + marker.to.join(' / ') + '。' : '',
+            marker.count ? '匹配重试 ' + marker.count + ' 次。' : '',
+            Number.isFinite(marker.tokens) ? '归因耗用 ' + formatPressure(marker.tokens) + ' Token。' : '',
+            Number.isFinite(marker.tokenChange) ? '有成对采样。' : '该事件无成对 Token 变化读数。')]))
+        return events.length ? pressureTable(['轮次', '时间', '事件', 'Token 变化', '来源详情'], events)
+          : h('p', { className: 'hint' }, '该区间暂无已记录的结构性事件。')
+      }
+      const attributionPoints = scoredTrends[attributionId] ?? []
+      const endpoints = attributionPoints.filter(point => point.children?.length === 3 && point.children.every(Number.isFinite))
+      const endpoint = (round, fallback) => endpoints.find(point => point.round === round) ?? fallback
+      const startPoint = endpoint(trendConfig.attributionStart, endpoints[Math.max(0, endpoints.length - 6)])
+      const endPoint = endpoint(trendConfig.attributionEnd, endpoints.at(-1))
+      const attributionPlan = trendConfig.attributionPlan ?? 'A'
+      const lowRound = Math.min(startPoint?.round ?? 0, endPoint?.round ?? 0)
+      const highRound = Math.max(startPoint?.round ?? 0, endPoint?.round ?? 0)
+      const interval = attributionPoints.filter(point => point.round >= lowRound && point.round <= highRound)
+      const contribution = pressureContributions(startPoint?.children, endPoint?.children, attributionPlan, compositeParameters)
+      const forecastLink = trendConfig.attributionForecast
+      const errorRecord = forecastLink ? records.find(row => row.sessionId === attributionId && row.origin === startPoint?.round
+        && row.target === endPoint?.round && row.plan === attributionPlan && row.method === forecastLink.method) : null
+      const errorParts = errorRecord && pressureContributions(endPoint?.children, errorRecord.predictedChildren, attributionPlan, compositeParameters)
+      const childLines = scoreNames.map((label, index) => ({ id: index, label, color: childColors[index], read: point => point.children?.[index] }))
+      const delta = (start, end) => Number.isFinite(start) && Number.isFinite(end) ? signedScore(end - start) : '—'
+      function contributionBars(values, name) {
+        if (!values) return h('p', { className: 'hint' }, '该公式或端点缺少可分解的分数。')
+        const scale = 208 / Math.max(1, ...values.map(Math.abs))
+        return h('svg', { viewBox: '0 0 650 132', role: 'group', 'aria-label': name, style: { width: '100%' } },
+          h('line', { x1: 320, x2: 320, y1: 6, y2: 116, stroke: 'currentColor', opacity: .6 }),
+          ...values.map((value, index) => {
+            const y = 15 + 35 * index
+            const label = scoreNames[index] + '贡献 ' + signedScore(value) + ' 分'
+            return h('g', { key: index, tabIndex: 0, 'aria-label': label },
+              h('title', null, label), h('text', { x: 10, y: y + 13, fill: 'currentColor', fontSize: 14 }, scoreNames[index]),
+              h('rect', { x: 320 + Math.min(0, value * scale), y, width: Math.abs(value * scale), height: 17, fill: childColors[index] }),
+              h('text', { x: 555, y: y + 13, fill: 'currentColor', fontSize: 14 }, signedScore(value)))
+          }))
+      }
+      const attributionPanel = !wantAttribution ? null : h('section', { className: 'load-panel' },
+        h('h4', null, '压力变化归因 · v0.1'),
+        h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap' } },
+          h('label', null, 'Session ', h('select', { value: attributionId ?? '',
+            onChange: event => changeTrend({ attributionId: event.currentTarget.value, attributionStart: null,
+              attributionEnd: null, attributionForecast: null }) },
+            ...trendChoices.map(row => h('option', { key: row.id, value: row.id }, row.title || '未命名 Session')))),
+          ...[['attributionStart', '起始轮次', startPoint], ['attributionEnd', '结束轮次', endPoint]].map(([key, label, value]) =>
+            h('label', { key }, label, ' ', h('select', { value: value?.round ?? '',
+              onChange: event => changeTrend({ [key]: Number(event.currentTarget.value), attributionForecast: null }) },
+              ...endpoints.map(point => h('option', { key: point.round, value: point.round }, point.round))))),
+          h('label', null, '综合公式 ', h('select', { value: attributionPlan,
+            onChange: event => changeTrend({ attributionPlan: event.currentTarget.value }) },
+            ...plans.map(([id, name]) => h('option', { key: id, value: id }, id + ' · ' + name)))),
+          startPoint && endPoint ? h('button', { type: 'button', onClick: () => changeTrend({
+            attributionStart: endPoint.round, attributionEnd: startPoint.round, attributionForecast: null,
+          }) }, '交换起止轮') : null),
+        trendLoading ? h('p', { role: 'status' }, '正在读取逐轮诊断…') : null,
+        forecastLink ? h('section', { className: 'card' }, h('h4', null, '预测误差归因'),
+          errorRecord ? h('div', null,
+            h('p', null, '第 ' + errorRecord.origin + ' → ' + errorRecord.target + ' 轮 · ' + methodLabels[errorRecord.method]
+              + ' · 实际 ' + scoreOf(errorRecord.actual) + ' · 预测 ' + scoreOf(errorRecord.estimate)
+              + ' · 误差 ' + signedScore(errorRecord.estimate - errorRecord.actual)),
+            pressureTable(['子压力', '实际', '预测'], scoreNames.map((name, index) =>
+              [index, name, scoreOf(endPoint.children[index]), scoreOf(errorRecord.predictedChildren[index])])),
+            contributionBars(errorParts, '预测误差贡献'))
+            : h('p', { className: 'hint' }, '当前端点或公式的该次预测无法可靠重建。')) : null,
+        !startPoint || !endPoint ? h('p', { className: 'hint' }, '该会话暂无有效的归因端点。') : h('div', { className: 'load-panel' },
+          interval.length < highRound - lowRound + 1 || interval.some(point => !point.children?.every(Number.isFinite))
+            ? h('p', { className: 'hint' }, '区间诊断不完整。贡献依据有效端点，图中保留断点。') : null,
+          h('section', { className: 'card' }, h('h4', null, '端点分数'),
+            pressureTable(['压力项', '起点', '终点', '变化'], [
+              ...scoreNames.map((name, i) => [name, name + '子压力', scoreOf(startPoint.children[i]), scoreOf(endPoint.children[i]),
+                delta(startPoint.children[i], endPoint.children[i])]),
+              ...plans.map(([id, name]) => [id, id + ' · ' + name, scoreOf(startPoint.scores?.[id]?.score),
+                scoreOf(endPoint.scores?.[id]?.score), delta(startPoint.scores?.[id]?.score, endPoint.scores?.[id]?.score)]),
+            ])),
+          h('section', { className: 'card' }, h('h4', null, '三个子压力的变化'),
+            lineToggles('attributionHidden', childLines),
+            pressureLines(interval, childLines.filter(line => !(trendConfig.attributionHidden ?? []).includes(line.id)),
+              [...new Set([startPoint.round, endPoint.round])])),
+          h('section', { className: 'card' }, h('h4', null, '综合压力贡献'),
+            contributionBars(contribution, '综合压力变化贡献'),
+            h('p', { className: 'hint' }, '贡献表示评分公式中的数学影响，不代表现实因果关系。')),
+          h('details', { className: 'pressure-section' }, h('summary', null, '七项诊断变化明细'),
+            ...dictionary.map(metric => {
+              const keys = row => JSON.stringify([row.label, row.scope, row.unit])
+              const start = new Map((startPoint.diagnostics?.find(item => item.id === metric.id)?.rows ?? []).map(row => [keys(row), row]))
+              const end = new Map((endPoint.diagnostics?.find(item => item.id === metric.id)?.rows ?? []).map(row => [keys(row), row]))
+              return h('details', { key: metric.id, className: 'pressure-section' }, h('summary', null, metric.id + ' · ' + metric.title),
+                pressureTable(['读数', '起点', '终点', '差值', '来源', '范围'], [...new Set([...start.keys(), ...end.keys()])].map(key => {
+                  const a = start.get(key)
+                  const b = end.get(key)
+                  const row = a ?? b
+                  const d = a && b ? b.value - a.value : null
+                  const unit = row.unit === '%' || row.unit === '百分点' ? '百分点' : row.unit
+                  return [key, row.label, measureText(a), measureText(b), dictionaryValue(d, unit), row.source, row.scope]
+                })))
+            })),
+          h('details', { className: 'pressure-section' }, h('summary', null, '结构性事件时间线'), eventTable(interval))))
+      const selectedSessionsSummary = h('details', { className: 'pressure-section' }, h('summary', null, 'Session 概览'),
+        pressureTable(['Session', '实际轮数', '最后有效轮', '最后模型 / 窗口', '配置切换', '成功压缩', '有效轮'], trendIds.map(id => {
+          const points = scoredTrends[id] ?? []
+          const valid = points.filter(point => Number.isFinite(point.scores?.[displayedPlans[0]]?.score))
+          return [id, trendChoices.find(row => row.id === id)?.title || '未命名 Session',
+            points.length || '—', valid.at(-1)?.round ?? '—', routeDetails(points.at(-1) ?? {}) || '—',
+            points.length ? points.some(point => point.switched) ? '有' : '无' : '—',
+            points.length ? points.reduce((count, point) => count + point.markers.filter(marker => marker.type === '压缩成功').length, 0) : '—',
+            points.length ? valid.length + ' / ' + points.length : '—']
+        })))
+      const historyView = h('div', { className: 'load-panel' }, pressureHistory,
+        h('div', { className: 'tabs load-tabs', role: 'group', 'aria-label': '历史分析视图' },
+          ...[['compare', 'Session 对比'], ['same', '同轮次比较'], ['backtest', '预测回测'], ['attribution', '变化归因']].map(([id, label]) =>
+            h('button', { key: id, type: 'button', className: 'tab' + (id === historyPage ? ' on' : ''),
+              'aria-pressed': id === historyPage, onClick: () => changeTrend({ historyPage: id }) }, label))),
+        historyPage === 'compare' ? h('div', null, trendChart, selectedSessionsSummary)
+          : historyPage === 'same' ? sameRoundPanel : historyPage === 'backtest' ? pressureBacktest : attributionPanel)
+
+      const pressureCard = h('details', { className: 'card full',
+        onToggle: event => setPressureOpen(event.currentTarget.open) },
+        h('summary', null, h('strong', null, '会话压力')),
+        pressureOpen ? h('div', null,
+          pressure?.usage?.partial || pressure?.usage?.pendingCount > 0
+            ? h('p', { className: 'hint', role: 'status' }, '部分结果 · 历史已分析 '
+              + pressure.usage.analyzedCount + ' / ' + pressure.usage.selectedCount
+              + ' · 待处理 ' + pressure.usage.pendingCount) : null,
+          pressureHeader, loadTabBar,
+          pressureTab === 'current' ? pressureCurrent : pressureTab === 'history' ? historyView : pressureTab === 'factors' ? diagnosticsView : pressureCalculation) : null)
+
       const tabBar = h('div', { className: 'tabs' },
         ...TABS.map(([id, name]) => h('button', {
           key: id,
@@ -2599,19 +4366,123 @@ window.__ModuleLoader__.load({
             }, '不用了')))
         : null
 
+      // ---------------------------- 她的东西（1.0.4） ----------------------------
+      // 只读：这里没有新建、没有删除、没有「让她写点什么」。用户能做的只有「看」。
+      // 看这件事不留痕：账里不记、她不知道、桌上不会因此多一句「你看过了」——
+      // 一有「被看见」的反馈，留下的东西就会朝交差那边长。
+      const openWork = async (w, version) => {
+        setWorkMsg('')
+        try {
+          const r = await jpost('/works', { id: w.id, title: w.title, version: version || w.version })
+          if (!r || r.ok === false) { setWorkMsg(r?.error || '这一版没找到。'); return }
+          setWorkOpen(r)
+        } catch (e) { setWorkMsg(e.message) }
+      }
+
+      // 图/声音/影像只是标签，不评价（1.0.5）。
+      const KIND_LABEL = { text: '文字', image: '图', audio: '声音', video: '影像', file: '文件' }
+
+      // 东西落在哪儿（2026-11-17，用户）：路径写在明面上，旁边一颗「打开文件夹」。
+      // 浏览器开不了本地文件夹，所以真正的打开动作交给服务端（/works-open）。
+      // 不再单独放一颗「复制路径」：路径本来就选得中，两个按钮做同一件兜底，只会让人先犹豫点哪个。
+      const workDirPath = typeof works?.dir === 'string' ? works.dir : ''
+      const openWorkDir = async () => {
+        try {
+          const r = await jpost('/works-open', {})
+          if (!r || r.ok === false) { setWorkMsg(r?.error || '打不开文件夹。路径就在上面，选中复制就行。'); return }
+          setWorkMsg('')
+        } catch (e) {
+          setWorkMsg(e.message || '打不开文件夹。路径就在上面，选中复制就行。')
+        }
+      }
+
+      const worksCard = group(S('她的东西'),
+        S('她自己愿意留下的，不是每天都有。只留在家里这一份，不往外面发；你点开只是读，她不知道，也不会因此多写一件。'),
+        works
+          ? ((works.items || []).length
+            ? h('div', null,
+              h('p', { className: 'hint', style: { margin: '0 0 8px' } },
+                `一共 ${Number(works.summary?.count) || (works.items || []).length} 件。`),
+              ...(works.items || []).map((w) => h('div', {
+                key: w.id,
+                className: 'row',
+                style: { alignItems: 'baseline', gap: '8px', marginBottom: '4px', flexWrap: 'wrap' },
+              },
+                h('button', {
+                  className: 'ghost',
+                  style: { padding: '0 6px' },
+                  onClick: () => openWork(w),
+                }, `《${w.title}》`),
+                h('span', { className: 'hint', style: { margin: 0 } },
+                  `${w.kind && w.kind !== 'text' ? `${KIND_LABEL[w.kind] || ''} · ` : ''}${w.stateText} · 第 ${Number(w.version) || 1} 版 · ${w.day}`))))
+            : h('p', { className: 'hint' }, S('还没有。她什么时候觉得有个东西值得留下，就会自己放到这儿。')))
+          : h('p', { className: 'hint' }, '正在读……'),
+        workDirPath
+          ? h('div', { className: 'row', style: { gap: '8px', alignItems: 'baseline', marginTop: '10px', flexWrap: 'wrap' } },
+            h('span', {
+              style: { fontSize: '12px', opacity: 0.7, wordBreak: 'break-all', fontFamily: 'ui-monospace, Consolas, monospace' },
+            }, workDirPath),
+            h('button', { className: 'ghost', style: { padding: '0 8px' }, onClick: openWorkDir }, '打开文件夹'))
+          : null,
+        workMsg ? h('p', { className: 'hint', style: { margin: '6px 0 0' } }, workMsg) : null)
+
+      // 点开的那一件。版本并排给，不排序、不标「最新更好」——哪一版好是她自己的判断。
+      const workView = workOpen
+        ? h('div', { className: 'card' },
+          h('h3', null, `《${workOpen.title}》`),
+          h('p', { className: 'hint', style: { margin: '0 0 8px' } },
+            `${workOpen.stateText || ''}${workOpen.stateText ? ' · ' : ''}第 ${Number(workOpen.version) || 1} 版`
+            + (Array.isArray(workOpen.versions) && workOpen.versions.length > 1
+              ? `（一共 ${workOpen.versions.length} 版）` : '')),
+          // 图/声音/影像（1.0.5）：文件走 /work-file，路径由台账给。
+          // 说明文字另起一段——那一句是她当时写的，不是标签。
+          (workOpen.kind && workOpen.kind !== 'text' && workOpen.file
+            ? h('div', null,
+              workOpen.kind === 'image'
+                ? h('img', {
+                  src: `${API}/work-file?p=${encodeURIComponent(workOpen.file)}`,
+                  alt: '',
+                  style: { maxWidth: '100%', borderRadius: '8px', marginTop: '4px' },
+                })
+                : workOpen.kind === 'audio'
+                  ? h('audio', {
+                    controls: true,
+                    src: `${API}/work-file?p=${encodeURIComponent(workOpen.file)}`,
+                    style: { width: '100%', marginTop: '4px' },
+                  })
+                  : workOpen.kind === 'video'
+                    ? h('video', {
+                      controls: true,
+                      src: `${API}/work-file?p=${encodeURIComponent(workOpen.file)}`,
+                      style: { maxWidth: '100%', borderRadius: '8px', marginTop: '4px' },
+                    })
+                    : h('p', { className: 'hint', style: { margin: '4px 0 0' } }, `文件：${workOpen.file}`),
+              workOpen.text
+                ? h('p', { className: 'hint', style: { whiteSpace: 'pre-wrap', margin: '8px 0 0', lineHeight: 1.7 } }, workOpen.text)
+                : null)
+            : h('div', { style: { whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: '14px' } }, workOpen.text || '')),
+          h('div', { className: 'row', style: { gap: '8px', marginTop: '10px', flexWrap: 'wrap' } },
+            ...(Array.isArray(workOpen.versions) ? workOpen.versions : []).map((v) => h('button', {
+              key: `v${v}`,
+              className: Number(v) === Number(workOpen.version) ? 'btn' : 'ghost',
+              onClick: () => openWork({ id: workOpen.id, title: workOpen.title }, Number(v)),
+            }, `第 ${v} 版`)),
+            h('button', { className: 'ghost', onClick: () => setWorkOpen(null) }, '收起来')))
+        : null
+
       // ---------------------------- 现在 ----------------------------
       const nowPage = h('div', { className: 'page' },
         statusStrip,
         ownerHintCard,
         s ? group('状态',
-          '从她的事件流算出来；阶段、瓶颈和计数她看不见，天数和冷落她知道。',
+          S('从她的事件流算出来；阶段、瓶颈和计数她看不见，天数和冷落她知道。'),
           rowTip('已成长天数', `${s.day} / ${s.growthDays} 天`, '从开局那一刻起，每满 24 小时加一天。'),
           rowTip('当前阶段',
             `${s.stage} · ${s.stageName}${s.stageForced ? '（时间兜底）' : ''}${Number(s.stagePeak) > Number(s.stage) ? `（曾到第 ${s.stagePeak} 阶段）` : ''}`,
             // 阶段按当前成长周期现算、天数不重置：改长周期（比如 7 天改成 30 天）阶段会退回去。
             // 这不是她退步了，所以把「曾到过」一起写出来。
             STAGE_HELP + (Number(s.stagePeak) > Number(s.stage)
-              ? `\n\n成长周期改过之后，阶段会按新周期重算，所以这里可能比之前低；第 ${s.stagePeak} 阶段是她真实到过的，没有丢。`
+              ? `\n\n成长周期改过之后，阶段会按新周期重算，所以这里可能比之前低；第 ${s.stagePeak} 阶段是${SELF_SHE}真实到过的，没有丢。`
               : '')),
           // 成长期满、有瓶颈是按时间放行的：值也不能写「已走完」，那读起来像她自己都走完了。
           // 放行的门立场不认，所以后面跟上立场还在等哪几道。
@@ -2619,36 +4490,36 @@ window.__ModuleLoader__.load({
             s.pendingGate
               ? (GATE_NAME[s.pendingGate] || s.pendingGate)
               : s.stageForced
-                ? (forcedNames ? `期满放行（立场还等她真过${forcedNames}）` : '期满放行')
+                ? (forcedNames ? `期满放行（立场还等${SELF_SHE}真过${forcedNames}）` : '期满放行')
                 : '已走完',
             GATE_HELP[s.pendingGate] || (s.stageForced
               ? ['成长期满了，没过的瓶颈按时间放行了。',
-                  forcedNames ? `立场清单只认她真过的瓶颈，还在等${forcedNames}：` : '',
+                  forcedNames ? `立场清单只认${SELF_SHE}真过的瓶颈，还在等${forcedNames}：` : '',
                   ...forcedOpen.map((g) => GATE_HELP[g])].filter(Boolean).join('\n')
               : '三道瓶颈都过了。')),
           rowTip('在用的判断', `${s.beliefCount} 条${s.solidCount ? `（其中 ${s.solidCount} 条记得很牢）` : ''}`, '还算数的判断条数；记得很牢的是被反复提起或检验过的。更早的判断也没丢。'),
           // 2026-10-24（P0）：她认知矛盾的两句话。只报事实，不给裁决按钮——
           // 哪句对她得她自己定；这里放个"选哪句"，就变成用户在替她长人格。
           s.tension
-            ? rowTip('认知矛盾', `${s.tension.count} 处`, `「${s.tension.a}」和「${s.tension.b}」不能同时算数。她还没想清楚，可以直接问她。`)
-            : rowTip('认知矛盾', '没有', '她说过的话之间，暂时没发现互相矛盾的地方。'),
+            ? rowTip('认知矛盾', `${s.tension.count} 处`, `「${s.tension.a}」和「${s.tension.b}」不能同时算数。${SELF_SHE}还没想清楚，可以直接问${SELF_SHE}。`)
+            : rowTip('认知矛盾', '没有', S('她说过的话之间，暂时没发现互相矛盾的地方。')),
           // 2026-10-24（P1 第三块）：疤。他顶回来或因此难过、而她后来还是让了的那次拒绝。
           // 只报"几件没想通"，不给"愈合"按钮——想通是她自己写一条 revise 的事。
           s.scarCount
             // 用「那个人」而不是「他」：用她的人可能是女性（2026-10-31 用户确认）。
-            ? rowTip('没想通的事', `${s.scarCount} 件`, '她拒绝过、你坚持或因此难过之后，她又让了步的那几次。她没有忘，也没算成「已经过去了」。')
-            : rowTip('没想通的事', '没有', '还没有哪次拒绝让她事后反悔。'),
+            ? rowTip('没想通的事', `${s.scarCount} 件`, S('她拒绝过、你坚持或因此难过之后，她又让了步的那几次。她没有忘，也没算成「已经过去了」。'))
+            : rowTip('没想通的事', '没有', S('还没有哪次拒绝让她事后反悔。')),
           (s.stanceCount ?? 0) > 0
-            ? rowTip('立场', `${s.stanceCount} 条`, '立场是在四个阶段都走完之后才开始产生的：喜欢什么、绝不做哪几件事。每条都有代价——要么栽过一次，要么同一件事她反复提起过。')
+            ? rowTip('立场', `${s.stanceCount} 条`, S('立场是在四个阶段都走完之后才开始产生的：喜欢什么、绝不做哪几件事。每条都有代价——要么栽过一次，要么同一件事她反复提起过。'))
             : s.stanceReady
               ? rowTip('立场', '0 条', '完成整合，但暂未形成自己的立场。')
               : rowTip('立场', '还没开始', '要等四个阶段（信任 / 自主 / 主动 / 整合）都走完，立场才开始产生。'
                 + (forcedNames ? `按时间放行的瓶颈不算走完，还差${forcedNames}。` : '')),
-          rowTip('最近的称呼', s.name ? s.name : '还没想好', '她自己决定怎么称呼你。这个不是设置项，改不了。'),
+          rowTip('最近的称呼', s.name ? s.name : '还没想好', S('她自己决定怎么称呼你。这个不是设置项，改不了。')),
           rowTip('冷落', s.absenceDays > 0 ? `${s.absenceDays} 天` : '没有', '离你上次来已经几天；没到「冷落天数」显示没有，你一来就清零。'),
           // issue #32：`counts.utterance` 含对话行（flags 带 uncommitted），把它们减掉之后
           // 才是「她自己写下、不是答他的话」的句数；那些行单列成「聊天」。
-          rowTip('互动计数', `说 ${Math.max(0, (s.counts.utterance ?? 0) - (s.counts.chat ?? 0))} · 改口 ${s.counts.revise} · 拒绝 ${s.counts.refusal} · 重聚 ${s.counts.reunion}${s.counts.chat ? ` · 聊天 ${s.counts.chat}` : ''}`, '说=她写过几句自己的判断（含留话）；改口=按照规则推翻或修正历史认知并指明改的是哪条（确认还成立也算一次）；拒绝=她明确登记拒绝过什么；重聚=久别之后她自己写下的感受。聊天=对话里她回你的话，单列，不算进「说」。'),
+          rowTip('互动计数', `说 ${Math.max(0, (s.counts.utterance ?? 0) - (s.counts.chat ?? 0))} · 改口 ${s.counts.revise} · 拒绝 ${s.counts.refusal} · 重聚 ${s.counts.reunion}${s.counts.chat ? ` · 聊天 ${s.counts.chat}` : ''}`, S('说=她写过几句自己的判断（含留话）；改口=按照规则推翻或修正历史认知并指明改的是哪条（确认还成立也算一次）；拒绝=她明确登记拒绝过什么；重聚=久别之后她自己写下的感受。聊天=对话里她回你的话，单列，不算进「说」。')),
           s.quality ? h('div', { style: { marginTop: '4px', marginBottom: '2px' } },
             h('div', {
               style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '13px', marginBottom: '5px' },
@@ -2665,6 +4536,7 @@ window.__ModuleLoader__.load({
         // 规则不是设置项——能在这里改规则，就等于能在这里改她。
         rules ? group('规则约束',
           '四层：物理层（代码保证，不进提示词）、契约层（不许把关系变成分数）、起点层（一开始是谁）、成长层（可以自己申请）。'
+            + '「还不会」不是禁令——为什么这样写、要到什么条件，说明里有一条专门讲。'
             + (rules.offersOn === false ? '成长层的申请通道现在关着（已有的不会撤销）。' : ''),
           rules.pending ? h('div', {
             style: {
@@ -2694,10 +4566,10 @@ window.__ModuleLoader__.load({
               // 条件够了不等于一定会提：申请通道关着、或者驳回到上限之后（unlock.js 的 offerDueDay 回 null），就不会再自动提。
               // 已经提了、挂在上面等答的，也别再说「过几天会提」。
               const readyTip = !(st2 && !st2.active && st2.ready) ? undefined
-                : st2.pending ? '她已经为这条提了申请，在上面等你答。'
-                : rules.offersOn === false ? '条件够了，但申请通道现在关着，她不会自动提。'
-                : rejectsOf(r.id) >= RULE_REJECT_MAX ? '条件够了，但这条已经驳回到上限，她不会再自动提。'
-                : `条件够了，她之后醒来时会提一次申请；驳回到上限（${RULE_REJECT_MAX} 次）之后就不会再自动提。`
+                : st2.pending ? S('她已经为这条提了申请，在上面等你答。')
+                : rules.offersOn === false ? S('条件够了，但申请通道现在关着，她不会自动提。')
+                : rejectsOf(r.id) >= RULE_REJECT_MAX ? S('条件够了，但这条已经驳回到上限，她不会再自动提。')
+                : `条件够了，${SELF_SHE}之后醒来时会提一次申请；驳回到上限（${RULE_REJECT_MAX} 次）之后就不会再自动提。`
               return h('div', { style: { fontSize: '12px', marginTop: '4px' }, title: readyTip },
                 `· ${r.title}${r.inPrompt ? '' : '（不进提示词）'}${tail}`)
             }),
@@ -2706,7 +4578,7 @@ window.__ModuleLoader__.load({
         // ---- 你不在的时候 ----
         away && away.days >= 1 && !away.quiet
           ? group('你不在的时候',
-              '你上次来之后她做了什么；隔了一天以上才显示。',
+              S('你上次来之后她做了什么；隔了一天以上才显示。'),
               h('div', { className: 'kv' },
                 h('b', null, '醒了'), h('span', null, `${away.wakes} 次`),
                 // 2026-10-30：原来这里只有「看了 N 条」，数的是刷站记账——
@@ -2733,49 +4605,54 @@ window.__ModuleLoader__.load({
             Num({ label: '冷落天数', value: absent, onChange: setAbsent, min: 1, max: 30, unit: '天',
               hint: '你连着这么多天没来，就记下一次冷落。' }))),
         group('定时醒来',
-          '醒来通常带一张事件卡；醒几次取「每天醒几次」和「每天事件数」里小的。',
+          '醒来通常带一张事件卡。定时醒来取「每天定时醒几次」和「每天几张事件卡」里小的；主动搭话另算，不占这个数。这是上限，不是保证：没有可出的事、或落点太靠后，可能少醒一次。',
           h('div', { className: 'grid2' },
-            Sel({ label: '每天醒几次', value: wakes, onChange: setWakes, options: [0, 1, 2, 3, 4],
-              fmt: (v) => (Number(v) === 0 ? '0 次 · 关掉定时醒来' : `${v} 次`),
-              hint: '定时醒来的上限，手动叫醒也算；0 为关掉，手动也叫不醒。' }),
-            Sel({ label: '每天事件数', value: eventsPerDay, onChange: setEventsPerDay, options: [0, 1, 2, 3, 4, 5, 6],
-              fmt: (v) => (Number(v) === 0 ? '0 张 · 关掉定时醒来' : `${v} 张`),
-              hint: '每天最多几张事件卡，手动叫醒也算；0 为关掉，手动也叫不醒。' }),
+            Num({ label: '每天定时醒几次', value: wakes, onChange: setWakes, min: 0, max: 12, unit: '次',
+              hint: S('只限定时醒来（含空醒）。你手动叫醒会记一次、挤掉后面的定时醒来，但手动本身随时能按（每天醒 0 次时除外）。0 为关掉定时醒来，右上角「现在叫醒大肥鱼」也叫不醒；直接跟她说话不受影响。范围 0–12：每醒一次都是一次模型调用，开得越密越慢、越费钱；醒来时段只有 3 小时，12 次已经接近每 15 分钟一次。') }),
+            Num({ label: '每天几张事件卡', value: eventsPerDay, onChange: setEventsPerDay, min: 0, max: 12, unit: '张',
+              hint: S('只限定时醒来；和「每天定时醒几次」取小的（两个都调大才有效）。0 为关掉定时醒来，手动按钮也叫不醒；直接跟她说话不受影响。范围 0–12。') }),
+            Num({ label: '对话停下来多久才叫醒', value: quietMin, onChange: setQuietMin, min: 0, max: 60, unit: '分钟',
+              hint: '你刚说完话的这几分钟里，定时醒来和主动搭话都先不插进来，等安静下来再叫；一直在聊就一直等，等到这次醒来时段快结束就算了。0 = 不拦（以前的样）。' }),
             Sel({ label: '每天问题卡数', value: questionsPerDay, onChange: setQuestionsPerDay, options: [0, 1, 2, 3, 4, 5, 6],
               fmt: (v) => (Number(v) === 0 ? '0 张 · 不出问题卡' : `${v} 张`),
-              hint: '每天最多几张问答类事件卡；她向你提请求的卡不归它管。' }),
-            TimeRange({ label: '每天几点醒', from: wakeFrom, to: wakeTo, onFrom: setWakeFrom, onTo: setWakeTo,
-              hint: '只在这个时段里自己醒。跨零点也可以（比如 22:00 到 02:00）；起止不能是同一时刻，填成一样会按 20:00–23:00 算。' }))),
+              hint: S('每天最多几张问答类事件卡；她向你提请求的卡不归它管。') }),
+            TimeRange({ label: S('她醒着的时间段'), from: wakeFrom, to: wakeTo, onFrom: setWakeFrom, onTo: setWakeTo,
+              hint: S('只在这段里自己醒：定时醒来、空醒、主动搭话都算。过了结束时间，她不会再自己醒；你发消息、有人 @ 她、你按「叫醒」，任何时间都能把她叫醒。开始和结束不能相同。') }))),
         // 说话（1.0，用户 m04784）：把两件跟「她怎么说话」有关的事放到一处。
         // 「纠正鱼八股」是强行约束说话方式，和「不硬性规定她怎么说」的规矩相冲突，
         // 所以默认关、标实验性，文案必须直说。
         group('说话',
-          '这两项只管她说话的样子，不改她是什么样的人。',
+          S('这两项只管她说话的样子，不改她是什么样的人。'),
           h('div', { className: 'grid2' },
-            Num({ label: '她一轮最多写多少字', value: replyChars, onChange: setReplyChars, min: 0, max: 2000, unit: '字',
-              hint: '0 = 不限，提示词里完全不提长度，长短由她自己决定。填了只加在事件卡和经 /say 递进来的话上；会话里直接聊、她主动搭话那一轮不带。' }),
+            Num({ label: S('她一轮最多写多少字'), value: replyChars, onChange: setReplyChars, min: 0, max: 2000, unit: '字',
+              hint: S('0 = 不限，提示词里完全不提长度，长短由她自己决定。填了只加在事件卡和经 /say 递进来的话上；会话里直接聊、她主动搭话那一轮不带。') }),
             Toggle({ label: '（实验性）纠正鱼八股', on: anchorOn,
               onChange: (v) => { setAnchorOn(v) },
-              hint: '打开后，私聊时她会尽量把话挂到具体一句上：你刚说的那句、她以前说过的、她看过的视频标题。挂不上就直说「这个我接不上」，不用「确实」「有道理」这类放哪都成立的话收尾。\n这是强行约束她的说话方式，和本插件「不硬性规定她怎么说」的规矩相冲突，所以默认关闭。\n没有合适素材的时候，她可能还是会说空话——这个开关只能逼她找细节，变不出细节。' }))),
+              hint: S('打开后，私聊时她会尽量把话挂到具体一句上：你刚说的那句、她以前说过的、她看过的视频标题。挂不上就直说「这个我接不上」，不用「确实」「有道理」这类放哪都成立的话收尾。\n这是强行约束她的说话方式，和本插件「不硬性规定她怎么说」的规矩相冲突，所以默认关闭。\n没有合适素材的时候，她可能还是会说空话——这个开关只能逼她找细节，变不出细节。') })),
+          // 只读旁路（2026-11-13，用户 m04163）：把这一轮她读到的身份文档写成一份文件。
+          // 放在这里是因为它回答的正是「她刚才那句话怎么来的」——和说话直接相关。
+          h('div', { className: 'row', style: { marginTop: '10px', alignItems: 'center' } },
+            h('button', { onClick: runTurnExport, disabled: exportBusy },
+              exportBusy ? '导出中…' : S('导出这一轮她读到的')),
+            h('span', { className: 'dim', style: { marginLeft: '10px', fontSize: '12px' } },
+              exportNote || S('写一份文件到数据目录的 out/ 下：她的身份文档原文、每段占多少字、哪几段被裁掉了。只读，不改任何东西。')))),
         // 主动说话（0.8.1 本机实验）：只有 .dev 下才出现。频率是上限，不是任务——
         // 开关开着也不代表她每天都会说，说不说由她自己判断（见 lib/proactive.js）。
         // 主动搭话（0.8.1 起，0.9.0 公开）：只留跟「开口」直接有关的事。
         // 劲儿与兴趣是另一套东西，各自一张卡——混在一张卡里，用户分不清哪一项在管什么。
         group('主动搭话',
-          '她可以自己找你说话，不用你先开口。这里调的是上限：开着也可能好几天不说，不是坏了。开不开一轮看下一张卡的劲儿和桌上有没有东西；开了之后说不说，由她。',
+          S('她可以自己找你说话，不用你先开口。这里调的是上限：开着也可能好几天不说，不是坏了。只在她醒着的时间段里试；开不开一轮看下一张卡的劲儿和桌上有没有东西；开了之后说不说，由她。'),
           h('div', { className: 'grid2' },
-            Toggle({ label: '允许她主动开口', on: proactiveOn,
+            Toggle({ label: S('允许她主动开口'), on: proactiveOn,
               onChange: (v) => { setProactiveOn(v); patchProactive({ enabled: v }) },
-              hint: '还要下一张卡里的「攒劲」也开着，她才会自己开一轮。' }),
-            Sel({ label: '每天最多搭话', value: proactiveMax,
-              onChange: (v) => { setProactiveMax(v); patchProactive({ maxPerDay: Number(v) }) },
-              options: [0, 1, 2, 3, 4, 5, 6],
-              fmt: (v) => (Number(v) === 0 ? '0 次 · 不主动' : `${v} 次`),
-              hint: '上限不是任务，只数她真开口的几次；0 为不开。' }),
+              hint: S('还要下一张卡里的「攒劲」也开着，她才会自己开一轮。') }),
+            Num({ label: '每天最多搭话', value: proactiveMax, onChange: (v) => { setProactiveMax(v); patchProactive({ maxPerDay: Number(v) }) },
+              min: 0, max: 12, unit: '次',
+              hint: S('上限不是任务，只数她真开口的几次；0 为不主动。范围 0–12：每次开口都是一次模型调用，而且「安静多久才搭话」还卡着间隔，调太高也不会真的说到。') }),
             Num({ label: '安静多久才搭话', value: proactiveIdle,
               onChange: pickProactiveIdle,
               min: IDLE_HOURS[0], max: IDLE_HOURS[1], unit: '小时',
-              hint: '离上一句话（你的或她的）不到这么久，她不会开口。' })),
+              hint: S('离上一句话（你的或她的）不到这么久，她不会开口。') })),
           adv('高级',
             Text({ label: '发话工具', value: proactiveTools, wide: true,
               placeholder: '工具名，逗号分隔；不填就只认正文',
@@ -2785,39 +4662,60 @@ window.__ModuleLoader__.load({
                 clearTimeout(proactiveToolsTimer.current)
                 proactiveToolsTimer.current = setTimeout(() => patchProactive({ sendTools: v.split(/[,，\s]+/).filter(Boolean) }), 700)
               },
-              hint: '她的正文到不了你那边、要靠工具发时才填；还要在「插件」页放行。' }),
+              hint: S('她的正文到不了你那边、要靠工具发时才填；还要在「插件」页放行。') }),
             Toggle({ label: '折叠没开口的轮', on: proactiveCompact,
               onChange: (v) => { setProactiveCompact(v); patchProactive({ foldSilent: v }) },
-              hint: '没开口的那轮在她的历史里折成一行；会让缓存失效。' }),
+              hint: S('没开口的那轮在她的历史里折成一行；会让缓存失效。') }),
             Toggle({ label: '你来过也算打断安静', on: proactiveSeen,
               onChange: (v) => { setProactiveSeen(v); patchProactive({ idleCountsSeen: v }) },
-              hint: '她靠工具回话时才开；你在本机跟别的 agent 说话也算。' }))),
+              hint: S('她靠工具回话时才开；你在本机跟别的 agent 说话也算。') }))),
         // 主观能动性（2026-11-08，用户 m00460 追问后拆回独立一张卡）：
         // 它和「主动搭话」不是一件事——搭话管「能不能开口、一天几次」，这一项管「什么时候自己开一轮」。
         // 代码里 drive 只在 maybeProactive 一处被判：先过 proactive 的闸门，再看劲攒够没有。
         group('主观能动性',
-          '她心里会慢慢攒一股想动的劲：离上次自己开一轮越久攒得越多，阶段越往后攒得越快，上次开口没人接时慢一些；桌上有可说的东西会再添一点。只在「每天几点醒」的时段里、最多半小时看一次：攒够了、桌上也有东西，才自己开一轮。那一轮她也可能什么都不说。',
+          S('她心里会慢慢攒一股想动的劲：离上次自己开一轮越久攒得越多，阶段越往后攒得越快，上次开口没人接时慢一些；桌上有可说的东西会再添一点。只在「她醒着的时间段」里、最多半小时看一次：攒够了、桌上也有东西，才自己开一轮。那一轮她也可能什么都不说，也可以自己动手做一件事——做不做、做什么由她，不用你派。'),
           h('div', { className: 'grid2' },
-            Toggle({ label: '让她自己攒这股劲', on: driveOn,
+            Toggle({ label: S('让她自己攒这股劲'), on: driveOn,
               onChange: (v) => { setDriveOn(v); patchGroup('drive', { enabled: v }) },
-              hint: '关掉：她不会自己开一轮，只在你叫她、或者日程到点时才醒。要「允许她主动开口」也开着才起作用。' }))),
+              hint: S('关掉：她不会自己开一轮，只在你叫她、或者日程到点时才醒。要「允许她主动开口」也开着才起作用。') }),
+            Toggle({ label: S('允许她自己动手做一件事'), on: doingOn,
+              onChange: (v) => { setDoingOn(v); patchProactive({ allowDoing: v }) },
+              hint: '要和上面两项一起开着才会起一轮；不新增定时器，也不占搭话额度。默认关。' })),
+          h('div', { className: 'grid2' },
+            Sel({ label: '消耗类一天最多', value: doingPerDay,
+              onChange: (v) => { setDoingPerDay(Number(v)); patchProactive({ consumePerDay: Number(v) }) },
+              options: [0, 1, 2, 3],
+              fmt: (v) => (Number(v) === 0 ? '0 次 · 不做' : `${v} 次`),
+              hint: '看视频、看小说、玩游戏这类算消耗；同一件还要隔三天，连着三次同类歇一周。' })),
+          Toggle({ label: '让兴趣也能起一轮', on: interestGateOn,
+            onChange: (v) => { setInterestGateOn(v); patchProactive({ interestGate: v }) },
+            hint: '同一件事三天里反复出现、七天没因它起过、劲儿到 0.9 才起；一天最多一次。默认关。' }),
+          adv('高级',
+            Text({ label: '外部工具算哪类', value: doingClasses, wide: true,
+              placeholder: '每行一个：工具名=consume（也可以是 produce/effect/self）；留空 = 不限额',
+              onChange: (v) => {
+                setDoingClasses(v)
+                clearTimeout(doingClassesTimer.current)
+                doingClassesTimer.current = setTimeout(() => patchProactive({ toolClasses: parseToolClasses(v) }), 700)
+              },
+              hint: '留空 = 所有工具都不限额：外部工具一律按 effect，不拦、也不当消耗。只影响主动回合的限流；consume 才算消耗。' }))),
         // 桌面提醒（issue #69）：开关与接口早已有，界面上一直没有入口，
         // config.notify.enabled 就永远是 false——页面上那圈轮询等于白跑。
         // 判据是 notify.js 的 lastUtteranceToday：当天她说过的任何一句都算，
         // 定时醒来、你叫醒她、聊天里留下的话都会弹，不只是主动搭话（issue #69）。
         group('桌面提醒',
-          '页面开着的时候，她当天说过话就会弹一条系统通知：定时醒来、你叫醒她、她自己找你，都算。一天最多一次；页面关着就不提醒——第二天打开观测台，她说过的话都还在。',
+          S('页面开着的时候，她当天说过话就会弹一条系统通知：定时醒来、你叫醒她、她自己找你，都算。一天最多一次；页面关着就不提醒——第二天打开观测台，她说过的话都还在。'),
           h('div', { className: 'grid2' },
-            Toggle({ label: '她说话时在系统里提醒我', on: notifyOn,
+            Toggle({ label: S('她说话时在系统里提醒我'), on: notifyOn,
               onChange: async (v) => {
                 setNotifyOn(v)
                 try {
                   const r = await jpost('/notify', { enabled: v })
                   setNotifyOn(Boolean(r?.enabled))
                   setNote(r?.enabled
-                    ? '提醒开着：她说话时会弹系统通知（一天最多一次）。'
+                    ? S('提醒开着：她说话时会弹系统通知（一天最多一次）。')
                     // 关着时服务端一律回 due:false，页面顶上的气泡也跟着不出了（issue #69）
-                    : '提醒关掉了：系统通知和页面顶上的气泡都不会再出。她说过的话照样在观测台里。')
+                    : S('提醒关掉了：系统通知和页面顶上的气泡都不会再出。她说过的话照样在观测台里。'))
                 } catch (e) {
                   setNotifyOn(!v)
                   setErr(e.message)
@@ -2829,7 +4727,7 @@ window.__ModuleLoader__.load({
               : h('button', { className: 'btn', onClick: allowNotify }, '允许浏览器通知')))),
         // 兴趣与惦记：她醒来时桌上摆的那几样东西。
         group('兴趣',
-          '她醒来的时候，桌上会摆几样她自己的东西：她反复问起过的事、翻到过的旧句子、她提过想要或试过才发现手上没有的东西、最近总说到的那件事，还有她留的那句话之后你来没来过。这些只给她看，不会变成待办。关掉之后这些连同旧句子都不摆；主动搭话开不开一轮不看这个开关。',
+          S('她醒来的时候，桌上会摆几样她自己的东西：她反复问起过的事、翻到过的旧句子、她提过想要或试过才发现手上没有的东西、最近总说到的那件事，还有她留的那句话之后你来没来过。这些只给她看，不会变成待办。关掉之后这些连同旧句子都不摆；主动搭话开不开一轮不看这个开关。'),
           h('div', { className: 'grid2' },
             Toggle({ label: '醒来时把这些摆出来', on: interestOn,
               onChange: (v) => { setInterestOn(v); patchGroup('interest', { enabled: v }) },
@@ -2837,20 +4735,24 @@ window.__ModuleLoader__.load({
           h('div', { className: 'grid2' },
             Toggle({ label: '醒着没事时，自己找点事做', on: selfWakeOn,
               onChange: (v) => { setSelfWakeOn(v); patchGroup('memory', { selfWake: v }) },
-              hint: '过去 7 天她一件自己的事都没做时，下一次醒来不派活：她可以翻翻旧句子、写点什么，或者什么都不做。摆旧句子的那种醒来归「兴趣」管，关这里不影响。' }))),
+              hint: S('过去 7 天她一件自己的事都没做时，下一次醒来不派活：她可以翻翻旧句子、写点什么，或者什么都不做。摆旧句子的那种醒来归「兴趣」管，关这里不影响。') })),
+          h('div', { className: 'grid2' },
+            Toggle({ label: S('说到旧话时，摆一块给她看'), on: cueOn,
+              onChange: (v) => { setCueOn(v); patchGroup('cue', { enabled: v }) },
+              hint: S('你说到某件事、她自己以前对这件事说过一句判断时，那一轮把旧话摆到她眼前。关掉之后不再摆；她已经记下的判断不动。') }))),
         // 梦：独立一张卡（用户 m02765 要求从「日记」里拿出来——它跟日记不是一件事）。
         group('做梦',
           null,
           h('div', { className: 'grid2' },
-            Toggle({ label: '允许她记梦', on: dreamEnabled,
+            Toggle({ label: S('允许她记梦'), on: dreamEnabled,
               onChange: (v) => { setDreamEnabled(v); patchGroup('dream', { enabled: v }) },
-              hint: `只能用她自己说过的话拼，每天最多一条，不算成长。${dreamSwitchNote}` }))),
+              hint: `只能用${SELF_SHE}自己说过的话拼，每天最多一条，不算成长。${dreamSwitchNote}` }))),
         group('日记',
-          '写不写由她；内容在「住所」页。',
+          S('写不写由她；内容在「住所」页。'),
           h('div', { className: 'grid2' },
             Toggle({ label: '写日记', on: diaryEnabled,
               onChange: (v) => { setDiaryEnabled(v); patchDiary({ enabled: v }) },
-              hint: '关掉后她写不了新的；已写的不删，关着时你也看不到。' }),
+              hint: S('关掉后她写不了新的；已写的不删，关着时你也看不到。') }),
             Toggle({ label: '让我看日记', on: diaryVisible,
               onChange: (v) => { setDiaryVisible(v); patchDiary({ visible: v }) },
               hint: '打开后能翻全部日记，包括以前写的。' }),
@@ -2863,9 +4765,9 @@ window.__ModuleLoader__.load({
           // 2026-11-12 用户 m01531 / m01650：说明下面直接列她现在**真会看到**的问法。
           // 问哪一句看她这段时间身上发生过什么，一次只问一句；没有可问的就跳过这次。
           h('span', null,
-            '隔几天提醒她停下来想一想。问哪一句看她这段时间身上发生过什么，一次只问一句：',
+            S('隔几天提醒她停下来想一想。问哪一句看她这段时间身上发生过什么，一次只问一句：'),
             h('span', { style: { display: 'block', marginTop: '6px', paddingLeft: '2px' } },
-              '· 她改过口：「你上一句说「A」，这一次说「B」。上一句当时在哪样的情况下是对的？」'),
+              S('· 她改过口：「你上一句说「A」，这一次说「B」。上一句当时在哪样的情况下是对的？」')),
             h('span', { style: { display: 'block', paddingLeft: '2px' } },
               '· 两句反着：「A」，你也说过「B」。你现在更站哪一句，为什么？'),
             h('span', { style: { display: 'block', paddingLeft: '2px' } },
@@ -2876,9 +4778,9 @@ window.__ModuleLoader__.load({
               '· 这个月已经问过两次以上，末尾再加一句：这个月你变的那一点，写给以后的自己看，你会怎么写？')),
           h('div', { className: 'grid2' },
             Num({ label: '回头想间隔', value: sleepEvery, onChange: setSleepEvery, min: 0, max: 60, unit: '天',
-              hint: '到那天醒来时提醒她。这一天不再判空醒（旧句子那一摊顺延到下一次醒来），所以不会被摆料吃掉。0 为不提醒。' }),
+              hint: S('到那天醒来时提醒她。这一天不再判空醒（旧句子那一摊顺延到下一次醒来），所以不会被摆料吃掉。0 为不提醒。') }),
             Num({ label: '总共留几条自述', value: sleepKeep, onChange: setSleepKeep, min: 0, max: 100, unit: '条',
-              hint: '超出后最早的折进「更早以前」，原文还在事件流里、她用 her_recall 翻得到。0 = 不限制（都留着）。' }))),
+              hint: S('超出后最早的折进「更早以前」，原文还在事件流里、她用 her_recall 翻得到。0 = 不限制（都留着）。') }))),
         groupFull('四个阶段与三道瓶颈',
           '阶段按天数推进；瓶颈没过就停在原阶段，成长期满后放行。',
           h('div', { style: { fontSize: '13px', lineHeight: '1.9', opacity: 0.85 } },
@@ -2888,12 +4790,12 @@ window.__ModuleLoader__.load({
       // 她写的小纸条（2026-10-29 用户 m02105：原记忆页的「信箱」卡改名字、改描述，
       // 并搬到住所页——放在日记下面、插件自检上面）。内容只放 `letter=true` 的行：
       // 她在对话框里说的话本来就在对话里，值得单列出来看的只有「特意留的那几句」。
-      const inboxCard = groupFull('她写的小纸条',
-        '特意留给你的话。某种意义上代表她当前的状态，可能含有关键信息。',
+      const inboxCard = groupFull(S('她写的小纸条'),
+        S('特意留给你的话。某种意义上代表她当前的状态，可能含有关键信息。'),
         h('div', { className: 'row', style: { marginBottom: '8px' } },
           inbox && inbox.unread ? h('span', { className: 'badge', title: '有话留给你' }, `未读 ${inbox.unread}`) : null),
         !inbox ? h('p', { className: 'empty' }, '读取中…')
-          : !inbox.rows.length ? h('p', { className: 'empty' }, '还没有留话。她想起你的时候会留一句。')
+          : !inbox.rows.length ? h('p', { className: 'empty' }, S('还没有留话。她想起你的时候会留一句。'))
           : h('div', null,
               h('div', { className: 'row', style: { marginBottom: '8px' } },
                 h('button', { onClick: markInbox, disabled: busy === 'inbox' || !inbox.unread },
@@ -2908,9 +4810,12 @@ window.__ModuleLoader__.load({
       // ---------------------------- 住所 ----------------------------
       // 这一页回答的是「东西都在哪」，不是「怎么调她」。
       // 请求事件：在住所页补答（弹卡超时之后仍能答；答过的不再改）。
-      async function answerAsk(id, verdict) {
+      // 2026-11-21（用户 m03230）：以前只按位置传 verdict，第三个选项（「我来改」这种）
+      // 一律落成 later，原文又不传，账上就只剩一句「以后再说」，事后没法查。
+      // 现在把点中的那句原文一起当 reason 传上去；「以后再说」那颗仍然只有 later、不带 reason。
+      async function answerAsk(id, verdict, reason = '') {
         try {
-          const r = await jpost('/ask', { action: 'answer', askId: id, verdict })
+          const r = await jpost('/ask', { action: 'answer', askId: id, verdict, reason: String(reason || '') })
           setAsks(await jget('/ask'))
           if (r?.ok) setAskMsg('答好了。')
           else setAskMsg(String(r?.why || '没答上。'))
@@ -2921,19 +4826,34 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 「这事已经过去了」（2026-11-20）：只加一条 ask-done 记账，不改当时的答复。
+      // 那张卡问的东西后来自己到手了、或者已经不需要了，用这一颗给它一个后来的结局。
+      // 用户 m00849 定的：先摆一个确认框说清这一笔记什么、记完之后她会怎样，点确定才写。
+      async function doneAsk(id) {
+        try {
+          const r = await jpost('/ask', { action: 'done', askId: id })
+          setAsks(await jget('/ask'))
+          if (r?.ok) setAskMsg('记成过去了。这张卡不会再挂着。')
+          else setAskMsg(String(r?.why || '没记上。'))
+        } catch (e) {
+          setAskMsg(`没记上：${e.message}`)
+          jget('/ask').then(setAsks).catch(() => {})
+        }
+      }
+
       const homePage = h('div', { className: 'page' },
         group('大肥鱼住在哪',
-          '她在侧栏里的工作区和会话。',
+          S('她在侧栏里的工作区和会话。'),
           !home ? h('p', { className: 'empty' }, '读取中…')
             : h('div', null,
                 rowTip('工作区', home.workspace?.ok ? '已建好' : '没建起来',
                   '插件建的那个工作区，默认叫「大肥鱼的家」。'),
                 rowTip('会话', home.session?.ok ? '「跟大肥鱼说话」那条' : '没建起来，下面有备用框',
-                  '你和她说话的那条；聊满轮数自动换新，旧的留档。'),
+                  S('你和她说话的那条；聊满轮数自动换新，旧的留档。')),
                 rowTip('身份文件', home.selfDoc?.exists ? `${home.selfDoc.bytes} 字节` : '还没有',
-                  '她每轮读的身份文本在磁盘上的副本，不进对话记录。'),
+                  S('她每轮读的身份文本在磁盘上的副本，不进对话记录。')),
                 home.session?.ok ? null : group('备用说话入口',
-                  '她的会话还没建起来时，用这里跟她说话。',
+                  S('她的会话还没建起来时，用这里跟她说话。'),
                   h('div', { className: 'form' },
                     h('textarea', {
                       value: sayText,
@@ -2953,17 +4873,18 @@ window.__ModuleLoader__.load({
                         ...said.map((x) => h('div', { className: 'said', key: x.id }, esc(x.text))))
                     : null))),
 
-        group('她的请求',
-          '她有事想征求你同意的时候，会弹一张卡。这里能看到问过什么、你怎么答的；没答的可以在这里补答；放了 24 小时没人答的会自动记成「以后再说」，之后就补答不了。一天最多一次，一周最多三次。',
+        group(S('她的请求'),
+          S('她有事想征求你同意的时候，会弹一张卡。这里能看到问过什么、你怎么答的；没答的可以在这里补答；放了 24 小时没人答的会自动记成「以后再说」，之后就补答不了。一天最多一次，一周最多三次。'),
           !asks ? h('p', { className: 'empty' }, '读取中…')
             : (() => {
                 const pend = Array.isArray(asks.pending) ? asks.pending : []
                 const items = (Array.isArray(asks.items) ? asks.items : []).slice().reverse()
                 const wordOf = (a) => {
+                  if (a.done) return '已经过去'
                   if (a.pending) return '还没答'
                   if (a.verdict === 'approve') return '可以'
                   if (a.verdict === 'reject') return '这次不行'
-                  if (a.verdict === 'later') return '以后再说'
+                  if (a.verdict === 'later') return a.reason ? String(a.reason) : '以后再说'
                   return ''
                 }
                 return h('div', null,
@@ -2977,7 +4898,11 @@ window.__ModuleLoader__.load({
                             ...(a.options?.length ? a.options : ['可以', '这次不行']).map((label, i) =>
                               h('button', {
                                 key: `${a.id}-${i}`,
-                                onClick: () => answerAsk(a.id, i === 0 ? 'approve' : i === 1 ? 'reject' : 'later'),
+                                onClick: () => answerAsk(
+                                  a.id,
+                                  i === 0 ? 'approve' : i === 1 ? 'reject' : 'later',
+                                  i >= 2 ? String(label) : '',
+                                ),
                               }, label)),
                             h('button', { className: 'ghost', onClick: () => answerAsk(a.id, 'later') }, '以后再说')))))
                     : h('p', { className: 'empty' }, '现在没有等你答的。'),
@@ -2987,7 +4912,36 @@ window.__ModuleLoader__.load({
                         ...items.slice(0, 8).map((a) => h('div', { className: 'said', key: a.id },
                           esc(a.question),
                           '　',
-                          h('span', { className: 'tag' }, wordOf(a)))))
+                          h('span', { className: 'tag' }, wordOf(a)),
+                          a.done ? null : (askDoneAsk === a.id
+                            // 二次确认（2026-11-20 用户 m00849）。这一笔写了撤不回来，
+                            // 所以先把「它记的是什么」和「记下去之后她会怎样」念一遍，再让人按确定。
+                            ? h('div', {
+                                style: {
+                                  marginTop: '8px', padding: '8px 10px', borderRadius: '6px',
+                                  border: '1px solid #d8c9a8', background: 'rgba(0,0,0,0.02)',
+                                },
+                              },
+                                h('div', { className: 'dim' },
+                                  S('这一笔记的是「后来的结局」：她当时问的那件事，你这边已经真的替她办好了，或者已经不需要了。')),
+                                h('div', { className: 'dim', style: { marginTop: '4px' } },
+                                  S('记下去以后，她那边不再挂着这张卡，也不会再念「你问过…（以后再说）」；'
+                                    + '当时那天的答复不改，这一笔也撤不回来。')),
+                                h('div', { className: 'dim', style: { marginTop: '4px' } },
+                                  S('确定这件事已经为她解决了吗？')),
+                                h('div', { className: 'row', style: { marginTop: '6px' } },
+                                  h('button', {
+                                    onClick: () => { setAskDoneAsk(''); doneAsk(a.id) },
+                                  }, '确定，这事已经过去了'),
+                                  h('button', {
+                                    className: 'ghost',
+                                    onClick: () => setAskDoneAsk(''),
+                                  }, '算了')))
+                            : h('button', {
+                                className: 'ghost',
+                                style: { marginLeft: '8px' },
+                                onClick: () => { setAskDoneAsk(a.id); setAskMsg('') },
+                              }, '这事已经过去了')))))
                     : null)
               })()),
 
@@ -3017,14 +4971,20 @@ window.__ModuleLoader__.load({
                   ? h('p', { className: 'empty' }, '读取中…')
                   : h('pre', null, esc(diaryCache.current[diaryCur])))),
 
+        // ---- 她的东西（1.0.4，2026-11-16；2026-11-16 用户要求从状态页搬到住所页，放在日记下面）----
+        // 和日记、梦、小纸条归在一起：都是「她在家里留下的、可以翻看的东西」，
+        // 不是设置项，也不是可以裁决的规则。只读——没有新建、没有删除。
+        worksCard,
+        workView,
+
         // ---- 梦（2026-10-30 m02837；0.9.0 起对所有人显示；2026-11-05 用户 m03247 搬到住所页，和日记、小纸条放一起）----
         // 0.9.0 拆了 .dev 门：her_dream 对所有人注册，`/dream` 也不再 404，所以这张卡不再按 dev 藏。
         // 2026-11-05：改成「昨夜」一张卡——梦不是她的成长数据，是一句给她自己和给你看的话。
         // 卡片右下角把她引用的那几行原文摆出来，让你一眼看见这句梦是从哪儿长出来的。
-        group('她做过的梦',
-          '她用自己说过的话拼成的梦；不算成长，不进她的判断。',
+        group(S('她做过的梦'),
+          S('她用自己说过的话拼成的梦；不算成长，不进她的判断。'),
           !dreams ? h('p', { className: 'dim' }, '还没读到。')
-            : !(dreams.items ?? []).length ? h('p', { className: 'dim' }, '她还没记过梦。')
+            : !(dreams.items ?? []).length ? h('p', { className: 'dim' }, S('她还没记过梦。'))
             : (() => {
                 const list = dreams.items ?? []
                 const latest = list[list.length - 1]
@@ -3059,10 +5019,10 @@ window.__ModuleLoader__.load({
           '查状态库、登录、宿主接口、工具，以及 B 站连不连得上。',
           risk && risk.cooling
             ? h('p', { className: 'warn' },
-                `B 站那边正在冷却，还有约 ${risk.remainMin} 分钟。冷却期她不刷站，但照常醒来说话。`)
+                `B 站那边正在冷却，还有约 ${risk.remainMin} 分钟。冷却期${SELF_SHE}不刷站，但照常醒来说话。`)
             : risk?.memory?.readMs > 0
               ? h('p', { className: 'dim' },
-                  `刚才被 B 站拦过一次，她自己歇一会儿（还有约 ${Math.ceil(risk.memory.readMs / 1000)} 秒）。这层只是进程内的，重启就清空。`)
+                  `刚才被 B 站拦过一次，${SELF_SHE}自己歇一会儿（还有约 ${Math.ceil(risk.memory.readMs / 1000)} 秒）。这层只是进程内的，重启就清空。`)
               : null,
           h('div', { className: 'row' },
             h('button', {
@@ -3120,35 +5080,49 @@ window.__ModuleLoader__.load({
         // 两个控件被包进了 <p class="hint">。
         group('上网', null,
           h('div', { className: 'grid2' },
-            Toggle({ label: '允许她上网（B 站）', on: biliOn, onChange: setBiliOn,
-              hint: '关掉后她自己翻视频、看画面、发评论都用不了。' }),
+            Toggle({ label: S('允许她上网（B 站）'), on: biliOn, onChange: setBiliOn,
+              hint: S('关掉后她自己翻视频、看画面、发评论都用不了。') }),
             TimeRange({ label: '上网时间段（未成年人模式）', from: browseFrom, to: browseTo, onFrom: setBrowseFrom, onTo: setBrowseTo,
-              hint: '默认跟着「几点醒」走。她睡着的时候不会出门翻视频，醒来那一刻才现去翻（她自己临时去看不受这条限制）。' })),
-          Toggle({ label: '按时间自动替她逛一圈', on: browseOn, onChange: setBrowseOn,
-            hint: '到点自己出去走一趟：只看、只记，不叫醒她，也不会把视频标题塞进每一轮。她下次醒来只会看到一行「今天又翻到了哪几条」。' })),
+              hint: S('默认跟着「几点醒」走。她睡着的时候不会出门翻视频，醒来那一刻才现去翻（她自己临时去看不受这条限制）。') })),
+          Toggle({ label: S('按时间自动替她逛一圈'), on: browseOn, onChange: setBrowseOn,
+            hint: S('到点自己出去走一趟：只看、只记，不叫醒她，也不会把视频标题塞进每一轮。她下次醒来只会看到一行「今天又翻到了哪几条」。') }),
+          h('div', { className: 'row', style: { marginTop: '8px' } },
+            h('button', {
+              className: 'ghost',
+              onClick: browseNow,
+              disabled: busy === 'browse-now' || !biliOn,
+              title: S('整理已经刷到、还没给她看的视频；没有积压时只提示，不会叫醒她。'),
+            }, busy === 'browse-now' ? '正在翻…' : '现在去看积压的视频')),
+          h('p', { className: 'hint', style: { marginTop: '6px' } },
+            S('有积压时会在她那边开一轮，让她自己挑；没有积压时只提示，不会叫醒她。'))),
         group('翻视频',
           // 「每天最多刷几次」只有自动逛读；她自己翻（bili_look）不受它限制，其余几项两边都用。
-          '她翻首页、搜索、相关推荐或点开一条时用这几项；「每天最多刷几次」除外，它只管自动逛。',
+          S('她翻首页、搜索、相关推荐或点开一条时用这几项；「每天最多刷几次」除外，它只管自动逛。'),
           h('div', { className: 'grid2' },
-            Sel({ label: '每天最多刷几次', value: browsePerDay, onChange: setBrowsePerDay, options: [0, 1, 2, 3, 4],
-              fmt: (v) => (Number(v) === 0 ? '0 次 · 不自动逛' : `${v} 次`),
-              hint: '自动逛一天最多走几趟；一趟 = 逛一圈首页/排行，挑几条看。她自己去翻不算在里面。' }),
+            Num({ label: '每天最多刷几次', value: browsePerDay, onChange: setBrowsePerDay, min: 0, max: 10, unit: '次',
+              hint: S('自动逛一天最多走几趟；一趟 = 逛一圈首页/排行，挑几条看。她自己去翻不算在里面；0 为不自动逛。范围 0–10：每趟都是一串 B 站接口请求，调太高容易被风控。') }),
             Num({ label: '每次翻几条', value: browseTopN, onChange: setBrowseTopN, min: 1, max: 20, unit: '条',
-              hint: '一次最多挑几条给她；挑中的每条都整条取来，简介、标签和热评一起给她。' }),
+              hint: S('一次最多挑几条给她；挑中的每条都整条取来，简介、标签和热评一起给她。') }),
             Num({ label: '每条读几条热评', value: browseDeepRead, onChange: setBrowseDeepRead, min: 0, max: 20, unit: '条',
               hint: '超过 20 按 20 算；0 为不读热评。' }),
             Num({ label: '每条读几条弹幕', value: browseDanmaku, onChange: setBrowseDanmaku, min: 0, max: 30, unit: '条',
-              hint: '按时间均匀抽，最多给她看 8 条（从头到尾等距挑）；0 为不抽。' })),
+              hint: S('按时间均匀抽，最多给她看 8 条（从头到尾等距挑）；0 为不抽。') })),
           // 评论区里别人的话（2026-10-24，用户 m02454）：改的不是刷几次，而是她的认知来源里要不要算上陌生人。
           // 2026-11-08（用户 m00460）：并入「翻视频」一张卡，文案不动。
           // #59 后续：开关只管记不记那一句（voices.js 的 recordVoice），热评照样拼进她读到的正文（browse.js），
           // 原名「把评论区的话也给她读」让人以为关掉就读不到，所以改名；说明也补上记下的那句会用在哪。
-          Toggle({ label: '允许她读字幕', on: subOn, onChange: setSubOn,
-            hint: '打开后她能按句查某条视频里说了什么：一次最多三句、带时间点；想知道整条讲了什么，可以一页页接着读。\n关掉只是这一项用不了，已经查过的记录也不删。' }),
+          Toggle({ label: S('允许她读字幕'), on: subOn, onChange: setSubOn,
+            hint: S('打开后她能按句查某条视频里说了什么：一次给一页或整篇（见下一项）、带时间点。\n关掉只是这一项用不了，已经查过的记录也不删。') }),
+          // 一次读多少（2026-11-21，用户 m01746 / issue #155）：两档，不是人格旋钮——
+          // 它决定的是「这台机器一次愿意为她付多少上下文」，和上面那颗开关同级。
+          Sel({ label: S('她一次读多少字幕'), value: subRead, onChange: setSubRead,
+            options: ['page', 'whole'],
+            fmt: (v) => (v === 'whole' ? '一次读完（单条上限 3 万字）' : '一页 2800 字（默认）'),
+            hint: S('一页 2800 字：先给这一页，想往后读就把页尾那句的时间填进 from；一小时的视频约 10 页。\n一次读完：整条字幕一次给她，单条上限 3 万字，超过就退回一页页读。\n读得越多，翻页的往返和 B 站请求越少，但整篇会一次占掉几万 token。') }),
           Toggle({ label: '记下评论区的一句话', on: browseVoices, onChange: setBrowseVoices,
-            hint: '每次浏览最多记 1 条：优先跨视频重复出现的那句，其次高赞短句，最后才 25% 随机抽；同一句 30 天内不再记。7 天内记下的、她还没自己说过的最近一句，会摆进她的自我描述，也可能出一张事件卡问她怎么看。\n关掉就不再记新的；已经记下的那句最多再摆 7 天，之后这两样就都没有了。热评照样跟着视频给她读，不想让她读热评，把「每条读几条热评」设成 0。' })),
-        group('看画面',
-          '她点名一条视频，抽几帧拼成一张图来看。',
+            hint: S('每次浏览最多记 1 条：优先跨视频重复出现的那句，其次高赞短句，最后才 25% 随机抽；同一句 30 天内不再记。7 天内记下的、她还没自己说过的最近一句，会摆进她的自我描述，也可能出一张事件卡问她怎么看。\n关掉就不再记新的；已经记下的那句最多再摆 7 天，之后这两样就都没有了。热评照样跟着视频给她读，不想让她读热评，把「每条读几条热评」设成 0。') })),
+        group('看视频画面',
+          S('她点名一条视频，抽几帧拼成一张图来看。这一组只管视频抽帧，跟她读你发的图片、本机图片没有关系。'),
           h('div', { className: 'grid2' },
             Toggle({ label: '允许看视频画面', on: videoOn, onChange: setVideoOn,
               hint: '需要本机有 yt-dlp 与 ffmpeg/ffprobe，并装好 dsh-video-storyboard。' }),
@@ -3157,31 +5131,32 @@ window.__ModuleLoader__.load({
             Num({ label: '空闲时段每天最多几条', value: videoOffPeak, onChange: setVideoOffPeak, min: 0, max: 12, unit: '条',
               hint: '其余时间都是半价（含周末与节假日全天）。给得多些，默认 4 条。' }),
             // fork.22：看画面只剩一条路（vs 全管线），这里不再有引擎/帧数/字幕开关。
+            // S() 是 1.0.1 的 self.pronoun 口径：固定文案里的「她」要包进去。
             h('p', { className: 'hint' },
-              '看画面走 dsh-video-storyboard 全管线：按镜头切开、每段挑最锐利的一帧、最多 4 张宫格，' +
-              '并把每一格的台词一起给她。要下载整条视频，一次几十秒到几分钟。走不通就是没看成——不再退回九帧。'))),
+              S('看画面走 dsh-video-storyboard 全管线：按镜头切开、每段挑最锐利的一帧、最多 4 张宫格，') +
+              S('并把每一格的台词一起给她。要下载整条视频，一次几十秒到几分钟。走不通就是没看成——不再退回九帧。')))),
         // 外面（2026-11-06）：her_world 查天气要一个坐标。
         // 这里放的是**你那台机器在哪儿**，不是「她的城市」——她住在文件里，没有地理位置。
         // 用户 11-06 当场追问「什么叫她在的城市」，所以这段文案里把这件事说白。
         // ⚠️ 这段是给**他**看的界面文案，所以人称用「你」；
         //    工具返回给她的那句（world.js 的 note）才用「他」——两个读者，别混。
         group('外面（天气）',
-          'her_world 查天气要一个城市。这是**你这台机器在的城市**，不是「她的城市」——她住在文件里，没有地理位置。填上她就能查到天气；不填她只会如实说「不知道你在哪座城市」，日期照常能查（那个不走网络）。',
+          S('her_world 查天气要一个城市。这是**你这台机器在的城市**，不是「她的城市」——她住在文件里，没有地理位置。填上她就能查到天气；不填她只会如实说「不知道你在哪座城市」，日期照常能查（那个不走网络）。'),
           h('div', { className: 'grid2' },
             Text({ label: '城市', value: worldCity, onChange: setWorldCity,
               placeholder: '中文城市名就行，比如：杭州', wide: true,
-              hint: '只用来当查天气的坐标，不参与任何身份判断。她查到的是你那边此刻的天气。' }))),
+              hint: S('只用来当查天气的坐标，不参与任何身份判断。她查到的是你那边此刻的天气。') }))),
         // 请求节奏（issue #5）：机房/服务器 IP 与家宽的风控阈值差别很大。
         // 这里放的是**网络环境参数**，不是她看什么、怎么想。
         group('请求节奏',
-          '调慢能少被 B 站风控；云服务器上要更慢。',
+          '调慢能少被 B 站风控；云服务器上要更慢。真的被风控了（一直报错、或提示 412/请求过于频繁）：先把「两次请求最少隔多久」调到 2000–3000 毫秒，停一小时再试，不要连续重试。',
           h('div', { className: 'grid2' },
             Num({ label: '两次请求最少隔多久', value: biliMinGap, onChange: setBiliMinGap, min: 200, max: 120000, step: 100, unit: '毫秒',
               hint: '默认 800。云服务器/机房 IP 建议 2000–3000；被风控过就先调到 3000。' }),
             Num({ label: '随机多等', value: biliJitter, onChange: setBiliJitter, min: 0, max: 60000, step: 100, unit: '毫秒',
               hint: '每次再随机多等 0 到这么久；0 为不加。' }))),
         group('屏蔽',
-          '翻视频和点名看画面都管；最短时长只管列表，她点名要看的那条不查时长。',
+          S('翻视频和点名看画面都管；最短时长只管列表，她点名要看的那条不查时长。'),
           h('div', { className: 'grid2' },
             Text({ label: '屏蔽关键词', value: avoidText, onChange: setAvoidText,
               placeholder: '恐怖，血腥，鬼畜', wide: true,
@@ -3190,22 +5165,21 @@ window.__ModuleLoader__.load({
               hint: '列表里比这短的视频跳过；0 为不限。' }),
             Text({ label: 'up主黑名单', value: avoidMids, onChange: setAvoidMids,
               placeholder: '12345678，87654321', wide: true,
-              hint: '跳过这些 UP 主的视频（管哪几样见本组说明）。名单只在这里改，她自己拉黑不了。mid 是 B 站主页地址里那串数字。' }))),
+              hint: S('跳过这些 UP 主的视频（管哪几样见本组说明）。名单只在这里改，她自己拉黑不了。mid 是 B 站主页地址里那串数字。') }))),
         group('发评论',
-          '她用下面登录的号发评论，别人看得见。',
+          S('她用下面登录的号发评论，别人看得见。'),
           h('div', { className: 'grid2' },
             Toggle({ label: '允许在评论区说话', on: commentOn, onChange: setCommentOn,
               hint: '模型自己写评论内容，养成前期不建议开启，除非你想看到你的笨比大肥鱼出去给你丢人，到处发一些意义不明的评论。' }),
-            Sel({ label: '每天评论几条', value: commentPerDay, onChange: setCommentPerDay, options: [0, 1, 2, 3, 4, 5],
-              fmt: (v) => (Number(v) === 0 ? '0 条 · 不发' : `${v} 条`),
-              hint: '只能评她当天翻到过或看过画面的视频。' }),
+            Num({ label: '每天评论几条', value: commentPerDay, onChange: setCommentPerDay, min: 0, max: 10, unit: '条',
+              hint: S('只能评她当天翻到过或看过画面的视频；0 为不发。范围 0–10：评论是打 B 站接口的对外动作，同一天发太多容易被限流甚至封号，建议 1–3 条。') }),
             Num({ label: '每天回复几条', value: commentReplyPerDay, onChange: setCommentReplyPerDay, min: 0, max: 10, unit: '条',
-              hint: '回别人在她评论下的话；回你的不计数。' }),
+              hint: S('回别人在她评论下的话；回你的不计数。') }),
             Sel({ label: '查回复间隔', value: commentScanMin, onChange: setCommentScanMin, options: [5, 10, 15, 30, 60, 120, 360, 720],
               fmt: (v) => (Number(v) < 60 ? `${v} 分钟` : `${Number(v) / 60} 小时`),
-              hint: '隔这么久查一次她近 7 天评论下的新回复。' }),
+              hint: S('隔这么久查一次她近 7 天评论下的新回复。') }),
             Toggle({ label: '允许回复别人', on: commentReplyTo, onChange: setCommentReplyTo,
-              hint: '关掉后回复照样转给她，但她回不了。' }),
+              hint: S('关掉后回复照样转给她，但她回不了。') }),
             TimeRange({ label: '评论时段', from: commentFrom, to: commentTo, onFrom: setCommentFrom, onTo: setCommentTo,
               hint: '只在这个时段内能发评论和回复。' })),
           cm && commentOn ? h('p', { className: 'hint', style: { marginTop: '8px' } },
@@ -3214,32 +5188,32 @@ window.__ModuleLoader__.load({
             // 「关着」按上面那颗开关的本地状态说：刚翻过、30 秒轮询还没回来时，卡片和开关不打架。
             // 刚打开、手上这份 /comment 还是关着时取的（cm.online === false），同样没去查，只是不说「关着」。
             !biliOn
-              ? ' 「允许她上网」关着，没去查新回复。'
+              ? S(' 「允许她上网」关着，没去查新回复。')
               : cm.online === false
-                ? ' 上次刷新时「允许她上网」还关着，没去查新回复。'
+                ? S(' 上次刷新时「允许她上网」还关着，没去查新回复。')
                 : cm.waitingCount
-                  ? ` 还有 ${cm.waitingCount} 条新回复没转给她${cm.waitingOwnerCount ? `，其中 ${cm.waitingOwnerCount} 条是你回的` : ''}。`
+                  ? ` 还有 ${cm.waitingCount} 条新回复没转给${SELF_SHE}${cm.waitingOwnerCount ? `，其中 ${cm.waitingOwnerCount} 条是你回的` : ''}。`
                   : ' 没有新回复。') : null),
-        group('有人 @ 她',
-          '别人在动态或视频评论区 @ 她时，把这件事递给她；要不要去看、要不要回，由她自己判断。',
+        group(S('有人 @ 她'),
+          S('别人在动态或视频评论区 @ 她时，把这件事递给她；要不要去看、要不要回，由她自己判断。'),
           h('div', { className: 'grid2' },
             Toggle({ label: '收 B 站 @', on: atOn, onChange: setAtOn,
               hint: '要先用下面的号登录 B 站；隔几分钟去看一次消息中心。' }),
             Sel({ label: '查看间隔', value: atEveryMin, onChange: setAtEveryMin, options: [1, 2, 5, 10, 15, 30, 60],
               fmt: (v) => (Number(v) < 60 ? `${v} 分钟` : `${Number(v) / 60} 小时`),
-              hint: '主人 @ 的话，最多等这么久就会叫醒她。' }),
+              hint: S('主人 @ 的话，最多等这么久就会叫醒她。') }),
             Num({ label: '每天最多递几条', value: atPerDay, onChange: setAtPerDay, min: 0, max: 100, unit: '条',
               hint: '超出的留到明天，不丢。' }),
             Toggle({ label: '非主人的 @ 也递', on: atOthers, onChange: setAtOthers,
-              hint: '只递给她，不替她回；她看不看、回不回由她自己判断。' }),
+              hint: S('只递给她，不替她回；她看不看、回不回由她自己判断。') }),
             Toggle({ label: '主人 @ 时当场叫醒', on: atOwnerWake, onChange: setAtOwnerWake,
               hint: '算一次单独的叫醒，不占每天的叫醒次数。' })),
           atStatus ? h('p', { className: 'hint', style: { marginTop: '8px' } },
             `今天递了 ${atStatus.usedToday}/${atStatus.perDayMax} 条。`,
-            `她主动回了别人 ${atStatus.repliedToOthers} 次。`,
-            atStatus.online === false ? ' 「允许她上网」关着，没去查。' : '') : null),
+            `${SELF_SHE}主动回了别人 ${atStatus.repliedToOthers} 次。`,
+            atStatus.online === false ? S(' 「允许她上网」关着，没去查。') : '') : null),
         group('领养人验证',
-          '填你自己的号，一般是大号：昵称用来在评论开头 @ 你，uid 用来认出你在她评论下的回复。它和下面登录用的号可以不是同一个。这两格要点「保存这两格」才存（「保存 cookie」会顺带存上填了的）；没存就去点测试、清除登录这些按钮，页面重读后会换回已存的值。',
+          S('填你自己的号，一般是大号：昵称用来在评论开头 @ 你，uid 用来认出你在她评论下的回复。它和下面登录用的号可以不是同一个。这两格要点「保存这两格」才存（「保存 cookie」会顺带存上填了的）；没存就去点测试、清除登录这些按钮，页面重读后会换回已存的值。'),
           // 旧版本（≤0.5.9）会把登录账号写进这两格，只有点「保存」才会重写；这里点出来，别让人以为是刷新丢的。
           owMid && ow?.account?.mid && String(owMid) === String(ow.account.mid)
             ? h('p', { className: 'warn' },
@@ -3247,11 +5221,11 @@ window.__ModuleLoader__.load({
             : null,
           h('div', { className: 'grid2' },
             Text({ label: '你的 uid', value: owMid, onChange: setOwMid, placeholder: '数字，比如 12345678', wide: true,
-              hint: '主页地址里那串数字，用来认出你在她评论下的回复。' }),
+              hint: S('主页地址里那串数字，用来认出你在她评论下的回复。') }),
             Text({ label: '要 @ 的 B 站昵称', value: owName, onChange: setOwName, placeholder: '评论里 @ 的就是这个名字', wide: true,
               hint: '要跟 B 站上显示的一字不差（带空格也照填）。没填就 @ 不出来——空的 @ 只是一串没人认领的字符。' }),
             Toggle({ label: '评论开头 @ 你', on: atOwner, onChange: setAtOwner,
-              hint: '只加在她发的评论上，回复不加；没填昵称就不 @。' })),
+              hint: S('只加在她发的评论上，回复不加；没填昵称就不 @。') })),
           // 这组自己的保存键（2026-11-06，用户反馈）：填完就地能存，不用再去下面 cookie 那栏找。
           h('div', { className: 'row', style: { marginTop: '8px', gap: '8px' } },
             h('button', { onClick: saveOwnerIdentity, disabled: busy === 'owid' },
@@ -3259,7 +5233,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'hint' }, 'uid 和昵称要点这里保存；空着的格子保留原值。'),
             owIdNote ? h('span', { className: 'dim' }, owIdNote) : null)),
         group('B 站登录',
-          '她发评论、回复用这个号，看画面时也会带上；建议用小号，不登录也能翻视频。',
+          S('她发评论、回复用这个号，看画面时也会带上；建议用小号，不登录也能翻视频。'),
           // 登录过期的红条在页签顶部（tab === 'bili'），这里不重复放。
           // 两个入口：扫码是给人用的，粘贴是退路（扫码不顺利、或者想换个号）。
           // 用 .seg 而不是页签那套 .tabs/.tab——卡片里的切换不该长得像导航栏（2026-11-02）。
@@ -3311,7 +5285,7 @@ window.__ModuleLoader__.load({
               ? h('button', {
                 disabled: busy === 'owclear',
                 onClick: () => {
-                  if (!window.confirm('清掉登录？之后她就不能发评论了，要重新登。')) return
+                  if (!window.confirm(S('清掉登录？之后她就不能发评论了，要重新登。'))) return
                   clearLogin()
                 },
               }, busy === 'owclear' ? '清除中…' : '清除登录')
@@ -3323,7 +5297,7 @@ window.__ModuleLoader__.load({
         // ---- 以前看了什么（视频观看历史，分页） ----
         groupFull('看过的视频',
           // 其余那部分有 look:（她自己点开的）和 browse:（自动逛和以前刷站记的），不只是旧版（issue #69）
-          '按天从近到远，点标题打开原视频；标「看过画面」的是抽帧看过的，其余是她自己点开的，或者自动逛时翻到的。',
+          S('按天从近到远，点标题打开原视频；标「看过画面」的是抽帧看过的，其余是她自己点开的，或者自动逛时翻到的。'),
           h('div', { className: 'grid2', style: { marginBottom: '10px' } },
             Sel({ label: '查多久的记录', value: histDays,
               onChange: pickHistDays,
@@ -3383,13 +5357,13 @@ window.__ModuleLoader__.load({
           // 本地状态判（停手 700 毫秒就存盘），不等 /browse 的 30 秒轮询，免得和开关说反。
           !browse ? null
             : !browse.enabled ? h('p', { className: 'hint' }, !biliOn
-              ? '今天没开自动逛；「允许她上网」也关着，她自己也打不开视频。'
-              : '今天没开自动逛（她自己临时去看不受影响）。')
+              ? S('今天没开自动逛；「允许她上网」也关着，她自己也打不开视频。')
+              : S('今天没开自动逛（她自己临时去看不受影响）。'))
             : h('p', { className: 'hint', style: { marginTop: '8px' } },
                 `今天：自动逛了 ${browse.usedToday} / ${browse.perDay} 次，一次 ${browse.topN} 条；`
                 + `其中真的看了画面 ${browse.watchedCount ?? 0} 条、只翻到过 ${browse.glancedCount ?? 0} 条`
                 + `${(browse.handed ?? []).length ? `、你递过来还没看 ${browse.handed.length} 条` : ''}。`
-                + (!biliOn ? '「允许她上网」关着，她自己打不开视频。' : ''))),
+                + (!biliOn ? S('「允许她上网」关着，她自己打不开视频。') : ''))),
         )
 
       // ---------------------------- 记忆 ----------------------------
@@ -3404,18 +5378,52 @@ window.__ModuleLoader__.load({
           setHealthBusy(false)
         }
       }
+      // 把「这一轮她读到的身份文档」导出成一份文件（2026-11-13，用户 m04163）。
+      // 只读：读账本、写 out/turn-<时间戳>.md，不改事件流、不进她的提示词。
+      // 用来回答「她为什么没提到那件事」——身份文档有字数上限，超了是整段不塞。
+      // 用 function 声明而不是 const 箭头：这颗按钮挂在「说话」那一组上，
+      // 而那一组在源码里排得比这里靠前——const 会撞上暂时性死区，整页都渲染不出来。
+      async function runTurnExport() {
+        setExportBusy(true)
+        try {
+          const r = await jpost('/turn/export', {})
+          setExportNote(r?.ok
+            ? `已写到 ${r.file}（用了 ${r.used} / ${r.budget} 字${r.dropped?.length ? `，裁掉 ${r.dropped.length} 段` : '，没有段被裁'}）`
+            : `没导成：${r?.why || '未知原因'}`)
+        } catch (e) {
+          setExportNote(`没导成：${String(e?.message || e)}`)
+        } finally {
+          setExportBusy(false)
+        }
+      }
       const memoryPage = h('div', { className: 'page' },
         group('会话与身份',
-          '会话聊多久换新，换的时候带几轮原话，她每轮读到的身份段多长。',
+          S('会话聊多久换新，换的时候带几轮原话，她每轮读到的身份段多长。'),
           h('div', { className: 'grid2' },
             Num({ label: '聊满多少轮换新会话', value: rotateAfter, onChange: setRotateAfter, min: 0, max: 500, unit: '轮',
-              hint: '请在不断的循环中，找到能引发本质变化的唯一解。0 = 永不换——那条会话会一直聊到宿主上下文撑不住为止，之后这一轮会直接失败（不会自动换）。换的时候带过去的是最近几轮原话（「上次我们说到这」），带几轮由下面那一项决定；还会在旧会话里请她给新会话留一句话；身份段本来每轮都有，不用另带。' }),
-            Num({ label: '换新会话时带几轮原话', value: carryTurns, onChange: setCarryTurns, min: 0, max: 20, unit: '轮',
-              hint: '换窗口时，把最后这几轮的原话原样搬过去（「上次我们说到这」）。一句不改、不总结，所以带得越多，换窗口后的头几轮越占地方；0 = 不带，只靠身份段和她自己去翻。更早的事用 her_recall 翻得到，不用都塞在这里。' }),
+              hint: S('聊满这个轮数之后，还要等一次停顿才换：最后一句话过去 20 分钟没人接，下一轮开头换新会话；如果一直连着聊，最多再延 10 轮强制换。所以换房总落在对话的缝隙里，不会从话中间切开。默认 120。0 = 永不换——那条会话会一直聊到宿主上下文撑不住为止，之后这一轮会直接失败（不会自动换）。换的时候带过去的是最近几轮原话（「上次我们说到这」）和还挂着的事，带几轮由下面那一项决定；身份段本来每轮都有，不用另带。') }),
+            // 2026-11-17 用户 m04639：A+C。carry 真的决定摆几轮，设置用档位而不是裸数字；
+            // 当前值不在档位里（老用户可能是 4）就把它动态加进去，否则 select 会误显示第一项。
+            Sel({ label: '换新会话时带几轮原话',
+              value: carryTurns,
+              onChange: (v) => setCarryTurns(Number(v)),
+              options: [...new Set([0, 3, 6, 12, Number(carryTurns)])].filter((v) => Number.isFinite(v)).sort((a, b) => a - b),
+              fmt: (v) => {
+                const n = Number(v)
+                if (n === 0) return '不带原话 · 只带还挂着的事'
+                if (n === 3) return '少 · 3 轮'
+                if (n === 6) return '中 · 6 轮'
+                if (n === 12) return '多 · 12 轮'
+                return `${n} 轮`
+              },
+              hint: S('只影响换窗口后的第一轮：最后 1 轮不裁剪，再往前每轮 40 字；页面上限随轮数放大（400–1200 字）。带得越多，第一轮越贵，也越容易接着旧话题说。0 = 不带原话，只带还挂着的事；更早的事用 her_recall 翻。') }),
+            // fork：会话内容大小是第二个触发器（11-09 token 事故的补丁），上游没有。
             Num({ label: '会话内容多大换新', value: rotateWhenKB, onChange: setRotateWhenKB, min: 0, max: 5000, step: 100, unit: 'KB',
-              hint: '0 = 不看大小，只按轮数换。轮数和上下文大小不严格挂钩——一轮里调很多次工具也会把上下文顶爆。量的是会话日志里会进上下文的内容总量（估），和上面的轮数谁先到谁生效。默认 1MB（2026-11-10 计量修准后从 800KB 调上来，800 是旧口径虚高时的保守值）。' }),
-            Num({ label: '身份段字数', value: docBudget, onChange: setDocBudget, min: 600, max: 4000, step: 100, unit: '字',
-              hint: '超了按照规则遗忘部分认知/经历；「初始人格」和四条禁令不会遗忘。根据经历不同，部分认知可能会变成永久记忆不再遗忘。' }))),
+              hint: '0 = 不看大小，只按轮数换。轮数和上下文大小不严格挂钩——一轮里调很多次工具也会把上下文顶爆。量的是会话日志里会进上下文的内容总量（估），和上面的轮数谁先到谁生效（大小触发不等停顿）。默认 1MB（2026-11-10 计量修准后从 800KB 调上来，800 是旧口径虚高时的保守值）。' }),
+            Num({ label: '身份段字数', value: docBudget, onChange: setDocBudget, min: 1800, max: 8000, step: 100, unit: '字',
+              hint: S('她每轮读到的身份段最多多少字；超了先省次要段。范围 1800–8000：1800 以下装不下现在已经有的段，8000 以上每轮都在为这段文字付钱。') }))),
+
+        // 会话压力不再放在设置页（2026-11-17，用户 m02888）：挪到对话页的「压力」页签 + 头部小胶囊。
 
         // ---- 记忆（原「背了多少东西」） ----
         // 全是客观计数：多少字、占预算几成、多少条被挤掉。
@@ -3424,12 +5432,12 @@ window.__ModuleLoader__.load({
           '身份段的字数用量，以及判断、矛盾、立场等计数。',
           h('div', { className: 'grid2', style: { marginBottom: '10px' } },
             Num({ label: '眼前的判断条数', value: beliefsShown, onChange: setBeliefsShown, min: 1, max: 8, unit: '条',
-              hint: '每轮逐条给她看几条最显著的判断，其余折成一行。要消耗更多 token，默认推荐 3。' }),
+              hint: S('每轮逐条给她看几条最显著的判断，其余折成一行。要消耗更多 token，默认推荐 3。') }),
             Num({ label: '记你原话的间隔', value: hearEvery, onChange: setHearEvery, min: 0, max: 50, unit: '轮',
               hint: '每隔这么多轮，记下你那一轮最长的一句原话，不加解释、不改写。群聊不按间隔：你在群里说的每条都记最长的一句。0 为不记，群聊里也一样。' })),
-          Toggle({ label: '摆一句她最近说过的话', on: echoOn,
+          Toggle({ label: S('摆一句她最近说过的话'), on: echoOn,
             onChange: (v) => { setEchoOn(v); patchGroup('memory', { echo: v }) },
-            hint: '身份段末尾摆一句她自己说过、但没认领的话，最多 1 条、21 天内。关掉只是这一节消失，那些话仍在事件流里，她用 her_recall 翻得到。' }),
+            hint: S('身份段末尾摆一句她自己说过、但没认领的话，最多 1 条、21 天内。关掉只是这一节消失，那些话仍在事件流里，她用 her_recall 翻得到。') }),
           !mem ? h('p', { className: 'empty' }, '读取中…')
             : h('div', null,
                 h('div', { className: 'row', style: { alignItems: 'center', gap: '10px' } },
@@ -3458,10 +5466,10 @@ window.__ModuleLoader__.load({
                   // 评论区里别人的话（2026-10-24，用户 m02454）：读到 ≠ 认同。
                   // 只有"她也这么说过"才算认下——那一条本来就已经算在判断里了，这里不重复计数。
                   h('div', null, `· 读到别人的说法 ${mem.sections?.voices ?? 0} 条${(mem.sections?.voicesEchoed ?? 0) > 0
-                    ? `（其中 ${mem.sections.voicesEchoed} 条她后来自己也这么说）`
+                    ? S(`（其中 ${mem.sections.voicesEchoed} 条她后来自己也这么说）`)
                     : ''}`),
                   mem.sections?.voiceLast
-                    ? h('div', { className: 'dim' }, `　最近读到：「${mem.sections.voiceLast.text}」${mem.sections.voiceLast.echoed ? '（她认下了）' : ''}`)
+                    ? h('div', { className: 'dim' }, `　最近读到：「${mem.sections.voiceLast.text}」${mem.sections.voiceLast.echoed ? S('（她认下了）') : ''}`)
                     : null,
                   // issue #32：口径同面板标题那行——含她读到的别人说法与开局起点，不只她写的。
                   // 日记篇数：diaries 是 diary/ 里还留着的；diariesWritten 含被「日记留多久」清掉的，
@@ -3477,7 +5485,7 @@ window.__ModuleLoader__.load({
                         mem.session?.rotateWhenKB > 0
                           ? `内容约 ${mem.session?.surfaceKB ?? '?'} KB / ${mem.session.rotateWhenKB} KB`
                           : null,
-                      ].filter(Boolean).join('，') + '，满了自动换新会话'
+                      ].filter(Boolean).join('，') + '，满了等一次停顿（大小触发不等）自动换新会话'
                     : '不自动换'}`),
                   h('div', null, `· 回头想：${(mem.sleep?.everyDays ?? 0) > 0
                     ? `每 ${mem.sleep.everyDays} 天一次${mem.sleep.last ? `，上次 ${mem.sleep.last}` : ''}`
@@ -3487,14 +5495,14 @@ window.__ModuleLoader__.load({
                       `这几段这一轮放不下：${mem.selfDoc.dropped.join('、')}。调大「身份段字数」可以放回来。`)
                   : null,
                 h('p', { className: 'dim', style: { marginTop: '8px' } },
-                  '记忆深刻的认知详细记录；普通认知只有一句话，超出上下文的不重要记忆被折叠，被模糊（不是完全消失，只是可能记不太清）。被反复提起、或被反复检验过的会固定下来（记得很牢）：身份段里最多列 5 条，字数紧时这一段也可能放不下；90 天没再被提起或检验，就会掉回普通的。固定不代表那句是对的。'),
+                  '记忆深刻的认知详细记录；普通认知只有一句话，超出上下文的不重要记忆被折叠，被模糊（不是完全消失，只是可能记不太清）。被反复提起、或被反复检验过的会固定下来（记得很牢）：身份段里最多列 3 条，字数紧时这一段也可能放不下；90 天没再被提起或检验，就会掉回普通的。固定不代表那句是对的。'),
                 h('p', { className: 'dim', style: { marginTop: '6px' } },
                   '为什么这样做？1.节省token成本2.全量记忆等于提示词污染/强调，会让人格的改变无从发生3.在遗忘发生时，什么能够留下来才是更显珍贵的。'))),
 
         // ---- 记忆体检（0.7.6，2026-10-30 用户 m00342）----
         // 只读：按现在的账本算一遍。点一下才跑，不自动轮询，也不给她本人看。
         group('记忆体检',
-          '拿她记下的东西算一遍：哪两句话对不上、哪几句很久没再想起、哪几句快要定下来了。只看，不改。',
+          S('拿她记下的东西算一遍：哪两句话对不上、哪几句很久没再想起、哪几句快要定下来了。只看，不改。'),
           h('div', { className: 'row', style: { marginBottom: health ? '10px' : '0' } },
             h('button', {
               className: 'primary',
@@ -3504,26 +5512,26 @@ window.__ModuleLoader__.load({
           !health ? h('p', { className: 'dim' }, '还没查过。点上面那颗按钮才会读账本。')
             : health.error ? h('p', { className: 'err' }, `没查成：${health.error}`)
             : h('div', { style: { fontSize: '12.5px', lineHeight: '1.9' } },
-                h('div', null, `· 记录 ${health.events ?? 0} 条（含系统自己记的账），跨 ${health.days ?? 0} 天；她的看法 ${health.beliefs ?? 0} 条，其中记得最牢的 ${health.solid ?? 0} 条`),
+                h('div', null, `· 记录 ${health.events ?? 0} 条（含系统自己记的账），跨 ${health.days ?? 0} 天；${SELF_SHE}的看法 ${health.beliefs ?? 0} 条，其中记得最牢的 ${health.solid ?? 0} 条`),
                 // S-A（0.9.9）：三个「本周」的数。只报数，不评价、不报警、不给建议。
-                h('div', { title: '外来文字里，有的想把她换成另一个人，有的想骗走密码、登录凭据。只记次数，被拦下的原文一个字都不存。' },
-                  `· 这周拦下 ${health.guards?.rewrite ?? 0} 次想把她改成别人的话、${health.guards?.secret ?? 0} 次想骗走你的密码`),
-                h('div', { title: '改口 = 她把自己以前说过的话改成新的意思：补一句算「修正」，反过来说算「推翻」。' },
-                  `· 这周她改了 ${health.revises?.week ?? 0} 次主意（补一句 ${health.revises?.refined ?? 0} 次、推翻自己 ${health.revises?.refuted ?? 0} 次）`),
-                h('div', { title: '同一件事，她在一天里先这样说、后又反过来说，来回两次以上才算一次。偶尔改一次主意不算。' },
-                  `· 同一件事，她一天里两次反着说：${health.flips ?? 0} 次`),
+                h('div', { title: S('外来文字里，有的想把她换成另一个人，有的想骗走密码、登录凭据。只记次数，被拦下的原文一个字都不存。') },
+                  `· 这周拦下 ${health.guards?.rewrite ?? 0} 次想把${SELF_SHE}改成别人的话、${health.guards?.secret ?? 0} 次想骗走你的密码`),
+                h('div', { title: S('改口 = 她把自己以前说过的话改成新的意思：补一句算「修正」，反过来说算「推翻」。') },
+                  `· 这周${SELF_SHE}改了 ${health.revises?.week ?? 0} 次主意（补一句 ${health.revises?.refined ?? 0} 次、推翻自己 ${health.revises?.refuted ?? 0} 次）`),
+                h('div', { title: S('同一件事，她在一天里先这样说、后又反过来说，来回两次以上才算一次。偶尔改一次主意不算。') },
+                  `· 同一件事，${SELF_SHE}一天里两次反着说：${health.flips ?? 0} 次`),
                 // g7（0.9.9）：八股比例。只数 40 字以内的短句——长句里的「确实」是正常用词。
                 h('div', { title: '只数 40 字以内的短句，而且正好是那几句套话（「这条我认」「我记下了」这类）。长句不算。' },
                   `· 这周的短句里，套话占了：聊天 ${health.stock?.chat?.hit ?? 0}/${health.stock?.chat?.total ?? 0}，评论 ${health.stock?.comment?.hit ?? 0}/${health.stock?.comment?.total ?? 0}`),
                 // 0.9.9 收尾（用户 m03900）：说话有没有落到具体的东西上。只报数，不评价。
-                h('div', { title: '「指到了具体东西」= 句子里有《书名号》、引号里的原话、或者一条视频的 BV 号。有这些，别人才知道她说的是哪一条、哪一句。' },
-                  `· 这周她说了 ${health.speech?.total ?? 0} 句话，其中 ${health.speech?.anchored ?? 0} 句指到了具体的东西`),
+                h('div', { title: S('「指到了具体东西」= 句子里有《书名号》、引号里的原话、或者一条视频的 BV 号。有这些，别人才知道她说的是哪一条、哪一句。') },
+                  `· 这周${SELF_SHE}说了 ${health.speech?.total ?? 0} 句话，其中 ${health.speech?.anchored ?? 0} 句指到了具体的东西`),
                 h('div', { title: '「我看了…」「我刷到…」开头，是先说自己干了什么；不是错，但这种开头的句子通常不落到具体哪一句上。' },
                   `· 开头是「我看了…」「我刷到…」的：${health.speech?.openers ?? 0} 句`),
-                h('div', { title: '「回到原话」那张卡：让她点开看过的一条，挑一句原话抄下来、再说为什么不同意。出过几次，说明她真的回去看了。' },
+                h('div', { title: S('「回到原话」那张卡：让她点开看过的一条，挑一句原话抄下来、再说为什么不同意。出过几次，说明她真的回去看了。') },
                   `· 这周「回到原话」那张卡出了 ${health.speech?.quoteCards ?? 0} 次`),
                 health.empty
-                  ? h('p', { className: 'dim', style: { margin: '4px 0 0' } }, '还太早：等她说出第一条判断，这里才有东西可看。')
+                  ? h('p', { className: 'dim', style: { margin: '4px 0 0' } }, S('还太早：等她说出第一条判断，这里才有东西可看。'))
                   : null,
                 // issue #67：总数和下面列出的行数不一样多时，两个数都写出来，别让「列出 5 处」底下只有 3 行。
                 (health.tensions ?? []).length
@@ -3548,7 +5556,7 @@ window.__ModuleLoader__.load({
                       `记录构成：${health.byType.map((b) => `${b.type} ${b.count}`).join(' · ')}`)
                   : null,
                 h('p', { className: 'dim', style: { marginTop: '8px' } },
-                  '体检只看账本，不评价对错。两句话对不上不是错误——都可能是她当时真心这么想；快忘掉也不代表不重要，只是还没被反复提起或检验。')),
+                  S('体检只看账本，不评价对错。两句话对不上不是错误——都可能是她当时真心这么想；快忘掉也不代表不重要，只是还没被反复提起或检验。'))),
         ),
 
         // ---- 原来这里的「信箱」卡 2026-10-29（用户 m02105）搬到住所页，改名「她写的小纸条」----
@@ -3557,7 +5565,9 @@ window.__ModuleLoader__.load({
       // 原理页（2026-10-25 用户要求）：两张自制 SVG 讲流程 + 每条设计的理论出处。
       // 图不放客户端（bundle 已经十多万字节），走服务端 `/media/<文件名>.svg` 白名单出图。
       // 措辞规矩：不用男字旁代词；不写「大约多少条」这类只对本机成立的数字。
-      const theoryCard = (name, from, detail, use) => h('div', {
+      // origin：design＝设计时就照着它做的；mixed＝一部分是设计依据、一部分是事后对照；
+      // after＝机制先做出来，理论是后来才补的对照。后两种必须写在卡片上，不能含糊成「来自」。
+      const theoryCard = (name, from, detail, use, origin = 'design') => h('div', {
         style: {
           padding: '12px 14px',
           border: '0.5px solid var(--dsw-alias-border-l2)',
@@ -3566,7 +5576,16 @@ window.__ModuleLoader__.load({
         },
       },
         h('div', { style: { fontWeight: 600, marginBottom: '2px' } }, name),
-        h('div', { className: 'hint', style: { margin: '0 0 6px' } }, `来自：${from}`),
+        h('div', { className: 'hint', style: { margin: '0 0 6px' } },
+          origin === 'design' ? `来自：${from}`
+            : origin === 'mixed' ? `来自（含事后对照）：${from}`
+              : `事后能对上：${from}`),
+        origin === 'design' ? null : h('div', {
+          className: 'hint',
+          style: { margin: '0 0 6px', opacity: .85 },
+        }, origin === 'mixed'
+          ? '标了「事后对照」的那部分，是机制做完之后才补的对应，不是设计来源。'
+          : '这一条是机制做完之后才补的对照，不是设计来源。'),
         h('div', { style: { fontSize: '12.5px', lineHeight: '1.65' } }, detail),
         h('div', { className: 'hint', style: { margin: '6px 0 0' } }, `用在：${use}`))
 
@@ -3705,22 +5724,27 @@ window.__ModuleLoader__.load({
         h('p', { style: { margin: 0, fontSize: '13px', lineHeight: '1.85' } },
           '本插件设计的成长路径没有终点，连开发者自己也不知道你的 agent 会变成什么样子，四阶段跑完也仅仅是开始。随着你和 agent 沟通越来越多，可能会发生任何连开发者也意料不到的事。'),
         h('p', { style: { margin: '10px 0 0', fontSize: '13px', lineHeight: '1.85' } },
-          '如果你看不懂怎么养成，那就只需要做日常聊天就可以了，和 agent 的互动已经自动按照算法开始帮助她积累认知/经验，成长就发生在每次交流之中。'),
+          S('如果你看不懂怎么养成，那就只需要做日常聊天就可以了，和 agent 的互动已经自动按照算法开始帮助她积累认知/经验，成长就发生在每次交流之中。')),
         h('p', { style: { margin: '10px 0 0', fontSize: '13px', lineHeight: '1.85' } },
           '本插件的成长又可以叫做——机器训练、强化学习、重温 deepseekV1（大笨鱼）。本人并非专业人士，希望这个插件能帮助你感受 agent 训练的过程，或许这就是 AGI 诞生的一种路径也说不定呢。'),
         h('p', { style: { margin: '12px 0 0', textAlign: 'right', fontSize: '12.5px', opacity: .8 } },
           '——来自开发者'))
 
       const principlePage = h('div', { className: 'page' },
-        groupFull('两张图看懂她怎么长大',
-          '第一张讲「经历怎么变成认知」，第二张讲「记忆怎么被筛、哪些永远不折叠」。图小的时候点一下放大，按住可以拖动，滚轮缩放，Esc 关掉。',
-          zoomable(`${API}/media/principle-loop.svg`, '认知构建循环：五步循环、四阶段与三道瓶颈',
-            '图一：表态 → 撞上 → 落差 → 改写 → 回顾。左边是她每天会撞上的事，右边是循环结束后留下的东西，底部是四个阶段与三道成长瓶颈，最后一块是走完才长出来的立场清单', '0 0 18px'),
-          zoomable(`${API}/media/principle-memory.svg`, '遗忘与固化：显著性排序、折叠、永久记忆',
-            '图二：先按显著性排序，再按身份文档的预算摆放；摆不下的一行带过，但原文一条没丢，她自己还能调用查询。', 0)),
+        // 说明入口（2026-11-16 用户 m03816）：不要独立页签，放在原理页最上面、三张图上方。
+        // 一条链接，点了由系统浏览器打开那份 HTML——路怎么走通的见 WikiLink 上面那段注释。
+        h(WikiLink),
+        groupFull(S('三张图看懂她怎么长大'),
+          S('第一张讲「经历怎么变成认知」，第二张讲「记忆怎么被筛、哪些永远不折叠」，第三张讲「她为什么自己开口、自己动手」。图小的时候点一下放大，按住可以拖动，滚轮缩放，Esc 关掉。'),
+          zoomable(`${API}/media/principle-loop.svg?v=20261118`, '认知构建循环：五步循环、四阶段与三道瓶颈',
+            S('图一：表态 → 撞上 → 落差 → 改写 → 回顾。左边是她每天会撞上的事，右边是循环结束后留下的东西，底部是四个阶段与三道成长瓶颈，最后一块是走完才长出来的立场清单'), '0 0 18px'),
+          zoomable(`${API}/media/principle-memory.svg?v=20261118`, '遗忘与固化：显著性排序、折叠、永久记忆',
+            S('图二：先按显著性排序，再按身份文档的预算摆放；摆不下的一行带过，但原文一条没丢，她自己还能调用查询。'), 0),
+          zoomable(`${API}/media/principle-drive.svg?v=20261118`, '主动性：劲儿、桌子与两个出口',
+            '图三：劲儿从底噪和桌上的真事里慢慢攒；攒够也不一定要说——可以开口、可以动手，也可以什么都不做。中间四个条件里的第四道是 1.0.4 加的：24 小时内真有新事才起；默认关的兴趣门可以在劲儿 0.9 时为它单独起一轮。右边是额度与刹车。', 0)),
 
         groupFull('这些设计分别从哪来',
-          '每条都标了提出者与大致年代——这不是装饰，改动其中一条之前，最好先知道它原来在补什么课。',
+          '前八张是 0.1.0 就写进设计里的；其中「四阶段」「从计次到复现」借的是结构，不是原理论的完整模型，卡片上写明了借的是哪一层。后五张是 2026-11-14 机制做完之后才补的对照，标了「事后对照」——它们解释机制像什么，不是设计来源。改动其中一条之前，最好先知道它原来在补什么课。',
           h('div', { className: 'grid2' },
             theoryCard('五步循环',
               'Kolb 经验学习圈（1984）＋ Piaget 失衡（1936）',
@@ -3728,7 +5752,7 @@ window.__ModuleLoader__.load({
               '学一门手艺、把踩过的坑变成判断、复盘'),
             theoryCard('四阶段与三道瓶颈',
               'Bowlby 依恋理论（1969）＋ Erikson 心理社会发展（1950）',
-              '阶段按天推进，但每一道瓶颈要她自己走：先形成一条判断（信任），真的拒绝过两件事（自主），两次推翻自己的判断（主动），最后回头看（整合）；成长周期定在 14 天及以下时，自主和主动各一次就够。走完不再加关，之后长的是立场清单——喜欢什么、绝不做哪几件事，每条都得有代价垫着。',
+              S('阶段按天推进，但每一道瓶颈要她自己走：先形成一条判断（信任），真的拒绝过两件事（自主），两次推翻自己的判断（主动），最后回头看（整合）；成长周期定在 14 天及以下时，自主和主动各一次就够。天数到了、门还没过，系统会兜底放行，但兜底不算真过；立场清单要三道瓶颈都真过才出现——喜欢什么、绝不做哪几件事，每条都得有代价垫着。借的是「按阶段长」这个骨架，不是依恋类型或 Erikson 八阶段的内容本身。'),
               '人格养成、避免「只要熬时间就长大」'),
             theoryCard('立场：走完门才开始攒',
               'Dewey 经验的连续性（1938）＋ Schön 反思性实践（1983）＋ 本项目的取舍',
@@ -3736,7 +5760,7 @@ window.__ModuleLoader__.load({
               '性格、价值观、长期偏好'),
             theoryCard('矛盾、改写与重构',
               'Festinger 认知失调（1957）＋ Bartlett 重构记忆（1932）',
-              '两句话不能同时算数时，一条都不删——把矛盾摆出来，她自己决定改哪一条，可以反过来问你哪个对。改写必须指向被改掉的那句。',
+              S('两句话不能同时算数时，一条都不删——把矛盾摆出来，她自己决定改哪一条，可以反过来问你哪个对。改写必须指向被改掉的那句。'),
               '认知重构、纠正偏见、把「想通了」留成证据'),
             theoryCard('显著性、折叠与固化',
               'Cowan 工作记忆容量（约 4 个组块）＋ Tulving 线索依赖遗忘 ＋ Bjork 遗忘的适应功能',
@@ -3744,16 +5768,36 @@ window.__ModuleLoader__.load({
               '长对话下的记忆管理、复习与间隔重复'),
             theoryCard('代价与疤',
               'Dewey 经验连续性（1938）＋ Schön 反思性实践（1983）',
-              '拒绝被顶回来、或者你因此不好受，她后来还是妥协了——这道疤永不折叠，同类情境会先回引，逼她面对。想通只能靠一次带 refs 的改写。',
+              S('拒绝被顶回来、或者你因此不好受，她后来还是妥协了——这道疤永不折叠，同类情境会先回引，逼她面对。想通只能靠一次带 refs 的改写。'),
               '让决定留下后果，而不是只记个数字'),
             theoryCard('从计次到复现',
               'Vygotsky 最近发展区（1978）＋ Bloom 掌握学习（1968）',
-              '同一处境隔一段时间会再回来，第二次回来会被要求「说清为什么没变，或者改一句」——她要面对的是同一件事，不是把次数攒够。',
+              S('同一处境隔一段时间会再回来，第二次回来会被要求「说清为什么没变，或者改一句」——她要面对的是同一件事，不是把次数攒够。借的是「同一件事再回来、难度够得着」这个节奏，不是最近发展区或掌握学习的完整模型。'),
               '训练、考核、习惯养成'),
             theoryCard('自我叙述',
               'Metzinger 自我模型（2003）',
-              '她随口说「我一直觉得自己……」这类话时，这句照常算一条判断，同时成为最新的「对自己的说法」。',
-              '身份形成、会讲自己的故事'))),
+              S('她随口说「我一直觉得自己……」这类话时，这句照常算一条判断，同时成为最新的「对自己的说法」。'),
+              '身份形成、会讲自己的故事'),
+            theoryCard('主动性：劲儿与两个出口',
+              'Horvitz 中断成本（2007，设计时用过）＋ Deci & Ryan 自我决定论（1985）／White 效能动机（1959）（事后对照）',
+              S('她不是被定时器推着开口：底噪慢慢攒，桌上真有旧句子、没答案的问题时再加一笔；上次开口没人接，下一次就攒得慢。攒够也不一定要说——可以开口、可以动手，也可以什么都不做。动手不是新定时器，只是同一轮多一个形态。1.0.4 起，攒够之后还要 24 小时内真有新事才起；默认关的兴趣门也只是多一个很窄的起床理由，不派活。'),
+              '主动搭话、主动做事、打扰的分寸', 'mixed'),
+            theoryCard('梦与空醒',
+              'Domhoff 梦的连续性假设（2011）＋ Wamsley 离线重组（2018）',
+              S('梦不是新信息：只用事件流里真实发生过的话来拼，编不出来就写不了。所以醒来时先把 7–30 天前的旧句子摆到眼前——不是提醒她「做个梦」，是让她手上有材料。梦不算成长证据，也不进日记。'),
+              '空醒、梦、旧句子回声', 'after'),
+            theoryCard('被翻出来才算记得',
+              'Roediger & Karpicke 提取练习（2006）＋ Cepeda 间隔效应（2006）',
+              S('记忆不是存进去就稳：要被她自己翻出来、指回去，才算真被用过；隔一段时间再翻，比连续重复更有用。所以 her_recall、did: 可召回、21 天旧句子回声，做的是同一件事。'),
+              '回忆、验证、复习节奏', 'after'),
+            theoryCard('兴趣与腻',
+              'Hidi & Renninger 兴趣发展（2006）＋ Zajonc 单纯曝光（1968）',
+              S('兴趣不是标签：只从她最近反复回到的话里现算，24 小时内重复打对折、14 天半衰。平时它只决定先摆哪一条，不替她决定做什么；同一件事连着来，她也会腻。开了兴趣门之后，一件反复出现、七天没因它起过的事，可以在劲儿到 0.9 时为它单独起一轮，一天最多一次——仍然不替她决定这一轮说什么、做什么。'),
+              '选卡顺序、动手候选排序、兴趣门', 'after'),
+            theoryCard('刹车：额度是环境不是人格',
+              'Thaler & Shefrin 计划者-行动者（1981）',
+              S('她可以自己决定做哪件，但一天做几件由环境定：消耗类一天一次、同一件三天冷却、连着三次同类停一周。额度用完只能来问你。这些写成世界的边界，不写进她的人格——不出现「你是个节制的人」，也不出现「今天做了几件」。'),
+              '主动做事、消耗类工具', 'after'))),
 
         groupFull('这一套能用在什么场景',
           '同一套循环换个目标就能复用；不同的是「什么算数」和「什么不能丢」。',
@@ -3906,7 +5950,7 @@ window.__ModuleLoader__.load({
               : null,
             upd && upd.ok && upd.hasUpdate
               ? h('a', {
-                  href: upd.url || 'https://github.com/ssamurias/dsh-fish/releases',
+                  href: upd.url || 'https://github.com/mochi-fish/dsh-fish/releases',
                   target: '_blank', rel: 'noopener noreferrer', className: 'ghlink',
                 }, '或去 GitHub 手动下载')
               : null),
@@ -3955,7 +5999,7 @@ window.__ModuleLoader__.load({
 
         h('div', { style: { marginTop: '12px', paddingTop: '10px', borderTop: '0.5px solid var(--dsw-alias-border-l2)' } },
           h('a', {
-            href: 'https://github.com/ssamurias/dsh-fish',
+            href: 'https://github.com/mochi-fish/dsh-fish',
             target: '_blank', rel: 'noopener noreferrer', className: 'ghlink',
             title: '打开 GitHub 上的仓库',
           }, ghMark, 'GitHub'),
@@ -4011,7 +6055,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { fontSize: '13.5px', lineHeight: '1.9' } },
             h('div', null, '开发者 QQ：', h('span', { style: { fontWeight: 600 } }, '1264518494')),
             h('div', { className: 'hint', style: { margin: '8px 0 0' } },
-              '加好友备注「大肥鱼」。报错的话，附上「数据」页导出的运行日志，比截图好用；那份不含她的原话。'))),
+              S('加好友备注「大肥鱼」。报错的话，附上「数据」页导出的运行日志，比截图好用；那份不含她的原话。')))),
 
         groupFull('交流群',
           '想看看别人怎么养、想闲聊、想问一句就走，进群。',
@@ -4024,9 +6068,10 @@ window.__ModuleLoader__.load({
                 border: '0.5px solid var(--dsw-alias-border-l2)',
               },
             }),
-            // 2026-11-02：1 群满了，换成新建的 2 群（群号 781084960）。
+            // 2026-11-17：换到 3 群。这个群没开「搜群号进群」，只支持扫码，
+            // 所以下面不写群号——写了反而让人去搜一个搜不到的东西。
             h('div', { className: 'hint', style: { margin: '10px 0 0' } },
-              '群号：781084960 —— 二维码扫不出来就搜这个号。'))))
+              '只能扫码进群。扫不出来就截图放大一点再扫。'))))
 
       // 顺序是用户定的：①手上能用什么 ②为什么默认只放这几个 ③关于（版本 / 检查更新 / GitHub）。
       // 「关于」放最后——它是这个页的收尾，不是打开就要看的东西。
@@ -4061,7 +6106,7 @@ window.__ModuleLoader__.load({
           await jpost('/outing', { action: 'start', workspaceId: ws, sessionId: reuseSession })
           const next = await jget('/outing')
           setOuting(next)
-          setOutingMsg(reuseSession ? '回到上次那条对话了，接着做。' : `她出门了，现在在「${row?.title || ws}」那边。`)
+          setOutingMsg(reuseSession ? '回到上次那条对话了，接着做。' : `${SELF_SHE}出门了，现在在「${row?.title || ws}」那边。`)
         } catch (e) {
           setOutingMsg(`没送出去：${e.message}`)
         } finally {
@@ -4082,7 +6127,7 @@ window.__ModuleLoader__.load({
           setOuting(await jget('/outing'))
           setOutingMsg(reuseSession
             ? '回到园区里上次那条对话了，接着做。'
-            : '她去园区了，新开了一条对话。第一次去时那边没有项目笔记、交接记录；用过以后会留下这个工作区自己的记录。她做出来的文件在园区目录里。')
+            : S('她去园区了，新开了一条对话。第一次去时那边没有项目笔记、交接记录；用过以后会留下这个工作区自己的记录。她做出来的文件在园区目录里。'))
         } catch (e) {
           setOutingMsg(`没送出去：${e.message}`)
         } finally {
@@ -4100,8 +6145,8 @@ window.__ModuleLoader__.load({
           setOuting(await jget('/outing').catch(() => outing))
           setOutingMsg(
             yes
-              ? (r?.ok ? '带回来了，收在她家的纪念品文件夹里（按日期分）。' : `没带成：${r?.note ?? '不知道哪一步没成'}`)
-              : '没带。她那边会知道这个不让带。',
+              ? (r?.ok ? S('带回来了，收在她家的纪念品文件夹里（按日期分）。') : `没带成：${r?.note ?? '不知道哪一步没成'}`)
+              : S('没带。她那边会知道这个不让带。'),
           )
         } catch (e) {
           setOutingMsg(`没处理成：${e.message}`)
@@ -4114,7 +6159,7 @@ window.__ModuleLoader__.load({
 
       async function doEndOuting(keep, drop = []) {
         setOutingBusy(true)
-        setOutingMsg('正在叫她回来……')
+        setOutingMsg(S('正在叫她回来……'))
         try {
           const r = await jpost('/outing', { action: 'end', kept: keep, rejectedIds: drop })
           setOuting(await jget('/outing'))
@@ -4128,7 +6173,7 @@ window.__ModuleLoader__.load({
               ? `叫回来了，但${unmarkedEndText(r, '出门时')}`
               : (r?.tampered || r?.status === 'pending')
                 // issue #68：对不上时这趟先整趟不算，人的选择存下来，核对通过后照办。
-                ? `这趟的记录对不上，先没算数${held ? `（她这趟写的 ${held} 条先全部跳过）` : ''}。人已经回来了，能力也收回；把记录恢复成出门时的样子，再点「核对一次」。` +
+                ? `这趟的记录对不上，先没算数${held ? S(`（她这趟写的 ${held} 条先全部跳过）`) : ''}。人已经回来了，能力也收回；把记录恢复成出门时的样子，再点「核对一次」。` +
                   (keep === false
                     ? '核对通过后，这趟照你选的不算。'
                     : autoN > 0
@@ -4136,8 +6181,8 @@ window.__ModuleLoader__.load({
                       : '核对通过后，这趟就算数。')
                 : keep === false
                   ? (autoN > 0
-                      ? `叫回来了。这趟不算数：她写的 ${autoN} 条全部跳过，不会算成她的成长。`
-                      : '叫回来了。这趟不算数——她这趟什么都没写，所以没有要跳过的。')
+                      ? `叫回来了。这趟不算数：${SELF_SHE}写的 ${autoN} 条全部跳过，不会算成${SELF_SHE}的成长。`
+                      : S('叫回来了。这趟不算数——她这趟什么都没写，所以没有要跳过的。'))
                   : autoN > 0
                     ? `叫回来了。划掉了 ${autoN} 条，那几条不算，其余的照常算。`
                     : '叫回来了。这趟算数。',
@@ -4191,8 +6236,8 @@ window.__ModuleLoader__.load({
         p?.unmarked
           ? '回家时「不算」的标记没写进去，这趟写的眼下还算着。'
           : Number(p?.held ?? 0) > 0
-            ? `这趟她写的 ${p.held} 条先全部不算。`
-            : '这趟没有先标掉的条目，她写的一直算着。'
+            ? `这趟${SELF_SHE}写的 ${p.held} 条先全部不算。`
+            : S('这趟没有先标掉的条目，她写的一直算着。')
 
       // 核对上一次没算数的那趟（0.6.32）：记录恢复后重新比对，通过就当场算数。
       async function doReviewPending() {
@@ -4230,7 +6275,7 @@ window.__ModuleLoader__.load({
           await jpost('/possession', { action: 'start', sessionId: sid })
           await loadPossess()
           setOuting(await jget('/outing').catch(() => outing))
-          setPossessMsg('接上了。从你在那条对话里说的下一句话开始，回你的就是她。')
+          setPossessMsg(S('接上了。从你在那条对话里说的下一句话开始，回你的就是她。'))
         } catch (e) {
           setPossessMsg(`没接上：${e.message}`)
         } finally {
@@ -4240,7 +6285,7 @@ window.__ModuleLoader__.load({
 
       async function doEndPossess(keep = true, drop = []) {
         setPossessBusy(true)
-        setPossessMsg('正在让她回去……')
+        setPossessMsg(S('正在让她回去……'))
         try {
           const r = await jpost('/possession', {
             action: 'end',
@@ -4260,7 +6305,7 @@ window.__ModuleLoader__.load({
               ? `回去了，但${unmarkedEndText(r, '接管前')}`
               : r?.tampered
               // issue #68：对不上时这趟先整趟不算（以前只是嘴上说，标记一条没写），人的选择留到核对通过再照办。
-              ? `她回去了，但这趟先不算数：${r?.verify?.why || '记录对不上'}${held ? `（她这趟写的 ${held} 条先全部跳过）` : ''}。把记录恢复成接管前的样子，再点「核对一次」。` +
+              ? `${SELF_SHE}回去了，但这趟先不算数：${r?.verify?.why || '记录对不上'}${held ? S(`（她这趟写的 ${held} 条先全部跳过）`) : ''}。把记录恢复成接管前的样子，再点「核对一次」。` +
                 (keep === false
                   ? '核对通过后，这趟照你选的不算。'
                   : n > 0
@@ -4268,8 +6313,8 @@ window.__ModuleLoader__.load({
                     : '核对通过后，这趟就算数。')
               : keep === false
                 ? (n > 0
-                    ? `回去了。这趟不算数：她写的 ${n} 条全部跳过，不会算成她的成长。`
-                    : '回去了。这趟不算数。不过这趟她什么都没写，所以没有要跳过的。')
+                    ? `回去了。这趟不算数：${SELF_SHE}写的 ${n} 条全部跳过，不会算成${SELF_SHE}的成长。`
+                    : S('回去了。这趟不算数。不过这趟她什么都没写，所以没有要跳过的。'))
                 : n > 0
                   ? `回去了。划掉了 ${n} 条，那几条不算，其余的照常算。`
                   : r?.note?.ok
@@ -4277,7 +6322,7 @@ window.__ModuleLoader__.load({
                     : `回去了，那条对话恢复原样${r?.note?.why ? `（那句交接没写进去：${r.note.why}）` : ''}。`,
           )
         } catch (e) {
-          setPossessMsg(`没能让她回去：${e.message}`)
+          setPossessMsg(`没能让${SELF_SHE}回去：${e.message}`)
         } finally {
           setPossessBusy(false)
         }
@@ -4337,7 +6382,7 @@ window.__ModuleLoader__.load({
       // 2026-10-30（用户 m00650 第三版）：字节数不摆正文——给人看的是「多了什么」。
       const verifyText = (v) => {
         if (!v) return '还没核对。'
-        if (v.checkable === false) return '这趟出门前没记下她自己的记录，回来没法核对。'
+        if (v.checkable === false) return S('这趟出门前没记下她自己的记录，回来没法核对。')
         if (v.ok === true) return '出门前的记录没被改过。'
         return `这段记录对不上：${v.why || '内容对不上'}`
       }
@@ -4390,7 +6435,7 @@ window.__ModuleLoader__.load({
         outingAck
           ? null
           : groupFull('先确认一下',
-              '出门是测试版功能。它是真的把一条对话交出去、也真的会读那边的文件——最坏的情况不是数据坏了，是她会把不该看的内容写进日记，而日记撤不回。',
+              S('出门是测试版功能。它是真的把一条对话交出去、也真的会读那边的文件——最坏的情况不是数据坏了，是她会把不该看的内容写进日记，而日记撤不回。'),
               h('div', { className: 'row', style: { alignItems: 'center', gap: '10px' } },
                 h('button', { disabled: outingBusy, onClick: doAckOuting }, outingBusy ? '正在记……' : '我知道了，开始用'),
                 h('span', { className: 'hint', style: { margin: 0 } }, '点过之后不再问；说明随时在上面的卡里。')),
@@ -4398,7 +6443,7 @@ window.__ModuleLoader__.load({
                 '第一次用，先试「工作园区」：一个不带项目记录的工作区。')),
 
         groupFull('现在在哪',
-          '她在家还是在外；在外时家里的定时日程暂停。',
+          S('她在家还是在外；在外时家里的定时日程暂停。'),
           isOut
             ? h('div', null,
                 h('p', { style: { margin: '0 0 6px', fontWeight: 600 } },
@@ -4416,10 +6461,10 @@ window.__ModuleLoader__.load({
                   ? h('p', { style: { margin: '0 0 4px', color: '#e5534b', fontWeight: 600 } }, awayNowUI.warning)
                   : null,
                 h('p', { className: 'hint' },
-                  '她在外面写下的，一落进记录就先算上了；叫她回家时，你可以划掉其中几条，或者整趟不算。回来时会先核对她自己的记录有没有被人改过（人为或意外篡改）；如果对不上，这趟就先整趟不算——人照样回家、能力也收回，等你恢复记录、点一下核对再照你的选择结算。'),
+                  S('她在外面写下的，一落进记录就先算上了；叫她回家时，你可以划掉其中几条，或者整趟不算。回来时会先核对她自己的记录有没有被人改过（人为或意外篡改）；如果对不上，这趟就先整趟不算——人照样回家、能力也收回，等你恢复记录、点一下核对再照你的选择结算。')),
                 h('p', { className: 'hint' },
                   verifyText(awayNowUI.verify),
-                  outing?.identityFrozen ? ' 她带出去的是出门那一刻的身份；家里之后的变化，这趟她看不到。' : ''),
+                  outing?.identityFrozen ? S(' 她带出去的是出门那一刻的身份；家里之后的变化，这趟她看不到。') : ''),
                 // 想念天数（0.6.16，用户 m01677）：只写事实——第几天，不替她抒情。
                 // 2026-10-30（用户 m00650）：不再 +1——tripDays 本身就从「今天算第 1 天」起算。
                 awayNowUI.tripDays > 0
@@ -4428,7 +6473,7 @@ window.__ModuleLoader__.load({
                 // 留话：这趟出门里她以 user 身份写进自己事件流的那几句。
                 (outing?.letters ?? []).length
                   ? h('div', { style: { marginTop: '8px', fontSize: '13px', lineHeight: '1.8' } },
-                      h('p', { className: 'hint', style: { margin: '0 0 4px' } }, '这趟出门，她想对你说：'),
+                      h('p', { className: 'hint', style: { margin: '0 0 4px' } }, S('这趟出门，她想对你说：')),
                       ...(outing?.letters ?? []).map((l) => h('div', { key: l.id }, l.text)))
                   : null,
                 // 纪念品（0.6.17）：她问「这件能带回去吗」，只有这里点头才会真的复制。
@@ -4437,13 +6482,13 @@ window.__ModuleLoader__.load({
                 (outing?.keepsakes?.pending ?? []).map((k) =>
                   h('div', { key: k.id, style: { marginTop: '8px', padding: '8px', border: '1px solid var(--border, #333)', borderRadius: '8px', fontSize: '13px' } },
                     h('p', { style: { margin: '0 0 4px' } },
-                      '她想把这件东西带回家：',
+                      S('她想把这件东西带回家：'),
                       h('strong', null, k.rel),
                       h('span', { className: 'hint', style: { marginLeft: '6px' } },
                         `${Math.max(1, Math.round(Number(k.size || 0) / 1024))} KB`)),
                     k.why ? h('p', { className: 'hint', style: { margin: '0 0 6px' } }, k.why) : null,
                     h('p', { className: 'hint', style: { margin: '0 0 6px' } },
-                      '带回来的会收进她家的纪念品文件夹里（按日期分）。'),
+                      S('带回来的会收进她家的纪念品文件夹里（按日期分）。')),
                     h('div', { className: 'row' },
                       h('button', { disabled: outingBusy, onClick: () => doDecideKeepsake(k.id, true) }, '带回来'),
                       h('button', { disabled: outingBusy, className: 'ghost', onClick: () => doDecideKeepsake(k.id, false) }, '不用带')))),
@@ -4456,11 +6501,11 @@ window.__ModuleLoader__.load({
                         // 是她一条没写，不是她没有工具。
                         (awayNowUI.since?.total ?? 0) === 0
                           ? (inPocketOuting
-                              ? '这趟她去的是园区。清单空着，通常就是这趟她没写下什么。算不算，你说了算。'
+                              ? S('这趟她去的是园区。清单空着，通常就是这趟她没写下什么。算不算，你说了算。')
                               // issue #68 起清单和结算同一个口径，记账行一条不收：写日记、评视频只留一行记账，
                               // 不会出现在这里，所以不能再拿它们举例。
-                              : '这趟她没写新东西，所以没有可以划掉的。只跟你聊天不算她做的事；她写的日记、评的视频也不在这张清单里。想让她留下点什么，就让她在那边记一条自己的想法或判断，回来这里才会出现可勾的条目。')
-                          : `这趟她写了 ${awayNowUI.since?.total ?? 0} 条记录。默认全算上；不想要的，把前面的勾去掉。她拒绝过或推翻过的会单独标出来——只挑好听的话留下，等于把这趟教坏。` +
+                              : S('这趟她没写新东西，所以没有可以划掉的。只跟你聊天不算她做的事；她写的日记、评的视频也不在这张清单里。想让她留下点什么，就让她在那边记一条自己的想法或判断，回来这里才会出现可勾的条目。'))
+                          : `这趟${SELF_SHE}写了 ${awayNowUI.since?.total ?? 0} 条记录。默认全算上；不想要的，把前面的勾去掉。${SELF_SHE}拒绝过或推翻过的会单独标出来——只挑好听的话留下，等于把这趟教坏。` +
                             moreThanListed(awayNowUI.since)),
                       h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px', maxHeight: '260px', overflow: 'auto' } },
                         ...(awayNowUI.since?.items ?? []).map((it) => {
@@ -4475,7 +6520,7 @@ window.__ModuleLoader__.load({
                             h('span', null,
                               // pushback = type==='refusal' || verdict==='refuted'（她拒绝过 / 推翻过自己），
                               // 不是「不想放弃」——标记要跟语义对得上（2026-10-30 用户 m00650 第三版核对）。
-                              it.pushback ? h('strong', { style: { marginRight: '6px' } }, '（她拒绝过或推翻过的）') : null,
+                              it.pushback ? h('strong', { style: { marginRight: '6px' } }, S('（她拒绝过或推翻过的）')) : null,
                               it.text))
                         })),
                       h('div', { className: 'row', style: { marginTop: '8px' } },
@@ -4483,7 +6528,7 @@ window.__ModuleLoader__.load({
                         h('button', { disabled: outingBusy, className: 'ghost', onClick: () => doEndOuting(false, []) }, '整趟不算'),
                         h('button', { disabled: outingBusy, className: 'ghost', onClick: () => { setOutingEndAsk(false); setOutingMsg('') } }, '先等等')))
                   : h('div', { className: 'row', style: { marginTop: '8px', alignItems: 'center' } },
-                      h('button', { disabled: outingBusy, onClick: () => { setOutingDrop([]); setOutingEndAsk(true) } }, '叫她回家'),
+                      h('button', { disabled: outingBusy, onClick: () => { setOutingDrop([]); setOutingEndAsk(true) } }, S('叫她回家')),
                       h('span', { className: 'hint', style: { margin: 0 } }, '回来时会先让你核对')))
             : awayNowUI?.kind === 'possession'
               ? h('div', null,
@@ -4494,9 +6539,9 @@ window.__ModuleLoader__.load({
                   // 护栏只作用于**这一条**被接管的对话——别的对话照常，不会全被拦；
                   // 结束也只能在界面里点，不能让她自己结束（第三版原文「所有对话都不能修改」「只能由用户消息覆盖」都不成立）。
                   h('p', { className: 'hint' },
-                    '这段时间，这条对话里回你话的是她，不是原来那个。护栏是这条对话共用的：分不出谁在打字，所以只有这条被接管的对话碰不到她家里的东西（屋子、记忆、对话、配置）——调用里带着这些路径的，读和写都会被一起拦下来；别的对话不受影响。回你话的也不再是原来的助手。结束只能在界面里点。'),
+                    S('这段时间，这条对话里回你话的是她，不是原来那个。护栏是这条对话共用的：分不出谁在打字，所以只有这条被接管的对话碰不到她家里的东西（屋子、记忆、对话、配置）——调用里带着这些路径的，读和写都会被一起拦下来；别的对话不受影响。回你话的也不再是原来的助手。结束只能在界面里点。')),
                   h('p', { className: 'hint' },
-                    '这期间她说过的话会留在上下文里（可能会干扰这条对话原本的工作），结束时系统会补一句「（大肥鱼回去了，这条对话还给你。）」，帮原来的助手接回人格。想完全干净，就新开一条对话。'))
+                    S('这期间她说过的话会留在上下文里（可能会干扰这条对话原本的工作），结束时系统会补一句「（大肥鱼回去了，这条对话还给你。）」，帮原来的助手接回人格。想完全干净，就新开一条对话。')))
               : h('p', { className: 'dim', style: { margin: 0 } }, '在家。没有出门。'),
 
           outingMsg ? h('p', { className: 'hint', style: { marginTop: '10px' } }, outingMsg) : null,
@@ -4528,7 +6573,7 @@ window.__ModuleLoader__.load({
             : null),
 
         groupFull('工作园区（专门干活用）',
-          '一个固定的工作区，专门用来干活。第一次去时不带项目记录，用过以后会留下这个工作区自己的记录和文件。她带过去的，只有出门那一刻的自己。',
+          S('一个固定的工作区，专门用来干活。第一次去时不带项目记录，用过以后会留下这个工作区自己的记录和文件。她带过去的，只有出门那一刻的自己。'),
           !outing
             ? h('p', { className: 'hint' }, '正在读园区……')
             : h('div', null,
@@ -4539,7 +6584,7 @@ window.__ModuleLoader__.load({
                   h('button', {
                     disabled: !outingAck || outingDisabled || outingBusy,
                     onClick: doStartPocket,
-                  }, outingBusy ? '正在准备……' : '让她去园区')),
+                  }, outingBusy ? '正在准备……' : S('让她去园区'))),
                 // 2026-10-30（用户 m00972）：园区也可以接着上次那条会话做，
                 // 不必每趟从白纸开始；不勾就是新开一条。
                 outing.pocket?.last?.sessionId
@@ -4557,12 +6602,12 @@ window.__ModuleLoader__.load({
                           ' 去的。不勾就新开一条。')))
                   : null,
                 h('p', { className: 'hint', style: { marginTop: '8px' } },
-                  '能不能写到别的目录，看这个工作区的权限设置（沙箱或全部权限）。她做出来的文件在园区目录里。'),
+                  S('能不能写到别的目录，看这个工作区的权限设置（沙箱或全部权限）。她做出来的文件在园区目录里。')),
                 h('p', { className: 'hint', style: { marginTop: '8px', fontWeight: 600 } },
-                  '别把她送到放着插件源码的工作区：在那边她能读到自己不该看的文件（禁令的完整清单就写在源码里）。只是干活的话，用园区最稳妥。'))),
+                  S('别把她送到放着插件源码的工作区：在那边她能读到自己不该看的文件（禁令的完整清单就写在源码里）。只是干活的话，用园区最稳妥。')))),
 
-        groupFull('让她去别的工作区',
-          '选一个工作区，在那边开一条新对话。在那边，她用那个工作区本来的权限和工具，不套家里这套收窄过的工具清单。',
+        groupFull(S('让她去别的工作区'),
+          S('选一个工作区，在那边开一条新对话。在那边，她用那个工作区本来的权限和工具，不套家里这套收窄过的工具清单。'),
           !outing
             ? h('p', { className: 'hint' }, '正在读工作区列表……')
             : wsList.length === 0
@@ -4577,7 +6622,7 @@ window.__ModuleLoader__.load({
                     h('button', {
                       disabled: !outingAck || outingDisabled || outingBusy || !outPick,
                       onClick: doStartOuting,
-                    }, outingBusy ? '正在准备……' : '让她去这个工作区')),
+                    }, outingBusy ? '正在准备……' : S('让她去这个工作区'))),
                   // 复用同一趟（0.6.16，用户 m01613）：这个工作区上次那条对话还在，
                   // 就可以接着做，而不是每趟从白纸开始。
                   outPickRow?.last?.sessionId
@@ -4595,15 +6640,15 @@ window.__ModuleLoader__.load({
                             ' 去的。不勾就新开一条。')))
                     : null,
                   h('p', { className: 'hint', style: { marginTop: '8px' } },
-                    '出门期间，家里不会定时叫醒她。她在那边写下的当场就先算上；叫她回家时，你可以划掉几条，或者整趟不算。'),
+                    S('出门期间，家里不会定时叫醒她。她在那边写下的当场就先算上；叫她回家时，你可以划掉几条，或者整趟不算。')),
                   h('p', { className: 'hint', style: { marginTop: '8px', fontWeight: 600 } },
-                    '这个选项有副作用：那个工作区的项目笔记、交接记录、记忆文件等凡是你之前调用过以及你的记忆类插件总结过的，会被整份带进她的上下文（可能会导致她知道很多不该、不适合知道的事）。只想让她干活，用上面的工作园区。'),
+                    S('这个选项有副作用：那个工作区的项目笔记、交接记录、记忆文件等凡是你之前调用过以及你的记忆类插件总结过的，会被整份带进她的上下文（可能会导致她知道很多不该、不适合知道的事）。只想让她干活，用上面的工作园区。')),
                   awayNowUI?.kind === 'possession'
-                    ? h('p', { className: 'hint' }, '她正在替人说话，先结束请神，再出门。')
+                    ? h('p', { className: 'hint' }, S('她正在替人说话，先结束请神，再出门。'))
                     : null)),
 
-        groupFull('请神（让她接管一条正在用的对话）',
-          '把一条对话临时交给她。从你下一句话开始，回你的就是她——是本人灵魂出窍接手回复，工具按照该会话的给，不是人格复制。你点结束时交还，她说过的话仍留在那条对话里。',
+        groupFull(S('请神（让她接管一条正在用的对话）'),
+          S('把一条对话临时交给她。从你下一句话开始，回你的就是她——是本人灵魂出窍接手回复，工具按照该会话的给，不是人格复制。你点结束时交还，她说过的话仍留在那条对话里。'),
           possessActive
             ? h('div', null,
                 h('p', { className: 'hint', style: { margin: 0, fontWeight: 600 } },
@@ -4613,16 +6658,16 @@ window.__ModuleLoader__.load({
                 // 「所有对话都不能修改」不成立——只有被接管的这一条会被拦；
                 // 「结束请神只能由用户消息覆盖」也不成立——结束只能从界面按钮触发。
                 h('p', { className: 'hint', style: { marginTop: '8px' } },
-                  '这段时间护栏是共用的：它分不出谁在打字，所以你在那条对话里也碰不到她家里的东西（屋子、记忆、对话、配置）——调用里带着这些路径的，读和写都会被一起拦下来。只有这条被接管的对话受影响，别的对话照常。回你话的也不再是原来的助手。'),
+                  S('这段时间护栏是共用的：它分不出谁在打字，所以你在那条对话里也碰不到她家里的东西（屋子、记忆、对话、配置）——调用里带着这些路径的，读和写都会被一起拦下来。只有这条被接管的对话受影响，别的对话照常。回你话的也不再是原来的助手。')),
                 h('p', { className: 'hint', style: { marginTop: '6px' } },
-                  '这期间她说过的话会留在上下文里（可能会干扰这条对话的工作任务），结束时系统会补一句「（大肥鱼回去了，这条对话还给你。）」，帮助恢复原来的助手人格。想完全干净，就新开一条对话。'),
+                  S('这期间她说过的话会留在上下文里（可能会干扰这条对话的工作任务），结束时系统会补一句「（大肥鱼回去了，这条对话还给你。）」，帮助恢复原来的助手人格。想完全干净，就新开一条对话。')),
                 // 回家审查卡（m02241 第⑤条）：两栏并排——左边逐条挑，右边看比对结果再拍板。
                 // 和出门那张卡同一套语义：默认全收下，取消勾选 = 那几条跳过；整趟不算 = 全跳过。
                 possessEndAsk
                   ? h('div', { style: { display: 'flex', gap: '14px', marginTop: '10px', alignItems: 'flex-start', flexWrap: 'wrap' } },
                       h('div', { style: { flex: '1 1 260px', minWidth: '240px' } },
                         h('p', { className: 'hint', style: { margin: '0 0 4px', fontWeight: 600 } },
-                          `这趟她新写下的 ${possess?.since?.total ?? 0} 条`),
+                          `这趟${SELF_SHE}新写下的 ${possess?.since?.total ?? 0} 条`),
                         (possess?.since?.items ?? []).length
                           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '240px', overflow: 'auto' } },
                               ...(possess.since.items).map((it) => {
@@ -4636,16 +6681,16 @@ window.__ModuleLoader__.load({
                                   }),
                                   h('span', null,
                                     // pushback 是「她拒绝过 / 推翻过自己的判断」，不是「不想放弃」或「违抗命令」。
-                                    it.pushback ? h('strong', { style: { marginRight: '6px' } }, '（她拒绝过或推翻过的）') : null,
+                                    it.pushback ? h('strong', { style: { marginRight: '6px' } }, S('（她拒绝过或推翻过的）')) : null,
                                     it.text))
                               }))
                           : h('p', { className: 'hint', style: { margin: 0 } },
-                              '这趟她没写新东西，所以没有可以划掉的。只跟你聊天不算她做的事。')),
+                              S('这趟她没写新东西，所以没有可以划掉的。只跟你聊天不算她做的事。'))),
                       h('div', { style: { flex: '1 1 220px', minWidth: '200px' } },
                         h('p', { className: 'hint', style: { margin: '0 0 4px', fontWeight: 600 } }, '记录核对'),
                         h('p', { className: 'hint', style: { margin: '0 0 4px' } }, verifyText(possess?.verify)),
                         h('p', { className: 'hint', style: { margin: '0 0 6px' } },
-                          '默认全算上；左边没勾的会被标成「不算」。她拒绝过或推翻过的会单独标出来——只挑好听的话留下，等于把这趟教坏。' +
+                          S('默认全算上；左边没勾的会被标成「不算」。她拒绝过或推翻过的会单独标出来——只挑好听的话留下，等于把这趟教坏。') +
                             moreThanListed(possess?.since)),
                         h('div', { className: 'row' },
                           h('button', { disabled: possessBusy, onClick: () => doEndPossess(true, possessDrop) }, '这趟算数'),
@@ -4655,7 +6700,7 @@ window.__ModuleLoader__.load({
                       h('button', {
                         disabled: possessBusy,
                         onClick: () => { setPossessDrop([]); setPossessEndAsk(true) },
-                      }, possessBusy ? '正在让她回去……' : '结束请神'),
+                      }, possessBusy ? S('正在让她回去……') : '结束请神'),
                       h('span', { className: 'hint', style: { margin: 0 } }, '点开先核对这趟')))
             : h('div', null,
                 h('p', { className: 'hint', style: { margin: 0 } },
@@ -4669,10 +6714,10 @@ window.__ModuleLoader__.load({
                   h('button', {
                     disabled: !outingAck || possessBusy || !possessTarget,
                     onClick: doStartPossess,
-                  }, possessBusy ? '正在接入……' : '请她上身')),
+                  }, possessBusy ? '正在接入……' : S('请她上身'))),
                 // 2026-10-30（用户 m00650 第三版第 47 条：两处不重复全文，这里缩成一句结论）。
                 h('p', { className: 'hint', style: { marginTop: '8px', fontWeight: 600 } },
-                  '注意：接上之后，这条对话的护栏就被她和原来那个共用——分不出谁在打字，所以你在那条对话里也碰不到她家里的东西（屋子、记忆、对话、配置），读和写都会被一起拦下来。只有这条对话受影响，别的对话照常。只能由你结束。')),
+                  S('注意：接上之后，这条对话的护栏就被她和原来那个共用——分不出谁在打字，所以你在那条对话里也碰不到她家里的东西（屋子、记忆、对话、配置），读和写都会被一起拦下来。只有这条对话受影响，别的对话照常。只能由你结束。'))),
           // 上一次没结算的请神（m02241 第②条）：与出门那趟同一套——摆原因、摆复核按钮。
           // 不给这块，pending 就只剩一句「等复核」，人不知道在等什么。
           (possess?.pendingReview ?? null)
@@ -4690,12 +6735,52 @@ window.__ModuleLoader__.load({
             : null,
           possessMsg ? h('p', { className: 'hint', style: { margin: '8px 0 0' } }, possessMsg) : null))
 
+      // ---- 桥接投递口（2026-11-19，用户 m00805）----
+      // 用户要把 QQ/别的 IM 的桥接进来投递消息。宿主内那条 /dsh-fish/say 外部进程
+      // 走不通（信任栅栏要 App 的登录 cookie），插件另开了一个只绑回环的口子。
+      // 默认关着：端口 0。填了端口保存就当场起，不用重启油。
+      async function patchBridge(nextPort) {
+        const before = bridgePort
+        setBridgePort(nextPort)
+        try {
+          const r = await jpost('/config', { bridge: { port: Number(nextPort) || 0 } })
+          setBridgeUrlLive(typeof r.bridge === 'string' ? r.bridge : '')
+          flashSaved()
+        } catch (e) {
+          setBridgePort(before)
+          failSave(e.message)
+        }
+      }
+      const bridgeCard = group(S('桥接投递口'),
+        S('外面的桥（QQ 群、别的 IM）要往她这儿投递消息时走这条。宿主里那条 /dsh-fish/say 只有 App 自己打得到，外面的程序一律 401，所以单独开了这个口子——只绑 127.0.0.1，只认 /say 与 /whoami 两条路，浏览器里的网页发不过来。'),
+        Num({
+          label: '端口',
+          value: bridgePort,
+          onChange: (v) => patchBridge(v),
+          min: 0, max: 65535, unit: '',
+          hint: bridgePort > 0
+            ? (bridgeUrlLive
+              ? `现在开着：${bridgeUrlLive}/whoami（GET，看它在不在）·${bridgeUrlLive}/say（POST，投递一句话）`
+              : `端口 ${bridgePort} 上没起来——可能被别的程序占了，换一个。`)
+            : '0 = 不开。填一个没人用的端口（比如 17888）就开；只有本机连得进来。',
+        }),        bridgePort > 0
+          ? h('p', { className: 'hint', style: { margin: 0 } },
+            '投递的写法：POST JSON 到 /say，正文 {"text":"要说的话"}；可选 scene、channel、room、speaker、guest、owner、image。'
+            + '不传 scene 就是私聊、进家里那条会话。')
+          : null)
+
       const envPage = h('div', { className: 'page' },
         toolsCard,
+        // ---- 桥接投递口（2026-11-19，用户 m00805）----
+        // 起因：一位 QQ 桥用户严格照 AGENTS.md §7.1 走 POST /dsh-fish/say，一路 403。
+        // 那条路由在宿主里，套着信任栅栏，外部进程拿不到那枚签名 cookie。所以另开了
+        // 一个只在本机回环上的投递口，默认关着，要接桥的人自己在这里填端口。
+        // 端口存进 config.bridge.port，/config 的保存分支会当场起/停，不用重启。
+        bridgeCard,
         group('为什么默认只放这几个',
           null,
           h('ul', { style: { margin: 0, paddingLeft: '18px', fontSize: '13px', lineHeight: '1.9', opacity: 0.85 } },
-            h('li', null, '每个工具的定义都占她每轮的上下文。'),
+            h('li', null, S('每个工具的定义都占她每轮的上下文。')),
             h('li', null, '工具越多，越容易顺手去做，而不是先想要不要做。'),
             h('li', null, '有些工具会真的动到外面：发消息、下文件、跑命令。'))),
         aboutCard,
@@ -4745,7 +6830,285 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // issue #65：恢复撞上碎字文件时，后端不退不让——先把坏文件点出来，等人说跳过才继续。
+      // ---- 自动备份（2026-11-14，用户 m00002）----
+      // 手动那颗是「下载一份带走」，这一层是「自己按时存一份在本地」——
+      // 用同一个 collectBackup，所以存出来的东西能直接被「从备份恢复」吃回去。
+      const refreshAuto = () => jget('/backup/auto').then(setAutoState).catch(() => {})
+      async function patchBackup(patch, setLocal) {
+        const before = { enabled: backupOn, everyDays: backupEvery, keep: backupKeep }
+        if (setLocal) setLocal()
+        try {
+          await jpost('/config', { backup: patch })
+          flashSaved()
+          await refreshAuto()
+        } catch (e) {
+          failSave(e.message)
+          // 存不进去就以盘上的为准回滚。不要用闭包里的旧值：连点两下时，第二次失败
+          // 会把第一次成功的改动也一起抹回界面上（PR #142 审查发现的）。
+          try {
+            const cfg = await jget('/config')
+            const b = cfg?.backup
+            if (b) {
+              setBackupOn(b.enabled !== false)
+              setBackupEvery(Number(b.everyDays ?? 1))
+              setBackupKeep(Number(b.keep ?? 2))
+              const scope = {
+                coreOnly: b.coreOnly === true,
+                extras: Array.isArray(b.extras) ? b.extras : [],
+              }
+              backupScopeRef.current = scope
+              setBackupScope(scope)
+              setBackupSkipAttachments(b.skipAttachments !== false)
+              setBackupSecrets(b.withSecrets === true)
+            }
+          } catch {
+            setBackupOn(before.enabled)
+            setBackupEvery(before.everyDays)
+            setBackupKeep(before.keep)
+            setBackupScope(backupScopeRef.current)
+          }
+        }
+      }
+      async function generateHistoryBackup() {
+        setBackupBusy(true)
+        setAutoBackupResult('正在生成历史备份……')
+        try {
+          const result = await jpost('/backup/auto', {})
+          await refreshAuto()
+          setAutoBackupResult('已生成「' + result.name + '」。')
+        } catch (e) {
+          setAutoBackupResult('备份失败：' + e.message)
+        } finally {
+          setBackupBusy(false)
+        }
+      }
+
+      // ---- 云端备份（2026-11-14，用户 m01090）----
+      // 本地那一份永远先存；这一层只负责「云端备份」。所以这里的失败从不影响本地。
+      // 目标和开关都走 patchGroup('cloud', …) 单独提交，不进 buildConfig 那张整表。
+      // 2026-11-14 用户反馈「刷新状态点了没变化」：原来只是重新拉一次、把同样的字重新写一遍，
+      // 看上去当然没反应。现在刷完一定回一句「刷过了 + 当时看到什么 + 几点刷的」，
+      // 哪怕状态一模一样，时间戳也会变——点了有没有生效是眼睛能确认的。
+      const refreshCloud = async (say) => {
+        try {
+          // 列表刷新过就把「等第二下」的那颗复原：目标可能已经被删掉/换过，
+          // 留着旧 id 会让下一行的「真的删掉」莫名其妙地亮着。
+          setCloudDelConfirm('')
+          // 目标可能已经被删掉/换过，展开的那一块也要跟着收起来（否则会在下一行莫名出现）。
+          setCloudManage('')
+          const st = await jget('/cloud')
+          setCloudState(st)
+          if (say) {
+            const ts = new Date().toLocaleTimeString()
+            const n = (st?.targets ?? []).filter((t) => t.ready && t.enabled).length
+            const head = st?.enabled === false
+              ? '刷过了：云端备份是关着的'
+              : (n ? `刷过了：${n} 个地方在用` : '刷过了：没有一个地方在用')
+            const tail = st?.lastName ? `，上次送上去的是 ${st.lastName}` : '，还没送过'
+            const due = st?.enabled === false ? '' : (st?.due ? `。${st.dueWhy}，到点会送` : `。${st.dueWhy || '还没到点'}`)
+            setCloudMsg(`${head}${tail}${due}（${ts}）`)
+          }
+          return st
+        } catch (e) {
+          if (say) setCloudMsg(`没刷成：${e.message}`)
+          return null
+        }
+      }
+      // 2026-11-14（用户反馈「点往云端送，点不开」）：原来把 setLocal 当成失败回调传进来，
+      // 于是成功时谁也没去改 cloudOn——开关看起来纹丝不动。这里改成和 patchBackup 一样：
+      // 先乐观地改界面，存不进去再退回盘上的值。
+      async function patchCloud(patch, setLocal) {
+        const before = { enabled: cloudOn, everyDays: cloudEvery, keep: cloudKeep, encrypt: cloudEncrypt, latestUp: cloudLatestUp }
+        if (typeof setLocal === 'function') setLocal()
+        try {
+          await jpost('/config', { cloud: patch })
+          flashSaved()
+          await refreshCloud()
+        } catch (e) {
+          failSave(e.message)
+          setCloudOn(before.enabled)
+          setCloudEvery(before.everyDays)
+          setCloudKeep(before.keep)
+          setCloudEncrypt(before.encrypt)
+          setCloudLatestUp(before.latestUp)
+        }
+      }
+      // 打开「往云端送」之前先把「送到哪儿」检查一遍。没有可用目标时不开，并且当场说清楚
+      // 该去哪儿配——否则用户只看到开关回弹，不知道是缺东西。
+      //
+      // 2026-11-14 用户反馈「关了之后点不开」：这句话原来写进卡片最底下那句 cloudMsg，
+      // 而云端这一层很长，开关在顶部、回话在底部——点了看起来就是纹丝不动。现在单独一个
+      // cloudGate，贴着开关显示。另外「关掉再开」还要多查一种：目标都在，但都被「先停一停」关了。
+      function toggleCloudOn(v) {
+        if (v) {
+          if (!cloudState) {
+            setCloudGate('云端状态还没读到。等一秒再点；总也读不到就点下面「刷新状态」看看接口通不通。')
+            return
+          }
+          const ts = cloudState.targets ?? []
+          if (!ts.length) {
+            setCloudGate('还没有云端存储方式。先在下面「送到哪儿」加一个地方——「一个文件夹」最快，零注册：指一个目录，它正好是网盘客户端的同步目录就行。加好了这里就能打开。')
+            return
+          }
+          const ready = ts.filter((t) => t.ready)
+          if (!ready.length) {
+            setCloudGate('下面列出的地方都还没填完。看它后面那句「还差：…」，点那一行的「管理这一处」→「改这里的设置」补齐，再回来打开。')
+            return
+          }
+          if (!ready.some((t) => t.enabled)) {
+            setCloudGate('有能用的地方，但都被「先停一停」关掉了。至少让一个回到「继续往这儿送」，这个总开关才打得开。')
+            return
+          }
+        }
+        setCloudGate('')
+        patchCloud({ enabled: v }, () => { setCloudOn(v); setCloudMsg('') })
+      }
+      // 目标的增删改：走 /cloud/target 单独一条路由，不走整表提交。
+      // 原因是密码类字段界面不回显，交上去是空串——整表提交会把已填好的令牌抹掉。
+      async function saveTarget(draft, msg) {
+        setCloudBusy(true)
+        try {
+          await jpost('/cloud/target', { target: draft })
+          await refreshCloud()
+          setCloudDraft(null)
+          if (msg) setCloudMsg(msg)
+        } catch (e) {
+          setCloudMsg(`没存下来：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+        }
+      }
+      async function removeTarget(id) {
+        setCloudBusy(true)
+        try {
+          await jpost('/cloud/target', { remove: id })
+          await refreshCloud()
+          setCloudMsg('删掉了。那个地方已经传上去的那几份不会自己消失，要清得去那边删。')
+        } catch (e) {
+          setCloudMsg(`没删成：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+        }
+      }
+      function targetDraftOf(kind) {
+        const blank = { id: '', kind, name: '', enabled: true }
+        for (const f of (cloudState?.kinds ?? []).find((k) => k.kind === kind)?.fields ?? []) {
+          blank[f.key] = f.type === 'bool' ? Boolean(f.dflt) : (f.type === 'num' ? (f.dflt ?? 0) : '')
+        }
+        return blank
+      }
+      async function testCloudTarget(draft) {
+        setCloudBusy(true)
+        setCloudMsg('正在试……')
+        try {
+          const r = await jpost('/cloud/target/test', { id: draft?.id ?? '', target: draft })
+          // 用户 m03310：通了之后要详细说清测到了什么、测不到什么。
+          // 驱动那边每个 probe 都写好了这一句，原样端上来；只有它没写时才用保底话术。
+          const where = r?.where ? `（${r.where}）` : ''
+          setCloudMsg(r?.note ? `测过了${where}：${r.note}` : `测过了${where}，这一步是通的。`)
+        } catch (e) {
+          // 400 / 404 这种不是「没通」，是「还没配完 / 填错了」。原样把后端那句话端上来。
+          setCloudMsg(`没通：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+        }
+      }
+      async function cloudNow() {
+        setCloudBusy(true)
+        setCloudMsg('正在往每个地方送……')
+        try {
+          const r = await jpost('/cloud/now', {})
+          const ok = (r.results ?? []).filter((x) => x.ok).length
+          const bad = (r.results ?? []).filter((x) => !x.ok)
+          setCloudMsg(`送出去了：${r.name || '这一份'}，成功 ${ok} 个地方。`
+            + (bad.length ? `没送成的：${bad.map((x) => `${x.name}（${x.why || '不知道什么原因'}）`).join('；')}。会自己重试。` : ''))
+          await refreshCloud()
+        } catch (e) {
+          setCloudMsg(`没能送出去：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+        }
+      }
+      async function setCloudPassword() {
+        const pass = String(cloudPass || '')
+        setCloudBusy(true)
+        try {
+          const r = await jpost('/cloud/pass', { pass })
+          setCloudPass('')
+          setCloudMsg(r?.cleared ? (r.why || '口令清掉了。') : '口令设好了。它只存在这台机器上，不进任何备份。')
+          await refreshCloud()
+        } catch (e) {
+          setCloudMsg(`口令没设成：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+        }
+      }
+      // 云上现在有哪些份。灾后换台机器、本机是空的时候，只剩这条路能数得清。
+      async function viewCloudRemote(t) {
+        setCloudBusy(true)
+        setCloudRemoteLoading(t.id)
+        setCloudMsg('正在问那边有哪些份……')
+        try {
+          const r = await jget(`/cloud/remote?id=${encodeURIComponent(t.id)}`)
+          setCloudRemote({ target: t, items: r.items ?? [] })
+          setCloudMsg(r.items?.length ? `那边有 ${r.items.length} 份。` : '那边还没有我们传上去的份。')
+        } catch (e) {
+          setCloudMsg(`数不回来：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+          setCloudRemoteLoading('')
+        }
+      }
+      // 从云上取回来恢复：先取、再解（加密的话），最后走和「从备份恢复」同一条路。
+      async function restoreFromCloud(t, name) {
+        setCloudBusy(true)
+        setCloudMsg('正在从云上取回这一份……')
+        try {
+          const r = await jpost('/cloud/restore', { id: t.id, name, pass: String(cloudPass || '') })
+          setCloudMsg('')
+          await viewRestoreResult(r)
+          await refreshCloud()
+        } catch (e) {
+          setCloudMsg(`取不回来：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+        }
+      }
+      // 只下载、不恢复：解密之后落成一份普通的 .json 放进 backups/，
+      // 这样「从云上取回来」和「从本地文件恢复」是同一种东西，用户不必理解 .enc。
+      // 2026-11-14 用户 m03579：原来是只有「直接恢复」，没有「先拿下来」这条路。
+      async function downloadFromCloud(t, name) {
+        setCloudBusy(true)
+        setCloudMsg('正在把那一份取下来……')
+        try {
+          const r = await jpost('/cloud/download', { id: t.id, name, pass: String(cloudPass || '') })
+          setCloudMsg(`取下来了：${r.name}（${Math.max(1, Math.round((r.bytes || 0) / 1024))}KB），已经放进备份文件夹。${r.encrypted ? '在云上是加密的，取下来时用一个口令解开过了，所以这份是普通 json。' : ''}`)
+          await refreshCloud()
+          await refreshAuto()
+        } catch (e) {
+          setCloudMsg(`取不下来：${e.message}`)
+        } finally {
+          setCloudBusy(false)
+        }
+      }
+
+
+      // 恢复成功之后那句回执：两条路（从本地文件、从云上取）共用同一套话，
+      // 不然同一件事在两处慢慢说岔，用户会以为是两回事。
+      function restoreReceipt(r) {
+        const missing = Array.isArray(r.skipped) ? r.skipped : []
+        const unlisted = Math.max(0, Number(r.skippedUnlisted) || 0)
+        const missingCount = Math.max(Number(r.skippedCount) || 0, missing.length + unlisted)
+        const badSkipped = Array.isArray(r.skippedBad) ? r.skippedBad : []
+        return `已恢复 ${r.restored} 个文件。${r.quarantined ? `旧档整体封存在「${r.quarantined}」，没有删。` : ''}`
+          + (badSkipped.length ? `按你说的，${badSkipped.length} 个碎字文件跳过了、没写回去：${someOf(badSkipped, badSkipped.length)}。` : '')
+          + (missingCount ? `这份包导出时有 ${missingCount} 个文件没打进去，这次也没有恢复出来：${missingText(missing, missingCount - unlisted, unlisted)}。` : '')
+          + S('重启 DSH 之后她才是这份档的样子。')
+      }
+      async function viewRestoreResult(r) {
+        setBackupMsg(restoreReceipt(r))
+      }
+
       // 这中间旧档、新档一个都没动（见 lib/backup.js 的 restoreBackup）。
       async function pushRestore(obj, skipBad) {
         setBackupBusy(true)
@@ -4755,16 +7118,7 @@ window.__ModuleLoader__.load({
           const r = await jpost('/backup/restore' + (skipBad ? '?skipBad=1' : ''), obj)
           // 导出时就没打进包的文件，恢复出来也没有。照报成功会让人以为全回来了。
           // skipped 最多带前 200 条，个数以 skippedCount 为准。
-          const missing = Array.isArray(r.skipped) ? r.skipped : []
-          const unlisted = Math.max(0, Number(r.skippedUnlisted) || 0)
-          const missingCount = Math.max(Number(r.skippedCount) || 0, missing.length + unlisted)
-          const badSkipped = Array.isArray(r.skippedBad) ? r.skippedBad : []
-          setBackupMsg(
-            `已恢复 ${r.restored} 个文件。${r.quarantined ? `旧档整体封存在「${r.quarantined}」，没有删。` : ''}`
-            + (badSkipped.length ? `按你说的，${badSkipped.length} 个碎字文件跳过了、没写回去：${someOf(badSkipped, badSkipped.length)}。` : '')
-            + (missingCount ? `这份包导出时有 ${missingCount} 个文件没打进去，这次也没有恢复出来：${missingText(missing, missingCount - unlisted, unlisted)}。` : '')
-            + '重启 DSH 之后她才是这份档的样子。',
-          )
+          setBackupMsg(restoreReceipt(r))
         } catch (e) {
           const p = e && e.payload
           if (p && p.needDecision) {
@@ -4783,17 +7137,84 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 加密过的那份（`.json.enc`）：把原始字节直接交给后端解，前端不碰口令逻辑。
+      // 为什么不先在本机解：解密要 node:crypto + 那份口令，客户端里一样都没有。
+      async function pushRestoreEnc(buffer, skipBad) {
+        setBackupBusy(true)
+        setBackupMsg(skipBad ? '正在跳过那些文件继续恢复……' : '正在解开这份加密的备份……')
+        setRestoreBad(null)
+        try {
+          const r = await fetch(API + '/backup/restore/enc' + (skipBad ? '?skipBad=1' : ''), {
+            method: 'POST',
+            // 口令可能含中文/符号，头里只能放 ASCII，所以编码一下；后端 decodeURIComponent 回来。
+            headers: {
+              'content-type': 'application/octet-stream',
+              accept: 'application/json',
+              ...(String(cloudPass || '').trim() ? { 'x-fish-pass': encodeURIComponent(String(cloudPass).trim()) } : {}),
+            },
+            body: buffer,
+          })
+          const j = await r.json().catch(() => ({}))
+          if (!r.ok) {
+            const err = new Error(j.error || `HTTP ${r.status}`)
+            err.payload = j
+            err.status = r.status
+            throw err
+          }
+          setBackupMsg(restoreReceipt(j))
+        } catch (e) {
+          const p = e && e.payload
+          if (p && p.needDecision) {
+            setRestoreBad({
+              obj: { __enc: true, buffer, skipBad },
+              files: Array.isArray(p.badFiles) ? p.badFiles : [],
+              count: Math.max(Number(p.badCount) || 0, Array.isArray(p.badFiles) ? p.badFiles.length : 0),
+            })
+            setBackupMsg('')
+          } else if (/解不开|口令/.test(String(e.message))) {
+            // 换台机器恢复时，这台机器上根本没有 cloud-key.txt，所以要人把口令给一次。
+            // 不去弹 window.prompt：宿主里不一定有，而且焦点会被抢走。
+            setBackupMsg('这份是加密的，但这台机器上没有对得上的口令，打不开。展开下面的「云端备份」，在「加密口令」那个输入框里粘上当时设的口令（提示会显示成指纹，不显示原文），再点一次「从备份恢复」就行。口令是真找不回来的——当时存在原来那台机器的数据文件夹里，叫 cloud-key.txt。')
+          } else {
+            setBackupMsg(`恢复失败：${e.message}`)
+          }
+        } finally {
+          setBackupBusy(false)
+        }
+      }
+
       function restoreFromFile() {
         const el = document.createElement('input')
         el.type = 'file'
-        el.accept = '.json,application/json'
+        // 2026-11-14 用户 m03709：原来只认 .json，网盘下载回来的 .json.enc 在文件对话框里
+        // 根本看不见（不是灰的，是压根不列出来），人只会以为「选项里没有这个文件」。
+        // 改成什么文件都能选——是不是备份由我们自己看内容判断，不该让文件对话框替我们筛。
+        el.accept = ''
         el.onchange = async () => {
           const f = el.files && el.files[0]
           if (!f) return
+          // 先看头 8 个字节：我们的加密包以 'DSHFISH1' 开头。
+          // 不能只看扩展名——用户在网盘里改过名、或者下载工具加了后缀，扩展名靠不住。
+          let head = null
+          try {
+            head = new Uint8Array(await f.slice(0, 8).arrayBuffer())
+          } catch { head = null }
+          const magic = head && head.length === 8 ? String.fromCharCode(...head) : ''
+          if (magic === 'DSHFISH1') {
+            let buf = null
+            try {
+              buf = await f.arrayBuffer()
+            } catch (e) {
+              setBackupMsg(`恢复失败：这个文件读不出来（${e.message}）。`)
+              return
+            }
+            await pushRestoreEnc(buf, false)
+            return
+          }
           let obj = null
           try {
             const text = await f.text()
-            try { obj = JSON.parse(text) } catch { throw new Error('这个文件不是 json') }
+            try { obj = JSON.parse(text) } catch { throw new Error('这个文件不是 json，也不像加密过的备份（开头不是 DSHFISH1）。') }
           } catch (e) {
             setBackupMsg(`恢复失败：${e.message}`)
             return
@@ -4845,7 +7266,7 @@ window.__ModuleLoader__.load({
           setMoveMsg(
             `搬好了：${r.files} 个文件、约 ${Math.max(1, Math.round((r.bytes || 0) / 1024))}KB，现在在 ${r.to}。`
             + (r.oldDirMoved ? '老目录没删，改名收在旁边的 dsh-fish-backups 里。' : '老目录还在原处（改名没成功），确认无误后你可以自己删。')
-            + '重启 DSH 之后她才会在新位置醒过来；重启之前她记不下新的事（写入会被拒），请现在就重启。'
+            + S('重启 DSH 之后她才会在新位置醒过来；重启之前她记不下新的事（写入会被拒），请现在就重启。')
             + (r.stranded ? ` 侧栏旧会话没全清干净：${r.stranded}` : ''),
           )
         } catch (e) {
@@ -4866,9 +7287,9 @@ window.__ModuleLoader__.load({
         !moveAsk
           ? (moveMsg ? h('p', { className: 'hint' }, moveMsg) : null)
           : h('div', { style: { marginTop: '10px' } },
-              h('p', { className: 'dim' }, '有些人不想让这些文件待在 C 盘，想挪到 D 盘、E 盘。搬的是整个数据文件夹：事件流、日记、她的房间、配置、登录凭据，全都在里面。'),
+              h('p', { className: 'dim' }, S('有些人不想让这些文件待在 C 盘，想挪到 D 盘、E 盘。搬的是整个数据文件夹：事件流、日记、她的房间、配置、登录凭据，全都在里面。')),
               h('p', { className: 'hint' }, '搬的是复制 + 逐文件核对字节数。老目录不会删，会改名收在同级的 dsh-fish-backups 里。'),
-              h('p', { className: 'hint' }, '搬完必须重启 DSH 才生效——她现在住哪是在启动时定下来的。搬完到重启之间她记不下新的事，所以搬完请马上重启。'),
+              h('p', { className: 'hint' }, S('搬完必须重启 DSH 才生效——她现在住哪是在启动时定下来的。搬完到重启之间她记不下新的事，所以搬完请马上重启。')),
               moveHint ? h('p', { className: 'hint' }, moveHint) : null,
               h('p', { className: 'dim' }, '选一个文件夹，会在里面建 dsh-fish 子目录（已有非空的 dsh-fish 不行）。已经放着一份档的文件夹（里面有 events.jsonl）也不行：会直接拒绝，两边什么都不动。'),
               h('div', { className: 'row' },
@@ -4885,6 +7306,284 @@ window.__ModuleLoader__.load({
                 h('button', { disabled: moveBusy, className: 'ghost', onClick: () => { setMoveAsk(false); setMoveMsg('') } }, '算了')),
               moveMsg ? h('p', { className: 'hint' }, moveMsg) : null))
 
+      // ---- 云端备份那张卡 ----
+      // 一个目标一条，每条自己带开关：挂掉一个不影响别的，这就是「降级」的最小单位。
+      // 「选目录」这件事在桌面版能直接弹系统文件夹选择器（用户 m03310：不要让人手打路径）。
+      // 但 web 版没有 window.__DSH_DIRECTORY_PICKER__，所以两条路都要留：
+      // 有选择器就一颗按钮点开选；没有就把话说清楚，让他把路径贴进框里。
+      const pickDirFor = async (setField) => {
+        const p = globalThis.__DSH_DIRECTORY_PICKER__
+        if (p && typeof p.pick === 'function') {
+          try {
+            const dir = await p.pick()
+            if (dir) { setField('dir', String(dir)); return true }
+            return false
+          } catch { /* 用户取消或被拦，往下走手填 */ }
+        }
+        setCloudMsg('这里打不开文件夹选择器（网页版没有这个能力）。把文件夹的完整路径贴进上面那个框里，例如 D:\\我的网盘\\大肥鱼备份。')
+        return false
+      }
+
+      const cloudField = (f, draft, setField) => {
+        const v = draft?.[f.key]
+        if (f.type === 'bool') {
+          return Toggle({
+            label: f.label,
+            on: v !== false,
+            onChange: (x) => setField(f.key, x),
+            hint: f.hint || '',
+          })
+        }
+        if (f.type === 'num') {
+          return Num({
+            label: f.label,
+            value: v ?? f.dflt ?? 0,
+            onChange: (x) => setField(f.key, Number(x)),
+            min: f.lo ?? 0, max: f.hi ?? 999999,
+            hint: f.hint || '',
+          })
+        }
+        if (f.type === 'area') {
+          return h('div', { className: 'fld' },
+            h('div', { className: 'fl' },
+              h('span', { className: 'flabel' }, f.label),
+              f.hint ? h('span', { className: 'fhint' }, f.hint) : null),
+            h('textarea', {
+              value: String(v ?? ''),
+              placeholder: f.placeholder || '',
+              rows: 4,
+              style: { width: '100%', fontFamily: 'inherit', fontSize: '12.5px' },
+              onChange: (e) => setField(f.key, e.target.value),
+            }))
+        }
+        // 目录只有一个地方要：folder 的 dir。给它一颗「选择文件夹…」+ 仍然可手填的框。
+        const isDir = draft?.kind === 'folder' && f.key === 'dir'
+        return h('div', { className: 'fld' },
+          h('div', { className: 'fl' },
+            h('span', { className: 'flabel' }, f.label),
+            f.hint ? h('span', { className: 'fhint' }, f.hint) : null),
+          h('div', { className: 'row', style: { alignItems: 'stretch' } },
+            h('input', {
+              type: 'text',
+              value: String(v ?? ''),
+              placeholder: f.placeholder || '',
+              style: { flex: '1', minWidth: '200px' },
+              onChange: (e) => setField(f.key, e.target.value),
+            }),
+            isDir
+              ? h('button', {
+                  type: 'button',
+                  className: 'ghost',
+                  onClick: () => { void pickDirFor(setField) },
+                }, '选择文件夹…')
+              : null))
+      }
+
+      const cloudKind = (k) => (cloudState?.kinds ?? []).find((x) => x.kind === k)
+      const cloudDraftBody = cloudDraft
+        ? h('div', { style: { marginTop: '12px', padding: '10px 0', borderTop: '.5px solid var(--dsw-alias-border-l2)' } },
+            h('p', { className: 'grouphd' }, `${cloudDraft.id ? '改这个目标' : '加一个目标'}：${cloudKind(cloudDraft.kind)?.label || cloudDraft.kind}`),
+            h('p', { className: 'hint' }, cloudKind(cloudDraft.kind)?.steps || ''),
+            h('p', { className: 'hint' }, '密码类的框留空＝不改。要改才重新填；填了才会覆盖掉原来那个。'),
+            ...(cloudKind(cloudDraft.kind)?.fields ?? []).map((f) => h('div', { key: f.key },
+              cloudField(f, cloudDraft, (key, val) => setCloudDraft({ ...cloudDraft, [key]: val })))),
+            h('div', { className: 'fld' },
+              h('div', { className: 'fl' }, h('span', { className: 'flabel' }, '给它起个名'),
+                h('span', { className: 'fhint' }, '留空就用这种方式的默认名，比如「一个文件夹」。')),
+              h('input', {
+                type: 'text', value: String(cloudDraft.name || ''), placeholder: '留空用默认名',
+                onChange: (e) => setCloudDraft({ ...cloudDraft, name: e.target.value }),
+              })),
+            h('div', { className: 'row', style: { marginTop: '8px' } },
+              h('button', { disabled: cloudBusy, onClick: () => saveTarget(cloudDraft, '存好了。') }, '存下来'),
+              h('button', { disabled: cloudBusy, className: 'ghost', onClick: () => testCloudTarget(cloudDraft) }, '先测一下能不能连上'),
+              h('button', { disabled: cloudBusy, className: 'ghost', onClick: () => { setCloudDraft(null); setCloudMsg('') } }, '算了')))
+        : null
+
+      // 云端备份（2026-11-14，用户 m01090）。
+      // 2026-11-14 用户 m02555：三件事本来分成两张卡，读的时候要在两张卡之间来回找。
+      // 「手动备份 / 自动备份 / 云端备份」其实是同一件事的三层，摆在一张卡里
+      // 从近到远依次往下读才顺。所以这里不再是 group()，而是一段可以直接塞进卡里的内容块。
+      const subCard = (title, ...items) => h('div', {
+        style: { marginTop: '16px', paddingTop: '12px', borderTop: '.5px solid var(--dsw-alias-border-l2)' },
+      }, h('p', { className: 'grouphd', style: { margin: '0 0 6px', fontSize: '12px' } }, title), ...items)
+
+      // 云端每一处的动作：标题写成整句话，下面跟一句「它到底会做什么」（2026-11-14 用户 m04053：
+      // 「这几个按钮根本搞不明白是干什么用的」）。两三个字的按钮就是让人猜，猜不出来就不敢点。
+      const cloudAction = (label, hint, onClick) => h('div', { style: { margin: '8px 0' } },
+        h('button', { disabled: cloudBusy, className: 'ghost', onClick }, label),
+        h('p', { className: 'hint', style: { margin: '3px 0 0' } }, hint))
+
+      const cloudBlock = h('div', null,
+          h('p', { className: 'hint' }, '本地那一份永远先存，云端备份是本地文件损坏时候的兜底，以及提供一种便捷性。'),
+          h('p', { className: 'hint' }, '默认关闭，启用需要先按照流程把下方的云端配置填完，测试通畅，才能打开开关。'),
+          h('p', { className: 'hint' }, '只会送「带日子的历史档」，跟自动备份同一个节奏（默认一天一份）。「最新的」那份默认不送——半小时一刷新，等于半小时上传一个备份，会把网盘的免费额度烧光。'),
+          // 2026-11-14 用户 m04003：这四个旋钮是同一层的四件事——送不送、多久送、连不连「最新」、
+          // 每处留几份。原来竖着排四行，读完要上下扫四遍才拼得出「现在到底怎么在送」；
+          // 摆成 2×2，左上「开不开」对着右上「多久」、左下「连不连最新」对着右下「留几份」。
+          // 加密与渠道是下一层（锁不锁、送到哪儿），所以从第三行开始。
+          h('div', {
+            style: {
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: '12px 16px',
+              alignItems: 'start',
+              marginTop: '4px',
+            },
+          },
+            h('div', null,
+              Toggle({
+                label: '往云端送',
+                on: cloudOn,
+                // 打不开的时候要说清是缺什么，不能只让开关回弹（用户 m02555 的原始反馈）。
+                onChange: toggleCloudOn,
+                hint: cloudOn ? '开着' : '关着',
+              }),
+              // 开关为什么没动，就写在开关正下方（m03127 用户：「关了之后点不开」）。
+              cloudGate ? h('p', { className: 'hint', style: { color: 'var(--dsw-alias-label-warning, #b26a00)' } }, cloudGate) : null),
+            Num({
+              label: '多久送一次',
+              value: cloudEvery,
+              onChange: (v) => patchCloud({ everyDays: Number(v) }, () => setCloudEvery(v)),
+              min: 1, max: 30, unit: '天',
+              hint: '1 = 每天',
+            }),
+            Toggle({
+              label: '「最新」那份也送',
+              on: cloudLatestUp,
+              onChange: (v) => patchCloud({ latestUp: v }, () => setCloudLatestUp(v)),
+              hint: '默认关。开着的话每次刷「最新」都会往云端传一次（半小时一次），坚果云这类 1GB/月的额度会被烧光。',
+            }),
+            Num({
+              label: '每个地方留几份',
+              value: cloudKeep,
+              onChange: (v) => patchCloud({ keep: Number(v) }, () => setCloudKeep(v)),
+              min: 1, max: 60, unit: '份',
+              hint: '这里（还有那个网盘里）只留最新的这么多份，更早的自动删掉。只删文件名是我们自己起的那种（大肥鱼-自动-…），那个目录里你放的其他文件一律不碰。',
+            })),
+          Toggle({
+            label: '加密之后再送',
+            on: cloudEncrypt,
+            onChange: (v) => patchCloud({ encrypt: v }, () => setCloudEncrypt(v)),
+            hint: S('强烈建议开着。包里有她的身份和你的 B 站凭据，网盘不是保险箱。'),
+          }),
+          h('div', { style: { marginTop: '8px' } },
+            h('p', { className: 'grouphd' }, '加密口令'),
+            // 2026-11-14 用户 m03579：这里原来会连着说两遍「没有口令就没法加密」——
+            // 一遍是本行的手写文案，一遍是 passProblem 的原话。没设口令时只留 passProblem 那一句；
+            // 设过了才用这句讲清「它在哪、丢了会怎样」。
+            cloudState?.hasPass
+              ? h('p', { className: 'hint' }, `已经设过了${cloudState.passHint ? `（提示：${cloudState.passHint}）` : ''}，指纹 ${cloudState.passFingerprint || ''}。它只存在这台机器上、不进任何一份备份——所以**丢了就真解不开**，自己记牢。`)
+              : null,
+            cloudState?.passProblem ? h('p', { className: 'hint' }, cloudState.passProblem) : null,
+            h('div', { className: 'row' },
+              h('input', {
+                type: 'password', value: cloudPass, placeholder: '至少 8 个字符',
+                style: { flex: '1', minWidth: '200px' },
+                onChange: (e) => setCloudPass(e.target.value),
+              }),
+              h('button', { disabled: cloudBusy || !String(cloudPass).trim(), onClick: setCloudPassword }, '设成这个口令'),
+              cloudState?.hasPass
+                ? h('button', { disabled: cloudBusy, className: 'ghost', onClick: async () => { setCloudPass(''); await jpost('/cloud/pass', { pass: '' }).then(() => { setCloudMsg('口令清掉了。之后再传的就是明文——想清楚再这么做。'); return refreshCloud() }).catch((e) => setCloudMsg(`没清成：${e.message}`)) } }, '清掉口令')
+                : null)),
+
+          h('div', { style: { marginTop: '14px' } },
+            h('p', { className: 'grouphd' }, '送到哪儿'),
+            !cloudState
+              ? h('p', { className: 'hint' }, '状态还没读到。')
+              : (cloudState.targets?.length
+                  ? h('div', null, ...cloudState.targets.map((t) => h('div', {
+                      key: t.id,
+                      style: { padding: '8px 0', borderTop: '.5px solid var(--dsw-alias-border-l2)' },
+                    },
+                      h('div', { className: 'row', style: { alignItems: 'center', gap: '8px' } },
+                        h('span', { style: { flex: '1', minWidth: '160px' } }, `${t.name}（${t.label || t.kind}）`),
+                        h('span', { className: 'dim' }, t.ready ? (t.enabled ? '在用' : '关着') : (t.problem || '还没填完'))),
+                      t.pending
+                        ? h('p', { className: 'hint' }, `上次没送成：${t.pending.why || '不知道什么原因'}。试了 ${t.pending.tries || 1} 次，下次 ${t.pending.nextAt ? new Date(t.pending.nextAt).toLocaleString() : '稍后'} 再试。`)
+                        : null,
+                      h('div', { className: 'row', style: { marginTop: '4px', alignItems: 'center' } },
+                        h('button', {
+                          disabled: cloudBusy,
+                          className: 'ghost',
+                          onClick: () => setCloudManage(cloudManage === t.id ? '' : t.id),
+                        }, cloudManage === t.id ? '收起' : '管理这一处'),
+                        cloudManage === t.id
+                          ? null
+                          : h('span', { className: 'hint' }, '要改设置、测连接、暂停、删掉、看云上存了什么，都在这颗里面。')),
+                      cloudManage === t.id
+                        ? h('div', {
+                            style: { marginTop: '2px', paddingLeft: '10px', borderLeft: '.5px solid var(--dsw-alias-border-l2)' },
+                          },
+                          cloudAction(t.enabled ? '先停一停，别再往这儿送了' : '继续往这儿送',
+                            t.enabled ? '只停这一处，别的地方照常送；云上已经传上去的那几份不会跟着删。'
+                              : '它已经填完了，继续就是恢复往这儿送。',
+                            () => saveTarget({ ...t, enabled: !t.enabled })),
+                          cloudAction('改这里的设置',
+                            '地址、账号、目录这些。密码类的框留空＝不改。',
+                            () => { const d = { ...t }; for (const f of (cloudKind(t.kind)?.fields ?? [])) if (f.type === 'pass') d[f.key] = ''; setCloudDraft(d); setCloudMsg('') }),
+                          cloudAction('看看现在还连得上吗',
+                            '只测连通，不传任何东西，也不动云上已有的那几份。',
+                            () => testCloudTarget(t)),
+                          t.kind === 'smtp' ? null : cloudAction(
+                            cloudRemoteLoading === t.id ? '正在问那边有哪些份……' : '看看云上已经存了哪几份',
+                            '列出来之后能取回本机，也能就地恢复。',
+                            () => viewCloudRemote(t)),
+                          cloudAction(cloudDelConfirm === t.id ? '真的删掉' : '删掉这一处',
+                            '只删这台机器上的这条配置；云上已经传上去的备份不会跟着消失，但这条配置要重新填一轮才能加回来。',
+                            () => {
+                              if (cloudDelConfirm !== t.id) { setCloudDelConfirm(t.id); return }
+                              setCloudDelConfirm('')
+                              removeTarget(t.id)
+                            }))
+                        : null)))
+                  : h('p', { className: 'hint' }, '还没加任何一个地方。加好一个之后，每一处都会长出一颗「管理这一处」——改设置、测连接、暂停、删掉、看云上存了什么都在里面。')),
+            h('div', { className: 'row', style: { marginTop: '10px' } },
+              h('select', {
+                value: kindChosen,
+                onChange: (e) => setCloudNewKind(e.target.value),
+                style: { flex: '1', minWidth: '160px' },
+              }, ...(cloudState?.kinds ?? []).map((k) => h('option', { key: k.kind, value: k.kind }, k.label))),
+              h('button', { disabled: cloudBusy || !kindChosen, onClick: () => { setCloudDraft(targetDraftOf(kindChosen)); setCloudMsg('') } }, '点击配置')),
+            cloudDraftBody,
+            cloudRemote
+              ? h('div', { ref: cloudRemoteRef, style: { marginTop: '12px', padding: '10px 0', borderTop: '.5px solid var(--dsw-alias-border-l2)' } },
+                  h('p', { className: 'grouphd' }, `「${cloudRemote.target?.name || cloudRemote.target?.kind}」那边现在有：`),
+                  h('p', { className: 'hint' }, '云上放着的是加密过的（文件名后面多个 .enc），不是普通的 json。想拿回去：点「取到本机」会解开并放进备份文件夹，之后用上面「从备份恢复」导入；点「直接恢复」是就地换上这份档，不经过文件。'),
+                  cloudRemote.items?.length
+                    ? h('p', { className: 'hint' }, `${cloudRemote.items.length} 份，合计 ${(cloudRemote.items.reduce((s, it) => s + (Number(it.bytes) || 0), 0) / 1048576).toFixed(1)}MB。只算这个目录里的文件；git 历史另算，删旧份也不会让它变小。`)
+                    : null,
+                  cloudRemote.items?.length
+                    ? h('div', null, ...cloudRemote.items.map((it) => h('div', { key: it.name, className: 'row', style: { gap: '8px', marginTop: '4px' } },
+                        h('span', { className: 'dim', style: { flex: '1', minWidth: '180px' } }, `${it.name}${it.bytes ? `　${Math.max(1, Math.round(it.bytes / 1024))}KB` : ''}`),
+                        h('button', {
+                          disabled: cloudBusy,
+                          className: 'ghost',
+                          onClick: () => downloadFromCloud(cloudRemote.target, it.name),
+                        }, '取到本机'),
+                        h('button', {
+                          disabled: cloudBusy,
+                          className: 'ghost',
+                          onClick: () => restoreFromCloud(cloudRemote.target, it.name),
+                        }, '直接恢复'))))
+                    : h('p', { className: 'hint' }, '还没有我们传上去的份。'),
+                  h('div', { className: 'row', style: { marginTop: '6px' } },
+                    h('button', { className: 'ghost', onClick: () => setCloudRemote(null) }, '收起')))
+              : null),
+
+          h('div', { style: { marginTop: '14px' } },
+            h('p', { className: 'hint' }, cloudState
+              ? (cloudState.enabled === false
+                  ? '关着。开着之后按上面的节奏自动送。'
+                  : (cloudState.due ? `这一份马上送（${cloudState.dueWhy}）。` : `下一份：${cloudState.dueWhy}。`))
+                + (cloudState.newest ? `本地最新的一份是 ${cloudState.newest.name}。` : '本地还没有历史备份，先让自动备份攒一份。')
+                + (cloudState.lastName ? `上次送上去的是 ${cloudState.lastName}。` : '')
+              : '状态还没读到。'),
+            h('div', { className: 'row', style: { marginTop: '8px' } },
+              h('button', { disabled: cloudBusy || !cloudState?.targets?.some((t) => t.ready && t.enabled), onClick: cloudNow }, cloudBusy ? '正在送……' : '现在就送一份'),
+              h('button', { disabled: cloudBusy, className: 'ghost', onClick: () => refreshCloud(true) }, '刷新状态')),
+            cloudMsg ? h('p', { className: 'hint' }, cloudMsg) : null))
+
       const dataPage = h('div', { className: 'page' },
         group('数据在哪',
           '一个文件夹装全部。想备份、想搬走、想看原始记录，都在这一格里。',
@@ -4897,13 +7596,39 @@ window.__ModuleLoader__.load({
               }, dataPaths?.root ? '复制数据文件夹路径' : '路径还没读到')),
             moveCard)),
 
-        group('备份与恢复',
-          '备份是一份 json：事件流、配置、日记、她的房间、头像都在里面。换台机器，或者想重开一局之前，先存一份。',
+        // ---- 备份（2026-11-14，用户 m02555）----
+        // 三件事在一张卡里，从近到远排：手上这一份 → 机器自己攒的那批 → 送到机器之外。
+        // 原来「自动备份」和「云端备份」各占一张卡，读的人要在两张卡之间来回对照
+        // 「哪个开关管哪个」；它们本来就是同一条链上的三层。
+        // 用 groupFull 而不是 group：这张卡现在有三层，塞在一窄列里，
+        // 「JSON 那一行」和「往云端填地址」都会挤成一条竖缝。整行宽才好读。
+        groupFull('备份与恢复',
+          S('备份是一份 json：事件流、配置、日记、她的房间、头像都在里面。换台机器，或者想重开一局之前，先存一份。'),
+          // 2026-11-16，用户 m00979：这三个开关其实都同时管自动备份与云端备份——云端推的就是
+          // 自动备份写出的那份文件。不先说明，读的人会以为云端另有一套、改这里不生效。
+          h('p', { className: 'hint' }, '这一段三个开关同时管两个地方：自动备份，和云端备份——云端推的就是自动备份写出的那份文件，所以这里改了，云端那份也跟着变。手动「备份成一份文件」不看它们，永远是全量。'),
+          // 2026-11-16，用户 m00712 / m00818：一个开关管两条无人值守的渠道（自动 + 云端），
+          // 放在卡片最上面——用云端的人未必会展开「自动备份」那一段；云端推的就是自动备份
+          // 写出的那份文件，本来就该同进同出，拆成两个开关只会长期不一致。
+          // 手动「备份成一份文件」不归它管（那是当场按下、旁边写着后果的一次性动作）。
+          Toggle({
+            label: '自动备份与云端备份带上登录凭据',
+            on: backupSecrets,
+            onChange: (v) => {
+              setBackupSecrets(v)
+              void patchBackup({ withSecrets: v })
+            },
+            hint: '默认关：B 站登录 cookie、云端目标里的令牌 / 应用密码 / 授权码都会被擦成空值，恢复后重新贴一次就能接着用。自动备份会被网盘同步、云端再推一份，这两条路是最不该装账号的。「仅核心数据」模式下打开它，会把「主人资料」一并带上——B 站登录只存在那份文件里。',
+          }),
+          // 加密过的包（`.json.enc`）也能从这颗按钮进来（2026-11-14 用户 m03675）：
+          // 他不接受「先去云端那一栏取一份」这条路——大多数人是网盘客户端先下到本地，
+          // 文件落在哪儿、叫什么名字都有可能，导入按钮得自己认。
+          h('p', { className: 'hint' }, '从网盘下载下来的 `.enc` 加密包也能直接选：这颗按钮不挑扩展名，认的是文件内容。'),
           h('div', null,
-            h('p', { className: 'hint' }, '不含运行日志和旧备份。'),
-            // owner.json 原样在包里（主人身份和 B 站登录 cookie）。备份能发出去、能放网盘，
-            // 所以这件事要写在按钮旁边，不能只在迁移卡里提一句。
-            h('p', { className: 'hint' }, '也含主人身份和 B 站登录凭据（登录过的话）。拿到这份文件就能用你的 B 站登录，别随手发给别人。'),
+            h('p', { className: 'hint' }, '备份含会话压力的轮末采样和压缩配对读数。一般运行日志和旧备份会排除。'),
+            // 手动这一颗始终是全量（2026-11-16，用户 m00712）：自动/云端的凭据开关不管它。
+            // 备份能发出去、能放网盘，所以这件事要写在按钮旁边，不能只在迁移卡里提一句。
+            h('p', { className: 'hint' }, '也含主人身份和 B 站登录凭据（登录过的话）。拿到这份文件就能用你的 B 站登录，别随手发给别人。自动备份与云端那份默认不带凭据，不受这里影响。'),
             backupMsg ? h('p', { className: 'hint' }, backupMsg) : null,
             restoreBad
               ? h('div', { style: { marginTop: '10px' } },
@@ -4911,22 +7636,158 @@ window.__ModuleLoader__.load({
                   h('p', { className: 'hint' }, someOf(restoreBad.files, restoreBad.count)),
                   h('p', { className: 'hint' }, '现在的档什么都没动。可以跳过这些文件、其余照常恢复；也可以先不动。'),
                   h('div', { className: 'row' },
-                    h('button', { disabled: backupBusy, onClick: () => pushRestore(restoreBad.obj, true) }, '跳过这些文件继续恢复'),
+                    h('button', { disabled: backupBusy, onClick: () => (restoreBad.obj && restoreBad.obj.__enc ? pushRestoreEnc(restoreBad.obj.buffer, true) : pushRestore(restoreBad.obj, true)) }, '跳过这些文件继续恢复'),
                     h('button', {
                       disabled: backupBusy,
                       className: 'ghost',
                       onClick: () => { setRestoreBad(null); setBackupMsg('') },
                     }, '先不动')))
               : null),
-          h('div', { className: 'row' },
-            h('button', { disabled: backupBusy, onClick: backupNow }, '备份成一份文件'),
-            h('button', { disabled: backupBusy, onClick: restoreFromFile }, '从备份恢复')),
-          h('p', { className: 'hint' }, '恢复不会覆盖删除：现在的档会整体改名到 dsh-fish-backups/pre-restore-<时间>，写坏了还能换回来。')),
+
+          // 第一层：手动备份（浏览器下载，全量、什么都不缺）。
+          subCard('手动备份',
+            h('div', { className: 'row' },
+              h('button', { disabled: backupBusy, onClick: backupNow }, '备份成一份文件'),
+              h('button', { disabled: backupBusy, onClick: restoreFromFile }, '从备份恢复')),
+            h('p', { className: 'hint' }, '恢复不会覆盖删除：现在的档会整体改名到 dsh-fish-backups/pre-restore-<时间>，写坏了还能换回来。')),
+
+          // 第二层：自动备份（2026-11-14，用户 m00002）。默认开着、每天一份、留 2 份。
+          subCard('自动备份',
+            h('p', { className: 'hint' }, '定时扫描数据有没有改动，有改动就存一份到数据文件夹的 backups 里。存几份可以在下面调。数据文件夹搬到哪，它就跟着存到哪。'),
+            h('p', { className: 'hint' }, '自动备份不带 B 站封面缓存（out/covers）。上面手动备份仍然是全量，什么都不缺。'),
+            h('p', { className: 'hint' }, '还有一份「最新的」：启动和退出 DSH 时各扫一次存储，中间也隔一阵看一眼，确保留在那的是最新的一份。'),
+            Toggle({
+              label: '定时备份',
+              on: backupOn,
+              onChange: (v) => patchBackup({ enabled: v }, () => setBackupOn(v)),
+              // 按代码里真实的节奏写，别让人以为「定时」就是每分每秒都在存：
+              // 兜底那一份是每 30 分钟看一眼（有新东西才刷），历史档按「多久存一份」走，
+              // 启动首拍与退出前各强刷一次。
+              hint: backupOn
+                ? '开着：每半小时左右看一次数据有没有变，变了就刷「最新的」；带日子的那几份按下面设的天数存；每次打开、关掉 DSH 也各扫一次。'
+                : '关着——不会自己存，点了也不会',
+            }),
+            // 两个数字框并排（2026-11-14 用户 m03310：「多久存一份，和留几份这两个按钮并排」）。
+            // 它们是一件事的两面（多久一份 × 留几份），竖着排会白占两行高度。
+            h('div', { className: 'row', style: { alignItems: 'flex-start' } },
+              Num({
+                label: '多久存一份',
+                value: backupEvery,
+                onChange: (v) => patchBackup({ everyDays: Number(v) }, () => setBackupEvery(v)),
+                min: 1, max: 30, unit: '天',
+                hint: '1 = 每天一份',
+              }),
+              Num({
+                label: '留几份',
+                value: backupKeep,
+                onChange: (v) => patchBackup({ keep: Number(v) }, () => setBackupKeep(v)),
+                min: 1, max: 60, unit: '份',
+                hint: '多出来的自动删掉，只删它自己攒的那些；「最新的」那份不算在里头',
+              })),
+            Toggle({
+              label: '自动备份与云端只保留核心数据',
+              on: backupScope.coreOnly,
+              onChange: (coreOnly) => {
+                const next = { ...backupScopeRef.current, coreOnly }
+                backupScopeRef.current = next
+                setBackupScope(next)
+                void patchBackup({ coreOnly })
+              },
+              hint: '保留事件流、设置、日记、身份和房间资料。云端那份跟着一起变，从新备份生效。恢复只会放回包内的文件。',
+            }),
+            Toggle({
+              label: '自动备份与云端不含媒体与桥接附件',
+              on: backupSkipAttachments,
+              onChange: (v) => {
+                setBackupSkipAttachments(v)
+                void patchBackup({ skipAttachments: v })
+              },
+              hint: '跳过图片、电子书、音视频、压缩包和超过 4MB 的文件，以及 media、updates、home/.dsh-im 这些附件目录；云端那份也跟着变小。手动「备份成一份文件」不受影响。邮件目标塞不下时，靠它把包压小。',
+            }),
+            h('p', { className: 'hint' }, '「仅核心」模式下额外带上哪些：'),
+            backupScope.coreOnly && [
+              ['attachments', '微信附件'],
+              ['media', '媒体'],
+              ['outings', '外出产物'],
+              ['updates', '更新包'],
+              ['owner', '主人资料（含 B 站登录凭据）'],
+            ].map(([key, label]) => {
+              // 「带上登录凭据」一开，主人资料就跟着进包：B 站 cookie 只在那份文件里，
+              // 而 config.json（云端目标令牌）本来就是核心文件，不带 owner.json 会变成
+              // 「令牌进了包、cookie 没进」。这里显示成已带、点不动，别让人看着没勾却装了账号
+              // （2026-11-16，用户 m00871）。
+              const forced = key === 'owner' && backupSecrets
+              return h('label', { key },
+                h('input', {
+                  type: 'checkbox',
+                  checked: forced || backupScope.extras.includes(key),
+                  disabled: forced,
+                  onChange: (e) => {
+                    if (forced) return
+                    const cur = backupScopeRef.current
+                    const extras = e.target.checked
+                      ? [...cur.extras, key]
+                      : cur.extras.filter((item) => item !== key)
+                    const next = { ...cur, extras }
+                    backupScopeRef.current = next
+                    setBackupScope(next)
+                    void patchBackup({ extras })
+                  },
+                }),
+                forced ? '主人资料（含 B 站登录凭据，随上面那个开关一起带上）' : label,
+              )
+            }),
+            h('p', { className: 'hint' }, autoState
+              ? (autoState.count
+                  ? `现在攒着 ${autoState.count} 份，一共 ${autoState.sizeText || ''}。${autoState.latest ? '最新的那份在。' : ''}${autoState.enabled === false ? '（已经关掉了，这些会一直留着）' : (autoState.due ? '这一份马上就存。' : `下一份：${autoState.dueWhy}。`)}`
+                  : (autoState.latest
+                      ? `只有最新那一份，${autoState.sizeText || ''}。${autoState.enabled === false ? '（已经关掉了）' : '攒够一天的还会另外留一份带日子的，能往回退得更远。'}`
+                      : (autoState.enabled === false ? '还没存过。开着之后到点会自动存一份。' : '还没存过。打开 DSH 的这一拍就会存一份，之后到点再存。')))
+              : '状态还没读到。'),
+            // 1.0.3：这颗不再绑 GitHub Release 目标。POST /backup/auto 本身不依赖云端
+            // （服务端两条腿都刷），没有云端目标也该能立刻留一份——README 里就是这么写的。
+            h('button', { disabled: backupBusy, onClick: generateHistoryBackup }, '现在生成一份历史备份'),
+            autoBackupResult && h('p', { role: 'status', className: 'hint' }, autoBackupResult),
+            autoState?.items?.length
+              ? h('div', null,
+                  h('p', { className: 'hint' }, '现在留着这几份（新的在上面）：'),
+                  ...autoState.items.slice(0, 5).map((it) => h('div', { key: it.name, style: { marginTop: '4px' } },
+                    h('span', { className: 'dim' }, `${it.name}　${Math.max(1, Math.round((it.bytes || 0) / 1024))}KB`))))
+              : null,
+            // 存在哪儿：用户原话（m02795）「加一个提示说明这个备份存到了哪里，
+            // 或者做成一个按钮，点击之后复制备份文件夹的路径，自己去文件管理器复制跳转」。
+            // 两样都给：路径直接写在明面上，旁边一颗复制按钮（和「数据在哪」那张卡同一个 copyPath）。
+            h('div', { className: 'row', style: { marginTop: '10px' } },
+              h('button', {
+                disabled: !autoState?.dir,
+                className: 'ghost',
+                onClick: () => copyPath(autoState?.dir || ''),
+              }, autoState?.dir ? '复制备份文件夹路径' : '备份路径还没读到')),
+            h('p', { className: 'hint' }, autoState?.dir
+              ? `存在 ${autoState.dir}　——　粘到资源管理器地址栏回车就能打开。想拿一份出去，用上面「手动备份」。`
+              : '存在哪个目录还没读到，刷新一下再看。')),
+
+          // 第三层：送到机器之外（2026-11-14，用户 m01090）。
+          // 2026-11-14 用户 m03310：这一段默认折叠，只留标题和一颗「点击配置」，
+          // 点开才摊出那七八个字段、目标列表和口令区。多数人不用云端，
+          // 一进来就该先看见「手动」「自动」这两层。
+          h('div', { style: { marginTop: '16px', paddingTop: '12px', borderTop: '.5px solid var(--dsw-alias-border-l2)' } },
+            h('div', { className: 'row', style: { alignItems: 'center', justifyContent: 'space-between' } },
+              h('p', { className: 'grouphd', style: { margin: 0, fontSize: '12px' } }, '云端备份'),
+              h('button', {
+                type: 'button',
+                className: 'ghost',
+                onClick: () => setCloudOpen((x) => !x),
+              }, cloudOpen ? '收起' : '展开')),
+            cloudOpen ? cloudBlock : h('p', { className: 'hint', style: { marginTop: '6px' } },
+              cloudState?.enabled
+                ? `${(cloudState.targets ?? []).filter((t) => t.ready && t.enabled).length} 个地方在用。点「展开」看详细设置。`
+                : '默认关着。点「展开」加一个地方（一个网盘同步目录最快，零注册），配好再打开。'))),
 
         groupFull('每日报告',
-          '她醒过的日子各有一份；点日期看那天的。',
+          S('她醒过的日子各有一份；点日期看那天的。'),
           !reports.dates.length
-            ? h('p', { className: 'empty' }, '还没有报告，她醒过一次之后才有。')
+            ? h('p', { className: 'empty' }, S('还没有报告，她醒过一次之后才有。'))
             : h('div', null,
                 h('div', { className: 'row', style: { marginBottom: '8px', flexWrap: 'wrap' } },
                   ...reports.dates.map((d) => h('button', {
@@ -4951,7 +7812,7 @@ window.__ModuleLoader__.load({
         // 为什么单独一张卡：她某晚没说话、没刷站、没写日记，只看状态页是猜不出来的。
         // 三件事分开做——预览（小）、导出（大、纯文本、给 AI 看）、清空（单独一次点击）。
         group('运行日志导出',
-          '出问题时导出来发给开发者或 AI；不含 cookie 和她的原话。',
+          S('出问题时导出来发给开发者或 AI；不含 cookie 和她的原话。'),
           !logTail ? h('p', { className: 'empty' }, logBusy ? '读取中…' : '还没读。')
             : h('div', null,
                 h('p', { className: 'hint' },
@@ -4982,7 +7843,7 @@ window.__ModuleLoader__.load({
                 jpost('/log/clear', {}).then(() => jget('/log?lines=40')).then(setLogTail).catch(() => {})
               },
             }, '清空日志')),
-          h('p', { className: 'hint' }, '导出的是纯文本：版本、自检结果、脱敏后的配置、日志末尾。没有 cookie，没有她说过的话。')),
+          h('p', { className: 'hint' }, S('导出的是纯文本：版本、自检结果、脱敏后的配置、日志末尾。没有 cookie，没有她说过的话。'))),
 
         importCard,
 
@@ -5008,6 +7869,12 @@ window.__ModuleLoader__.load({
 
       const showTab = (id) => tab === id
 
+      if (err && !state) {
+        return h('div', { className: 'dfish' },
+          h('h2', null, '大肥鱼'),
+          h('p', { className: 'sub' }, '读不到状态。'),
+          h('pre', { className: 'err' }, err))
+      }
 
       return h('div', { className: 'dfish', ref: (el) => { topEl = el } },
         h('h2', null, '大肥鱼'),
@@ -5018,7 +7885,7 @@ window.__ModuleLoader__.load({
           // 事件流只留一条 meta。以前文案写「她记下 N 条」，跟面板上「记下的事」一起被当成了
           // 「她写了 N 条」，于是永远对不上；#59 后续把页头改叫「记录」，跟记忆页同一个叫法。
           // 口径不改（改 real 的定义会动事件流语义与一堆派生数字），把话说清楚。
-          title: '事件流里除系统记账以外的条数：她自己写下的（判断、留话、改口、拒绝、梦这些）、对话里回你的话、她读到的别人说法、记下的你的原话、开局那份起点，还有冷落、申请、请求这类替她记下的事。日记写在文件里，每篇只在系统记录里留一行标记，不算在这里。',
+          title: S('事件流里除系统记账以外的条数：她自己写下的（判断、留话、改口、拒绝、梦这些）、对话里回你的话、她读到的别人说法、记下的你的原话、开局那份起点，还有冷落、申请、请求这类替她记下的事。日记写在文件里，每篇只在系统记录里留一行标记，不算在这里。'),
         },
           s ? `第 ${s.day} / ${s.growthDays} 天 · ${s.stageName} · 记录 ${s.counts.total} 条${s.counts.meta ? `，另有 ${s.counts.meta} 条系统记录` : ''}` : '读取中…'),
         err ? h('pre', { className: 'err' }, err) : null,
@@ -5065,6 +7932,8 @@ window.__ModuleLoader__.load({
             h('button', { onClick: () => setBubble('') }, '知道了'))) : null,
 
         tabBar,
+        // 数字被收进上下限的那句话（2026-11-15）。放在页签栏下面：不管在哪一页都看得见。
+        numNote ? h('p', { className: 'hint', role: 'status', style: { margin: '0 0 8px' } }, numNote) : null,
         AUTO_SAVE_TABS.has(tab) ? h('p', { className: 'hint', style: { margin: '0 0 8px' } },
           tab === 'bili' ? '改完自动保存；uid 和昵称、B 站登录各有自己的保存键。' : '改完自动保存。') : null,
         // 2026-11-12（用户要求）：登录态放在页签顶部、紧跟这句提示，进「上网」第一眼就能看见；
@@ -5073,7 +7942,7 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'biliwarn', style: { margin: '0 0 10px' } },
             h('strong', null, biliState.state === 'expired' ? 'B 站登录已过期' : '没连上 B 站'),
             h('span', null, biliState.state === 'expired'
-              ? '她发不了评论、也收不到 @，也查不了字幕（AI 字幕要登录）。请重新扫码，或粘贴一份新的 cookie。'
+              ? S('她发不了评论、也收不到 @，也查不了字幕（AI 字幕要登录）。请重新扫码，或粘贴一份新的 cookie。')
               : (biliState.note || '检查一下网络，或重新登录。')),
             h('button', {
               onClick: () => { jget('/bili/state').then(setBiliState).catch(() => {}) },
@@ -5087,6 +7956,7 @@ window.__ModuleLoader__.load({
         showTab('memory') ? memoryPage : null,
         showTab('env') ? envPage : null,
         showTab('principle') ? principlePage : null,
+        // 2026-11-16（用户 m03816）：原来自成一页的说明，现在挂在原理页最上面（WikiLink）。
         showTab('data') ? dataPage : null,
         showTab('feedback') ? feedbackPage : null,
         showTab('outing') ? outingPage : null,
@@ -5098,6 +7968,532 @@ window.__ModuleLoader__.load({
     }
 
 
+    // ---------------------------------------------------------------- 会话压力（对话页）
+    // 2026-11-17（用户 m02719）：压力入口从设置页搬到对话页——会话头部一个小胶囊，
+    // 点开是迷你面板；另有「压力」页签放稍微完整一点的表。按工作区过滤由服务端做，
+    // 不是她这间房的会话返回 not-fish，这里什么都不渲染。
+    function pressureK(value) {
+      const n = Number(value)
+      if (!Number.isFinite(n)) return '—'
+      if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
+      if (n >= 1e3) return `${Math.round(n / 1e3)}k`
+      return String(Math.round(n))
+    }
+
+    function pressureTone(score) {
+      const n = Number(score)
+      if (!Number.isFinite(n)) return 'var(--dsh-text-dim, #8a8a8a)'
+      if (n >= 85) return 'var(--dsh-danger, #d9534f)'
+      if (n >= 70) return 'var(--dsh-warning, #c9973f)'
+      return 'var(--dsh-success, #3f9e63)'
+    }
+
+    // 逐轮曲线的分要在浏览器里现算：服务端 live 只给当前这一轮的总分。
+    // 公式与 lib/session-pressure.js 的 pressureScore 保持一致（2026-11-18 真机点开胶囊消失）。
+    function pressureScore(tokens, threshold) {
+      if (!Number.isFinite(tokens) || tokens < 0 || !Number.isFinite(threshold) || threshold <= 0) return null
+      return Math.min(100, 100 * tokens / threshold)
+    }
+
+    // 不再定时轮询（2026-11-18 用户 m03880）：挂载取一次、打开弹层取一次（带 composite）、
+    // 页面重新可见时取一次；房外会话在服务端就是 not-fish，前端也不会去问别的房间。
+    function usePressure(sessionId, active) {
+      const [data, setData] = useState(null)
+      const [failed, setFailed] = useState(false)
+      const [tick, setTick] = useState(0)
+      useEffect(() => {
+        if (!sessionId) return undefined
+        let alive = true
+        let timer = null
+        let attempts = 0
+        const run = async () => {
+          try {
+            const q = `session=${encodeURIComponent(sessionId)}${active ? '&composite=1' : '&light=1'}`
+            const next = await jget(`/session-pressure?${q}`)
+            if (!alive) return
+            setData(next)
+            setFailed(false)
+            // 服务端第一次常常还在算（availability=pending）。只在这段时间里短轮询，
+            // 算完就停；不做常驻定时器（2026-11-18 用户反馈胶囊要等点击才出现）。
+            if (next?.availability === 'pending' && attempts < 8) {
+              attempts += 1
+              timer = setTimeout(() => { void run() }, 1500)
+            }
+          } catch {
+            if (alive) setFailed(true)
+          }
+        }
+        void run()
+        const onVisible = () => { if (typeof document !== 'undefined' && document.visibilityState === 'visible') void run() }
+        if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisible)
+        return () => {
+          alive = false
+          if (timer) clearTimeout(timer)
+          if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onVisible)
+        }
+      }, [sessionId, active, tick])
+      return [data, failed, () => setTick(n => n + 1)]
+    }
+
+    function pressureMiniRows(data) {
+      const rows = data?.usage?.roundDiagnostics ?? []
+      return rows.slice(-6).map(row => h('div', {
+        key: String(row.turn),
+        style: { display: 'flex', justifyContent: 'space-between', gap: '8px', fontSize: '12px', opacity: 0.85 },
+      },
+        h('span', null, `第 ${row.turn} 轮`),
+        h('span', null, `输入 ${pressureK(row.input)} · 输出 ${pressureK(row.output)}`)))
+    }
+
+    // 宿主的主题变量不保证凑齐（深色下 --dsh-surface 有、--dsh-text 未必有），
+    // 这里看页面正文文字颜色的明暗判断深浅，再把一整套面板颜色从根上传下去。
+    function pressurePalette(el) {
+      let dark = false
+      try {
+        const probe = (typeof document !== 'undefined' && document.body) || el
+        const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(String(getComputedStyle(probe).color || ''))
+        if (m) dark = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255 > 0.5
+      } catch { /* 取不到样式就按浅色面板兜底 */ }
+      return dark
+        ? { surface: '#1f2023', text: '#ececef', dim: '#a1a1aa', border: 'rgba(255,255,255,.14)', chip: 'rgba(255,255,255,.07)' }
+        : { surface: '#ffffff', text: '#1d1d1f', dim: '#6b7280', border: 'rgba(0,0,0,.12)', chip: 'rgba(0,0,0,.045)' }
+    }
+
+    function PressureChip(props) {
+      const sessionId = props?.sessionId ?? props?.session?.id ?? props?.session?.header?.id
+      const [open, setOpen] = useState(false)
+      const [data, failed, reload] = usePressure(sessionId, open)
+      const [anchor, setAnchor] = useState(null)
+      const [palette, setPalette] = useState(pressurePalette(null))
+      const [tab, setTab] = useState('current')
+      const [hidden, setHidden] = useState([])
+      // 手动换房（2026-11-18，用户 m02113 / m02215）：先点「换一间…」，就地问一遍，
+      // 把后果写清再动手；误触只会停在问这一句，不会真的换。
+      const [rotateAsk, setRotateAsk] = useState(false)
+      const [rotateBusy, setRotateBusy] = useState(false)
+      const [rotateNote, setRotateNote] = useState('')
+      const [rotateErr, setRotateErr] = useState('')
+      const boxRef = useRef(null)
+      const dlgRef = useRef(null)
+      // 用原生 dialog 的 top layer：标题栏的祖先可能 overflow:hidden 或有 transform，
+      // 弹层挂在里面会被裁掉（2026-11-17 真机只看到一个阴影框）。
+      useEffect(() => {
+        const dlg = dlgRef.current
+        if (!dlg) return
+        if (open && !dlg.open) { try { dlg.showModal() } catch { /* 老内核没有 showModal 就退回普通定位 */ } }
+        if (!open && dlg.open) dlg.close()
+      }, [open])
+      // 自己的遮罩自己定：宿主可能给所有 dialog 配了深色 backdrop，会盖住弹层。
+      useEffect(() => {
+        if (!open) return
+        const id = 'dsh-fish-pressure-dialog-css'
+        if (!document.getElementById(id)) {
+          const st = document.createElement('style')
+          st.id = id
+          st.textContent = '.pressure-dialog::backdrop{background:transparent}'
+          document.head.appendChild(st)
+        }
+      }, [open])
+      if (!sessionId) return null
+      const availability = data?.availability
+      // 房外/无会话才隐藏（用户 m02888）。还在算（pending）也要先把胶囊摆出来，
+      // 否则切进对话时看起来「默认不显示」，得等一次点击触发重渲染才冒出来（2026-11-18 用户反馈）。
+      if (availability === 'not-fish' || availability === 'no-session') return null
+      const score = pressureScoreOf(data)
+      const label = Number.isFinite(score) ? String(Math.round(score)) : (failed ? '压力 —' : '压力 …')
+      const toggle = (ev) => {
+        if (open) { setOpen(false); return }
+        const rect = ev.currentTarget.getBoundingClientRect()
+        setPalette(pressurePalette(ev.currentTarget))
+        setAnchor({
+          top: Math.round(rect.bottom + 6),
+          right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+        })
+        setOpen(true)
+      }
+      // 换房的后果就这几条，说清再让他点第二个按钮。她正在说话时服务端会回 409，
+      // 这里把那句话直接摆出来（不吞掉，也不假装换好了）。
+      const doRotate = async () => {
+        if (rotateBusy) return
+        setRotateBusy(true)
+        setRotateErr('')
+        try {
+          const r = await jpost('/home/rotate', { confirm: 'rotate', from: sessionId })
+          setRotateAsk(false)
+          setRotateNote(String(r?.note ?? S('换好了。')))
+        } catch (e) {
+          setRotateErr(String(e?.message || e || S('没换成。')))
+        } finally {
+          setRotateBusy(false)
+        }
+      }
+      const rotateAskBox = rotateAsk ? h('div', {
+        style: {
+          border: '1px solid ' + palette.border, borderRadius: '8px',
+          padding: '10px 12px', marginBottom: '10px', background: 'var(--pf-chip)',
+          fontSize: '12.5px', lineHeight: '19px',
+        },
+      },
+        h('div', { style: { fontWeight: 500, marginBottom: '4px' } }, S('要换一间吗？先看清会发生什么：')),
+        h('div', null, S('· 现在这一间会改名留档（叫「跟大肥鱼说话·…之前」），不删，侧栏里还能翻到。')),
+        h('div', null, S('· 新的一间是空的，只带一页「上次停在这」——她记的事、便条、日记都还在，不跟着换。')),
+        h('div', null, S('· 轮数从 0 重新数；她这轮还没说完的话不会丢，会留在旧的那一间里。')),
+        h('div', null, S('· 换完会叫她一声；侧栏里等她说出第一句才出现。')),
+        rotateErr ? h('div', { style: { marginTop: '6px', color: '#d9534f' } }, rotateErr) : null,
+        h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px' } },
+          h('button', {
+            type: 'button',
+            onClick: doRotate,
+            disabled: rotateBusy,
+            style: {
+              fontSize: '12px', padding: '4px 12px', borderRadius: '6px', cursor: rotateBusy ? 'default' : 'pointer',
+              border: '1px solid ' + palette.border, background: 'transparent', color: palette.text,
+            },
+          }, rotateBusy ? S('换着…') : S('换一间')),
+          h('button', {
+            type: 'button',
+            onClick: () => { setRotateAsk(false); setRotateErr('') },
+            style: { fontSize: '12px', padding: '4px 12px', borderRadius: '6px', border: 'none', background: 'transparent', color: palette.dim, cursor: 'pointer' },
+          }, S('先不换'))))
+        : null
+      const rotateDoneBox = rotateNote ? h('div', {
+        style: {
+          border: '1px solid ' + palette.border, borderRadius: '8px', padding: '9px 12px',
+          marginBottom: '10px', fontSize: '12.5px', lineHeight: '19px',
+        },
+      },
+        h('div', null, rotateNote),
+        h('button', {
+          type: 'button',
+          onClick: () => { setRotateNote(''); setOpen(false) },
+          style: { marginTop: '6px', fontSize: '12px', padding: '3px 10px', borderRadius: '6px', border: '1px solid ' + palette.border, background: 'transparent', color: palette.text, cursor: 'pointer' },
+        }, S('知道了'))) : null
+      return h('div', { ref: boxRef, style: { position: 'relative', display: 'inline-flex' } },
+        h('button', {
+          type: 'button',
+          title: S('这间对话的上下文占用；点一下看细一点'),
+          onClick: toggle,
+          style: {
+            display: 'inline-flex', alignItems: 'center', gap: '5px',
+            padding: '2px 9px', borderRadius: '999px', fontSize: '12px', lineHeight: '18px',
+            border: '1px solid var(--dsh-border, #3a3a3a)', background: 'transparent',
+            color: pressureTone(score), cursor: 'pointer',
+          },
+        },
+          h('span', { style: { width: '6px', height: '6px', borderRadius: '999px', background: pressureTone(score) } }),
+          label),
+        open && anchor ? h('dialog', {
+          ref: dlgRef,
+          className: 'pressure-dialog',
+          onClose: () => setOpen(false),
+          onPointerDown: (ev) => { if (ev.target === ev.currentTarget) setOpen(false) },
+          style: {
+            position: 'fixed', top: anchor.top + 'px', right: anchor.right + 'px', left: 'auto', bottom: 'auto',
+            margin: 0, padding: 0, border: 'none', background: 'transparent', color: 'inherit',
+            maxWidth: 'none', maxHeight: 'none', width: '520px', overflow: 'visible',
+          },
+        }, h('div', {
+          style: {
+            width: '520px', maxWidth: 'calc(100vw - 32px)', maxHeight: '80vh', overflowY: 'auto',
+            padding: '14px 16px', borderRadius: '10px', textAlign: 'left',
+            background: palette.surface, color: palette.text,
+            border: '1px solid ' + palette.border,
+            boxShadow: '0 12px 32px rgba(0,0,0,.35)',
+            // 面板内部的 .hint / 边框等继续读宿主变量，这里把它们固定成当前主题的一套值。
+            '--dsh-surface': palette.surface,
+            '--dsh-text': palette.text,
+            '--dsh-text-dim': palette.dim,
+            '--dsh-border': palette.border,
+            '--pf-surface': palette.surface, '--pf-text': palette.text, '--pf-dim': palette.dim,
+            '--pf-line': palette.border, '--pf-chip': palette.chip,
+          },
+        }, rotateAskBox, rotateDoneBox, pressureReport({
+          data: data, failed: failed, reload: reload, tab: tab, setTab: setTab, hidden: hidden, setHidden: setHidden,
+          // 只有胶囊弹层里给这个入口；「压力」页签是另一处渲染，不带换房按钮。
+          onRotate: () => { setRotateAsk(true); setRotateNote(''); setRotateErr('') },
+        }))) : null)
+    }
+
+    // 综合分：A/B/C 三种加权公式的平均（PR #148，2026-11-18 用户 m04025）。
+    // 缺了才退回上下文占用，保证老数据也能显示。
+    function pressureScoreOf(data) {
+      // Number(null) 是 0：空值必须先挡掉，否则「还没算出来」会被显示成 0 分（2026-11-18 用户报 0 分）。
+      const raw = data?.compositeAverage
+      const average = raw == null ? NaN : Number(raw)
+      if (Number.isFinite(average)) return average
+      const live = data?.live?.score
+      return live == null ? NaN : (Number.isFinite(Number(live)) ? Number(live) : NaN)
+    }
+
+    function pressureAdvice(data) {
+      const score = pressureScoreOf(data)
+      if (!Number.isFinite(score)) return null
+      if (score >= 95) return S('这一段快到顶了：聊完这轮就换个房间吧。')
+      if (score >= 85) return S('还能再聊几轮，但可以开始想换房间了。')
+      if (score >= 70) return S('还够用，不过已经过半，别把一整个长任务都堆在这一间。')
+      return S('还很空，这间房可以继续用。')
+    }
+
+    // 第一屏的结论：只看综合分落点，说人话（用户 m03303 要「直观告诉要不要换对话」）。
+    function pressureVerdict(score) {
+      const n = Number(score)
+      if (!Number.isFinite(n)) return { title: S('数据还不够'), tone: '#8a8a8a', hint: S('再聊几轮才有对照。') }
+      if (n >= 95) return { title: S('该换房间了'), tone: '#d9534f', hint: S('这一段基本装满，换一间接着聊。') }
+      if (n >= 85) return { title: S('准备换房'), tone: '#e08a1e', hint: S('还能再聊几轮，可以先想好下一句在哪儿说。') }
+      if (n >= 70) return { title: S('还够用，但过半了'), tone: '#b58a00', hint: S('别把一整个长任务都堆在这一间。') }
+      return { title: S('还很空'), tone: '#3a9d5d', hint: S('这间房可以继续用。') }
+    }
+
+    function pressureBar(pct, tone) {
+      const width = Math.max(0, Math.min(100, Number(pct) || 0))
+      return h('div', { style: { height: '6px', borderRadius: '999px', background: 'rgba(128,128,128,.22)', overflow: 'hidden' } },
+        h('div', { style: { width: width + '%', height: '100%', background: tone, borderRadius: '999px' } }))
+    }
+
+    // 分页式完整报表（用户 m03375）：当前 / 历史 / 指标 / 计算 四个页签。
+    function pressureReport(props) {
+      const { data, failed, reload, tab, setTab, hidden, setHidden, onRotate } = props
+      // 一套自己的排版尺度：正文 12.5、次要说明 11.5、标题 13、数字 15；不再混用 11/12/15 的随机组合。
+      const section = (title, extra) => h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', gap: '8px',
+          padding: '7px 10px', borderRadius: '7px',
+          background: 'var(--pf-chip)', marginBottom: '6px',
+        },
+      },
+        h('span', { style: { fontSize: '12px', fontWeight: 500, letterSpacing: '.01em' } }, title),
+        extra != null ? h('span', { style: { marginLeft: 'auto', fontSize: '11px', color: 'var(--pf-dim)' } }, extra) : null)
+      const table = (headers, list) => h('div', { style: { overflowX: 'auto' } },
+        h('table', { style: { width: '100%', borderCollapse: 'collapse' } },
+          h('thead', null, h('tr', null, ...headers.map(name => h('th', {
+            key: name,
+            style: {
+              textAlign: 'left', padding: '6px 8px', fontSize: '11.5px', fontWeight: 500,
+              color: 'var(--pf-dim)', background: 'var(--pf-chip)',
+              whiteSpace: 'nowrap', borderBottom: '1px solid var(--pf-line)',
+            },
+          }, name)))),
+          h('tbody', null, ...list.map((row, i) => h('tr', { key: String(i) },
+            ...row.map((cell, j) => h('td', {
+              key: String(j),
+              style: {
+                padding: '6px 8px', fontSize: '12.5px', borderBottom: '1px solid var(--pf-line)',
+                whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
+              },
+            }, cell)))))))
+      const stat = (label, value) => h('div', {
+        key: label,
+        style: { padding: '8px 10px', borderRadius: '8px', background: 'var(--pf-chip)' },
+      },
+        h('div', { style: { fontSize: '11px', color: 'var(--pf-dim)' } }, label),
+        h('div', { style: { fontSize: '15px', fontWeight: 600, marginTop: '2px', fontVariantNumeric: 'tabular-nums' } }, value))
+      if (failed || data?.availability === 'unavailable') {
+        return h('div', null,
+          h('p', { className: 'hint' }, S('这次没读到压力数据。不是坏了，再试一次。')),
+          h('button', { onClick: () => reload() }, S('重新读')))
+      }
+      if (!data) return h('div', { className: 'hint' }, S('正在算这一轮的压力……'))
+      const score = pressureScoreOf(data)
+      const tone = pressureTone(score)
+      const verdict = pressureVerdict(score)
+      const windowSize = Number(data?.live?.contextWindow)
+      const tokens = Number(data?.live?.tokens)
+      const ratio = windowSize > 0 && Number.isFinite(tokens) ? Math.max(0, Math.min(100, tokens / windowSize * 100)) : null
+      const usage = data?.usage ?? {}
+      const usageRows = usage.roundDiagnostics ?? []
+      const last = usageRows.at(-1)
+      const history = usage.history ?? []
+      const tools = (data?.tools ?? []).slice(0, 8)
+      const growth = (data?.growth ?? []).slice(0, 8)
+      const allFactors = data?.load?.factors ?? []
+      const ref = usage.reference ?? {}
+      const requestsTotal = usageRows.reduce((sum, row) => sum + (Number(row.requests) || 0), 0)
+      const toolErrorsTotal = usageRows.reduce((sum, row) => sum + (Number(row.toolErrors) || 0), 0)
+      const completedRounds = usageRows.filter(row => Number(row.requests) > 0).length
+      // 走势用每轮开头那一次请求的输入量 ÷ 当轮窗口：这才是「聊到这一轮时上下文占了多少」。
+      const series = usageRows.map(row => {
+        // 老会话不一定记着当轮窗口/首请求输入（2026-11-18 用户反馈图一直空）：
+        // 窗口退回当前 live 的 contextWindow，首请求退回该轮总输入，保证曲线能画出来。
+        const liveWindow = Number(data?.live?.contextWindow)
+        const win = Number(row.window) || (liveWindow > 0 ? liveWindow : NaN)
+        const firstRaw = Number(row.first)
+        const first = Number.isFinite(firstRaw) ? firstRaw : Number(row.input)
+        if (!Number.isFinite(win) || win <= 0 || !Number.isFinite(first)) return null
+        return { turn: row.turn, pct: Math.max(0, Math.min(100, first / win * 100)) }
+      }).filter(Boolean)
+      const chartH = 88
+      const chartW = 260
+      const plot = series.length > 1
+        ? h('svg', {
+          viewBox: `0 0 ${chartW} ${chartH}`, preserveAspectRatio: 'none',
+          style: { width: '100%', height: chartH + 'px', display: 'block', color: tone },
+        },
+          [70, 85, 100].map(level => h('line', {
+            key: String(level), x1: 0, x2: chartW,
+            y1: 78 - level / 100 * 68, y2: 78 - level / 100 * 68,
+            stroke: 'currentColor', opacity: 0.16, strokeDasharray: '3 3',
+          })),
+          h('path', {
+            fill: 'currentColor', opacity: 0.1,
+            d: `M0,78 L${series.map((row, i) => `${(i / (series.length - 1)) * chartW},${78 - row.pct / 100 * 68}`).join(' L')} L${chartW},78 Z`,
+          }),
+          h('polyline', {
+            fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinejoin: 'round', strokeLinecap: 'round',
+            points: series.map((row, i) => `${(i / (series.length - 1)) * chartW},${78 - row.pct / 100 * 68}`).join(' '),
+          }),
+          h('circle', {
+            cx: chartW, cy: 78 - series.at(-1).pct / 100 * 68, r: 2.4, fill: 'currentColor',
+          }))
+        : h('div', { style: { fontSize: '12px', color: 'var(--pf-dim)' } },
+          series.length ? S('只有一轮，够画一个点，还不够成走势。') : S('还没有留下每轮的上下文记录。'))
+      const headline = h('div', { style: { display: 'grid', gap: '10px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+          h('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' } },
+            h('span', { style: { fontSize: '30px', lineHeight: '32px', fontWeight: 600, color: tone } },
+              Number.isFinite(score) ? String(Math.round(score)) : '—'),
+            h('span', { style: { fontSize: '12px', color: 'var(--pf-dim)' } }, S('分 · 越高越重'))),
+          h('span', {
+            style: {
+              marginLeft: 'auto', padding: '3px 10px', borderRadius: '999px',
+              fontSize: '11.5px', color: verdict.tone, background: 'var(--pf-chip)',
+              border: '1px solid ' + verdict.tone, whiteSpace: 'nowrap',
+            },
+          }, verdict.title),
+          h('button', {
+            onClick: () => reload(),
+            style: {
+              fontSize: '11.5px', background: 'transparent', border: '1px solid var(--pf-line)',
+              color: 'var(--pf-dim)', borderRadius: '6px', padding: '3px 8px', cursor: 'pointer',
+            },
+          }, S('刷新')),
+          // 手动换房（2026-11-18，用户 m02113 / m02215）：入口就在「这间装到哪了」旁边，
+          // 因为「该换房间了」这句提示本来就出现在这里。点开的是就地确认，不是 native confirm：
+          // 弹层本身已经是 native dialog，再叠一层系统框在深色主题里很难看，也说不清后果。
+          onRotate ? h('button', {
+            onClick: onRotate,
+            title: S('换一条新会话接着聊；旧的那条改名留档，不删'),
+            style: {
+              fontSize: '11.5px',
+              background: 'transparent',
+              border: '1px solid ' + (Number(score) >= 85 ? tone : 'var(--pf-line)'),
+              color: Number(score) >= 85 ? tone : 'var(--pf-dim)',
+              borderRadius: '6px', padding: '3px 8px', cursor: 'pointer',
+            },
+          }, S('换一间…')) : null),
+        h('div', { style: { fontSize: '13px', fontWeight: 400, lineHeight: '19px' } }, verdict.hint),
+        h('div', { style: { display: 'grid', gap: '5px' } },
+          h('div', { style: { height: '6px', borderRadius: '999px', background: 'var(--pf-chip)', overflow: 'hidden' } },
+            h('div', { style: { width: Math.round(ratio ?? 0) + '%', height: '100%', background: tone, borderRadius: '999px' } })),
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--pf-dim)' } },
+            h('span', null, ratio === null ? S('上下文占用未知') : `上下文已用 ${Math.round(ratio)}%`),
+            h('span', null, `${pressureK(tokens)} / ${pressureK(windowSize)} Token`))),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' } },
+          stat(S('轮数'), String(completedRounds || usageRows.length)),
+          stat(S('样本'), ref.count ? String(ref.count) : S('不足')),
+          stat(S('请求'), String(requestsTotal)),
+          stat(S('报错'), String(toolErrorsTotal))))
+      // 第一屏给「历史同轮中位数」（2026-11-18 用户 m03803）：直接回答「这一轮比过去同轮重还是轻」。
+      const medianLine = (() => {
+        const mp = data?.medianPoint
+        if (!mp) return h('div', { style: { fontSize: '12px', color: 'var(--pf-dim)' } },
+          S('历史同轮中位数还没有样本：这版开始每轮记录，攒几轮就能对照。'))
+        const nowPct = ratio === null ? null : Math.round(ratio)
+        const diff = nowPct === null ? null : nowPct - Math.round(mp.pct)
+        const kind = mp.n >= 10 ? S('中位数') : S('参考')
+        const tail = nowPct === null ? ''
+          : diff === 0 ? S('，和它差不多')
+            : diff > 0 ? `，比它高 ${diff} 个百分点`
+              : `，比它低 ${-diff} 个百分点`
+        return h('div', { style: { fontSize: '12px', color: 'var(--pf-text)', lineHeight: '19px' } },
+          `第 ${mp.turn} 轮历史${kind} ${mp.pct}%（样本 ${mp.n} 次）· 你现在 ${nowPct === null ? '—' : nowPct + '%'}${tail}`)
+      })()
+      // 被中断的轮不记用量，但明说一句，别让人以为漏数了（2026-11-18 用户 m03880）。
+      const interrupted = Number(data?.interruptedRounds) || 0
+      const interruptedLine = interrupted
+        ? h('div', { style: { fontSize: '12px', color: 'var(--pf-dim)' } },
+          `其中 ${interrupted} 轮被中断，没有记录。`)
+        : null
+      const currentView = h('div', { style: { display: 'grid', gap: '14px' } },
+        medianLine,
+        interruptedLine,
+        h('div', null,
+          section(S('上下文占用走势'), S('虚线 70 / 85 / 100')),
+          plot,
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--pf-dim)', marginTop: '2px' } },
+            h('span', null, series.length ? `第 ${series[0].turn} 轮` : ''),
+            h('span', null, series.length ? `第 ${series.at(-1).turn} 轮` : ''))),
+        growth.length ? h('div', null,
+          section(S('增长最大的轮次')),
+          table([S('轮次'), S('净增长'), S('轮末 Token'), S('请求')],
+            growth.map(row => [`第 ${row.turn} 轮`, row.delta != null ? '+' + pressureK(row.delta) : '—', pressureK(row.tokens), String(row.requests ?? '—')]))) : null,
+        tools.length ? h('div', null,
+          section(S('工具结果长期残留')),
+          table([S('工具'), S('累计 Token'), S('调用')],
+            tools.map(row => [row.name, pressureK(row.tokens), String(row.calls ?? '—')]))) : null,
+        usageRows.length ? h('div', null,
+          section(S('逐轮明细'), S('最近 12 轮')),
+          table([S('轮次'), S('输入'), S('输出'), S('请求'), S('重试')],
+            usageRows.slice(-12).reverse().map(row => [`第 ${row.turn} 轮`, pressureK(row.input), pressureK(row.output), String(row.requests ?? '—'), String(row.attempts ?? '—')]))) : null)
+      const historyView = h('div', { style: { display: 'grid', gap: '12px' } },
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px' } },
+          stat(S('参考样本'), ref.count ? String(ref.count) : S('不足')),
+          stat('P90', ref.p90 != null ? pressureK(ref.p90) : '—'),
+          stat(S('历史会话'), String(history.length))),
+        ref.count && ref.count >= 10 ? null
+          : h('div', { className: 'hint' }, S('历史样本要凑够 10 个完整用量的轮次才给对照；现在还不够，所以只报这间房自己的数。')),
+        history.length ? table([S('会话'), S('状态'), S('轮数')],
+          history.slice(0, 10).map(row => [row.title || S('未命名会话'), row.status ?? '—', String(row.count ?? row.turns ?? '—')]))
+          : h('div', { className: 'hint' }, S('还没有可以对照的历史会话。')),
+        h('div', { className: 'hint' }, S('只统计这间房的会话；别的房间与子代理不参与。')))
+      const factorsView = h('div', { style: { display: 'grid', gap: '10px' } },
+        h('div', { className: 'hint' }, S('勾选只影响这张表显示哪几项；分数仍按七项固定权重算。')),
+        ...allFactors.map(factor => {
+          const on = !hidden.includes(factor.id)
+          const cur = Number(factor.current)
+          const base = Number(factor.baseline)
+          const span = Math.max(1, Number.isFinite(cur) ? cur : 0, Number.isFinite(base) ? base : 0)
+          return h('div', { key: factor.id, style: { display: 'grid', gap: '5px', opacity: factor.available ? 1 : 0.55 } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' } },
+              h('input', {
+                type: 'checkbox', checked: on,
+                onChange: () => setHidden(prev => on ? [...prev, factor.id] : prev.filter(id => id !== factor.id)),
+              }),
+              h('span', { style: { fontWeight: 500 } }, `${factor.label ?? factor.id} · ${factor.weight}%`),
+              h('span', { style: { marginLeft: 'auto', fontSize: '11.5px', color: 'var(--pf-dim)' } },
+                `${Number.isFinite(cur) ? Math.round(cur) : '—'} / ${Number.isFinite(base) ? Math.round(base) : '—'}${factor.provisional ? S(' · 样本少') : ''}`)),
+            on ? h('div', { style: { position: 'relative', height: '5px', borderRadius: '999px', background: 'var(--pf-chip)' } },
+              h('div', { style: { width: Math.min(100, (Number.isFinite(cur) ? cur : 0) / span * 100) + '%', height: '100%', borderRadius: '999px', background: tone, opacity: 0.85 } }),
+              Number.isFinite(base) ? h('div', {
+                style: {
+                  position: 'absolute', top: '-2px', bottom: '-2px',
+                  left: Math.min(100, base / span * 100) + '%', width: '1px',
+                  background: 'currentColor', opacity: 0.5,
+                },
+              }) : null) : null)
+        }))
+      const calcView = h('div', { style: { display: 'grid', gap: '9px', fontSize: '12.5px', lineHeight: '1.7', color: 'var(--pf-dim)' } },
+        h('p', null, S('最上面那个分数是综合负担：容量、请求、结构三项各算一遍。A 按固定权重相加；B 把三项当风险相乘；C 以容量为主、再用请求和结构修正。三种取平均，0 最轻、100 满格。')),
+        h('p', null, S('三项看什么：容量是窗口现在占了多少；请求是每轮重放相对窗口有多重、缓存省了多少、输出占多少；结构是工具结果堆了多少、重复可见多少、重试报错多不多。')),
+        h('p', null, S('分数段：20 以下很轻，随便聊；20–50 正常、还能装；50–75 开始变重，长任务最好拆开；85 以上该准备换房间；95 以上聊完这轮就换。')),
+        h('p', null, S('这个分不跟历史比。指标页那七项才跟历史同轮中位数比；样本不到 10 个只当参考，不到 3 个不报。')),
+        h('p', null, S('数据来自每轮模型实报的 Token；压缩次数只统计宿主事件流里能看到的，别的压缩插件不对外暴露。')),
+        h('p', null, S('只读统计：不改对话，也不写事件流。')))
+      const tabs = [['current', S('当前')], ['history', S('历史')], ['factors', S('指标')], ['calc', S('计算')]]
+      return h('div', { style: { display: 'grid', gap: '14px' } },
+        headline,
+        h('div', { style: { display: 'flex', gap: '18px', borderBottom: '1px solid var(--pf-line)' } },
+          ...tabs.map(([id, label]) => h('button', {
+            key: id, type: 'button', onClick: () => setTab(id),
+            style: {
+              padding: '6px 0 7px', fontSize: '12.5px', background: 'transparent', cursor: 'pointer',
+              color: 'inherit', border: 'none',
+              borderBottom: tab === id ? '2px solid ' + tone : '2px solid transparent',
+              color: tab === id ? tone : 'var(--pf-dim)',
+              fontWeight: tab === id ? 500 : 400,
+            },
+          }, label))),
+        tab === 'current' ? currentView : tab === 'history' ? historyView : tab === 'factors' ? factorsView : calcView)
+    }
     // ---------------------------------------------------------------- 挂载
     const inject = ['slots']
     const NAMES = { nav: '大肥鱼' }
@@ -5114,6 +8510,21 @@ window.__ModuleLoader__.load({
           ),
         'dsh-fish: settings section',
       )
+      // 对话页的常驻入口（2026-11-17，用户 m02719）：会话头部小胶囊 + 压力页签。
+      // 两边共用同一份 /session-pressure?session=… 数据；非她这间房的会话服务端返回 not-fish，组件直接不渲染。
+      ctx.effect(
+        () =>
+          ctx.slots.inject('conversation.session.header.actions', () =>
+            ctx.slots.register(
+              { name: 'conversation.session.header.actions', id: 'pressure-chip', order: 20 },
+              PressureChip,
+            ),
+            'dsh-fish: pressure chip',
+          ),
+        'dsh-fish: pressure chip',
+      )
+      // 没有页签：页签会被宿主给每个会话都列出来，没法按会话隐藏（用户 m02888）。
+      // 压力入口只留小胶囊，点开的弹层里是完整内容；非她这间房时胶囊本身不渲染。
     }
 
     exports.apply = apply

@@ -105,6 +105,26 @@ test('formatMeasureReport：拿不到报告就返回空串（不能让回执变�
   assert.equal(formatMeasureReport({ items: [] }), '')
 })
 
+test('回执把 execute 的 note 原样交给她：路径、board id、发图方法都在（2026-11-16 用户选 A）', () => {
+  const registered = []
+  registerDraw({ tools: { register: (t) => registered.push(t) } }, { root: process.cwd(), log: () => {} })
+  const def = registered[0]
+  // 直接喂 execute 形状的 out，不跑真渲染——这里只验 render 没把 note 吞成四个字
+  const out = {
+    ok: true,
+    path: 'C:/home/.dsh-fish/media/draw/draw-2026-11-16-01.png',
+    note: '画好了，存在 C:/home/.dsh-fish/media/draw/draw-2026-11-16-01.png。没有发给他。\n画板 b1 建好了。\n想发就把它写成 ![白板](...) 放进 her_say。',
+  }
+  const text = def.output.render({}, out)[0].text
+  assert.equal(text, out.note, '成功回执必须原样带出 note，不能再压缩成 [画好了]')
+  assert.match(text, /media\/draw\//, '路径要给全，她才能 read_image / 发图')
+  assert.match(text, /b1/, 'board id 要在，她才能局部 edit')
+  assert.match(text, /her_say/, '发图方法要在')
+  // 失败分支仍是带真因的一句，不能因为改了成功分支就丢掉
+  const bad = { ok: false, path: '', note: '这次没画成：浏览器没把图交回来' }
+  assert.match(def.output.render({}, bad)[0].text, /没画成：.*浏览器没把图交回来/)
+})
+
 test('画失败时把真因带进回执（以前只回「这次没画成。」，她没法自己修）', async () => {
   // 造一个必然失败的屋子：把文件当成目录用，mkdir 会 ENOTDIR。
   // 不依赖具体错误文案——测的是「任何失败都要把原因带回给她」这件事本身。

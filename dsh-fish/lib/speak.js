@@ -25,6 +25,7 @@ import { mentionPrefix } from './owner.js'
 
 import { defineTool } from './tool.js'
 import { guardWrite } from './tenant.js'
+import { logLine } from './log.js'
 
 /**
  * 说一次。永不抛出。
@@ -63,9 +64,19 @@ export async function speakOnce(o = {}) {
         ? await postReply({ root, bvid: o.bvid, rootRpid: o.rootRpid, parentRpid: o.parentRpid, text, prefix, client: o.client, dateKey: o.dateKey })
         : await postComment({ root, bvid: o.bvid, text, prefix, client: o.client, dateKey: o.dateKey })
 
-    if (!r.ok) return { ok: false, said: '', note: softReason(r.why) }
+    if (!r.ok) {
+      // 2026-11-20（用户 m02056）：发评论/回评论以前一条日志都不留——失败只变成
+      // 她听到的一句话，事后翻日志根本看不出「那天她到底试没试过、卡在哪」。
+      // 这里记一行 warn：why 是内部原因（含配额/开关字样，只有日志看得见，不给她）。
+      logLine('warn', ['说出去没成', kind, r.why ?? ''], root)
+      return { ok: false, said: '', note: softReason(r.why) }
+    }
+    // 只记长度不记正文：日志会进导出包，她写的话不该以这种形式出去。
+    logLine('info', ['说出去了', kind, `${String(r.sent ?? text).length} 字`], root)
     return { ok: true, said: r.sent ?? `${prefix}${text}`, note: '说出去了。' }
   } catch (err) {
+    // 抛出来的这种最该记：它不是规则拦下的，是代码里出了意外。
+    logLine('error', ['说话时抛了异常', String(err?.message ?? err)], root)
     return { ok: false, said: '', note: '没说出来。' }
   }
 }
@@ -160,15 +171,15 @@ export function registerSpeak(ctx, deps = {}) {
           type: 'string',
           required: true,
           enum: ['comment', 'reply'],
-          description: 'comment=给视频留一条评论；reply=回别人留在你评论下面的话。',
+          description: 'comment=给视频留一条评论；reply=回一条评论（你评论下面的，或者 @ 你的那条）。',
         },
         bvid: { type: 'string', required: true, description: '在哪个视频（形如 BV1xx411c7mD）。' },
         text: { type: 'string', required: true, description: '要说的话。说人话，别超过一两百字。' },
-        parentRpid: { type: 'string', required: false, description: 'kind=reply 时，你要回的是哪一条（那条回复的编号）。' },
+        parentRpid: { type: 'string', required: false, description: 'kind=reply 时，你要回的是哪一条（那条评论的编号）。' },
         rootRpid: {
           type: 'string',
           required: false,
-          description: 'kind=reply 时可选：你要回的那条挂在你哪条评论下面（你那条评论的编号）。不传就自己找。',
+          description: 'kind=reply 时可选：那条评论挂在哪一楼下面（楼根评论的编号）。不传就自己找；去别人的楼里回时照着消息中心给的填。',
         },
       }),
       output: {

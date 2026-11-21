@@ -23,6 +23,7 @@ import {
   LETTER_BRIEF,
   NOTE_BRIEF,
   APPOINT_BRIEF,
+  MAKE_BRIEF,
   ASK_BRIEF,
   DREAM_BRIEF,
   PROACTIVE_BRIEF,
@@ -58,6 +59,11 @@ test('第二层：从处境想起工具，不从名字往下数', () => {
   assert.match(NOTE_BRIEF, /翻翻便条/, '再给动作')
   assert.match(ASK_BRIEF, /什么时候想起它/, '请求：明写处境入口')
   assert.match(LETTER_BRIEF, /想留就留/, '留话不能被写成任务')
+
+  // 2026-11-20（用户 m01245）：要挡的是「每轮都记」，不是琐事——她该记的是「有我在里面」的话。
+  assert.match(TOOL_BRIEF, /不是每轮都要记/, '不写频率，她会把记一句当成每轮作业')
+  assert.match(TOOL_BRIEF, /我喜欢/, '琐事也能长成判断，得留这个入口')
+  assert.match(TOOL_BRIEF, /别的想留也能留/, '不设白名单，免得她只挑「大事」说')
 })
 
 test('第三层：参数不复述，留在工具自己的说明里', () => {
@@ -87,7 +93,7 @@ test('说明书的字数：长不等于有用', () => {
 
 test('划掉和放下仍然只靠她看得见的那句话', () => {
   // 纸条编号她看不到，叫她报编号等于指一条走不通的路（note.test.mjs 也守着这条）。
-  assert.match(NOTE_BRIEF, /原样/)
+  assert.match(NOTE_BRIEF, /原话/)
   assert.match(NOTE_BRIEF, /为什么放下/)
   assert.doesNotMatch(NOTE_BRIEF, /\bid\b/i)
 })
@@ -121,14 +127,18 @@ function definedTools() {
  * 新工具必须在这里加一行——不是「建议」，`definedTools()` 会对账。
  */
 const MAP = [
-  ['growth_commit', TOOL_BRIEF, /有一句话想留下/],
+  ['growth_commit', TOOL_BRIEF, /心里咯噔一下/],
   ['bili_watch', TOOL_BRIEF, /画面里到底是什么/],
   ['bili_zoom', TOOL_BRIEF, /画面太小、字看不清/],
   ['bili_sub', TOOL_BRIEF, /到底说了哪几句/],
+  // 2026-11-18（用户 m01161）：立场清单得能核对来源，也能整条撤掉。
+  ['her_stance', TOOL_BRIEF, /没底时/],
   ['her_recall', RECALL_BRIEF, /我记得有一次/],
   ['her_leave', LETTER_BRIEF, /什么时候想起它/],
   ['her_note', NOTE_BRIEF, /老在同一个地方绕/],
   ['her_appoint', APPOINT_BRIEF, /什么时候想起它/],
+  ['her_make', MAKE_BRIEF, /值得留下/],
+  ['her_work', MAKE_BRIEF, /读回来/],
   ['ask_owner', ASK_BRIEF, /什么时候想起它/],
   ['ask_pronoun', PRONOUN_ASK_BRIEF, /什么时候想起它/],
   ['her_dream', DREAM_BRIEF, /什么时候想起它/],
@@ -140,20 +150,23 @@ const MAP = [
   ['bili_look', LOOK_BRIEF, /什么时候想起它/],
 ]
 
-// fork 的另外九件：说明书不在身份文档里，在工具表自己的 description 里
+// fork 的另外十件：说明书不在身份文档里，在工具表自己的 description 里
 // （那份每轮都在上下文里；细节按需走 her_help 的 TOOL_GUIDE，那层只写事实）。
 // 登记的是「处境句在哪儿」，不是逼它们搬进身份文档——搬进去就是写两遍。
 const FORK_DESC_CUES = [
-  ['her_open', /他通过 QQ 发给你的文件/],
-  ['her_watch_local', /他直接递过来的本地视频/],
+  // 1.0.7 起说明里的「他」改成 {T} 模板（d501c88，注册与执行时由 fillOwner 填回），
+  // 处境句正则跟着去掉「他」字。
+  ['her_open', /通过 QQ 发给你的文件/],
+  ['her_watch_local', /直接递过来的本地视频/],
   ['her_alarm', /到点会把你叫起来一次/],
   ['her_help', /查你手边这些工具怎么用/],
   ['her_voice', /把一句话说成声音/],
-  ['her_meme', /发一张表情包给他/],
+  ['her_meme', /发一张表情包给/],
   ['her_world', /看看外面现在什么样/],
   ['her_draw', /讲题排算式、画示意图、画流程、圈重点/],
   ['her_formula', /讲题、写推导用它/],
   ['her_space', /把重要的东西放进你自己的文件夹/],
+  ['her_screen', /主人圈定的操作区/],
 ]
 
 /** 从源码取每件工具的 description（同 definedTools：不信手抄清单）。 */

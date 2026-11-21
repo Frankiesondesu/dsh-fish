@@ -140,7 +140,7 @@ export function registerMeme(ctx, deps = {}) {
     defineTool({
       name: 'her_meme',
       description:
-        '发一张表情包给他。表情放在你的 meme 目录里，文件名写着它的意思（开心/无语/生气之类）。' +
+        '发一张表情包给{T}。表情放在你的 meme 目录里，文件名写着它的意思（开心/无语/生气之类）。' +
         '用 mood 挑一个；挑不到就随便给一张。没有表情可发时会告诉你没有。',
       parameters: toJsonSchema({
         mood: {

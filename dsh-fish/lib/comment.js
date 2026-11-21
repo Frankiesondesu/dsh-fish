@@ -22,12 +22,14 @@
 import { readEvents, appendEvent, rootDir, readOwner } from './store.js'
 import { loadConfig, dateKey, inWindow, biliOn } from './settings.js'
 import { createClient } from './bili.js'
+import { logLine } from './log.js'
 import { itemsFromEvents } from './browse.js'
 import { sanitizeForeign } from './guard.js'
 import { recordGuard } from './guardlog.js'
 import { deriveSelf } from './derive.js'
 import { redactOwner } from './redact.js'
 import { fillOwner } from './pronoun.js'
+import { clipText } from './clip.js'
 
 /** 出口脱敏用的名字：派生失败就当没有名字，绝不让一次发布因为派生失败而中断。 */
 function safeOwnerName(events, override) {
@@ -196,13 +198,26 @@ export async function scanReplies(o = {}) {
   const mine = await loginMid(root)
   const owners = await ownerMids(root)
   const out = []
+  // 2026-11-20（用户 m02056，A+B 日志体检）：以前这里两处失败都是静默的
+  // （`.catch(() => null)` 与 `if (!r.ok) continue`），上层只拿到「没人回你」，
+  // 分不清「真没人回」和「一个都没查成」。现在攒起来，一轮扫完记一行摘要。
+  const failed = []
 
   for (const c of herCommentsRecent(events, REPLY_LOOKBACK_DAYS).slice(0, MAX_SCAN_ROOTS)) {
-    const v = await client.view(c.bvid).catch(() => null)
+    const v = await client.view(c.bvid).catch((err) => {
+      failed.push({ bvid: c.bvid, at: 'view', code: 'NETWORK', why: String(err?.message ?? err).slice(0, 60) })
+      return null
+    })
+    if (!v?.ok && v && !failed.some((f) => f.bvid === c.bvid)) {
+      failed.push({ bvid: c.bvid, at: 'view', code: v.code ?? 'FAIL', why: String(v.message ?? '').slice(0, 60) })
+    }
     const aid = Number(v?.data?.aid) || 0
     if (!aid) continue
     const r = await client.subReplies(aid, c.rpid, { ps: 20 })
-    if (!r.ok) continue
+    if (!r.ok) {
+      failed.push({ bvid: c.bvid, at: 'subReplies', code: r.code ?? 'FAIL', why: String(r.message ?? '').slice(0, 60) })
+      continue
+    }
     // issue #63（PR #79 补）：account 没记下、cookie 也读不到时，看楼主（subReplies
     // 带出来的 root）——查的是她自己的评论楼，楼主就是她。见 selfIn。
     const self = selfIn(mine, r, c.rpid)
@@ -222,6 +237,15 @@ export async function scanReplies(o = {}) {
         fromOwner: isHis(self, owners, s.mid),
       })
     }
+  }
+  if (failed.length) {
+    // 只记「几条没查成 + 第一条长什么样」：够定位，不刷屏。
+    const first = failed[0]
+    logLine(
+      'warn',
+      ['扫回复有没查成的', `${failed.length} 条`, `第一条 ${first.bvid} ${first.at} ${first.code}`, first.why],
+      root,
+    )
   }
   return out.sort((a, b) => a.ctime - b.ctime)
 }
@@ -332,24 +356,45 @@ export async function readMyReplies(o = {}) {
   const client = o.client ?? createClient({})
   const events = o.events ?? (await readEvents(root)).events
   const { config } = await loadConfig(root)
+  // 2026-11-13（issue #136 B）：调用方（bili_look）要能分清「没人回」「没发过评论」
+  // 「B 站没让查」——以前这些全被吞成空数组，上头只能一律说成 -412。
+  // diag 是可选的输出口：不传就什么也不多算，老调用方行为不变。
+  const diag = o.diag ?? null
+  const clear = () => { if (diag) { diag.off = false; diag.roots = 0; diag.failed = []; diag.unresolved = 0 } }
+  clear()
   // issue #62：断网时也不翻自己的旧评论。
-  if (!biliOn(config)) return []
+  if (!biliOn(config)) {
+    if (diag) diag.off = true
+    return []
+  }
   const mine = await loginMid(root)
   const owners = await ownerMids(root)
   const wantBvid = String(o.bvid ?? '').trim()
   const out = []
+  // 2026-11-20（用户 m02056）：`diag` 是给调用方（bili_look）认领的分句依据，
+  // 不带 diag 的老调用点以前什么都看不到。这里另攒一份，扫完记一行。
+  const fails = []
 
   const days = Math.max(1, Math.min(REPLY_LOOKBACK_DAYS, Number(o.days ?? REPLY_LOOKBACK_DAYS)))
+  if (diag) diag.days = days
   const roots = herCommentsRecent(events, days)
     .filter((c) => !wantBvid || c.bvid === wantBvid)
     .slice(0, MAX_SCAN_ROOTS)
+  if (diag) diag.roots = roots.length
 
   for (const c of roots) {
     const v = await client.view(c.bvid).catch(() => null)
     const aid = Number(v?.data?.aid) || 0
-    if (!aid) continue
+    if (!aid) {
+      if (diag) diag.unresolved += 1
+      continue
+    }
     const r = await client.subReplies(aid, c.rpid, { ps: 20 })
-    if (!r.ok) continue
+    if (!r?.ok) {
+      if (diag) diag.failed.push({ code: r?.code ?? 'FAIL', message: String(r?.message ?? '') })
+      fails.push({ bvid: c.bvid, code: r?.code ?? 'FAIL', why: String(r?.message ?? '').slice(0, 60) })
+      continue
+    }
     const self = selfIn(mine, r, c.rpid)             // 和 scanReplies 同一个判断
     for (const s of r.data ?? []) {
       if (!s.rpid || !s.text) continue
@@ -366,6 +411,16 @@ export async function readMyReplies(o = {}) {
         fromOwner: isHis(self, owners, s.mid),
       })
     }
+  }
+  if (fails.length) {
+    // 同 scanReplies：几条没查成、第一条长什么样。她自己的口径（diag）不变，
+    // 这里补的是「不带 diag 的老调用点在日志里也留个痕」。
+    const first = fails[0]
+    logLine(
+      'warn',
+      ['查自己评论的回复有没查成的', `${fails.length} 条`, `第一条 ${first.bvid} ${first.code}`, first.why],
+      root,
+    )
   }
   return out.sort((a, b) => a.ctime - b.ctime)
 }
@@ -468,8 +523,8 @@ export async function markRepliesSeen(root, list, { dateKey: dk = dateKey() } = 
 }
 
 function oneLine(s, max) {
-  const t = String(s ?? '').replace(/\s+/g, ' ').trim()
-  return t.length > max ? t.slice(0, max) + '…' : t
+  // issue #141：与 at.js 同因——外部正文按码元切会劈开代理对。
+  return clipText(String(s ?? '').replace(/\s+/g, ' ').trim(), max)
 }
 
 /**
@@ -567,8 +622,16 @@ export async function postReply(o = {}) {
   // issue #63：主楼要从最近 7 天的评论里找（查回复就是按这个窗口把回复递到她面前的），
   // 而且必须是被回复那条实际所在的楼——同一个视频下她可能说过好几句，取第一条会把回复
   // 平铺到别的楼下，被回复的人收不到通知。她点名了 rootRpid 就直接用那一条。
+  //
+  // 2026-11-19：@ 她的那条可能根本不在她自己的楼里——有人在她在没出现过的视频下 @ 她，
+  // 消息中心给的楼根是别人的。她点名了那个楼根时先给它一次机会（见下面的 foreign），
+  // 验证不过再按老办法找；不能因为编号填错就把话发到随便哪条下面去。
+  const wantRoot = Number(o.rootRpid ?? 0) || 0
   const candidates = herCommentsRecent(events, REPLY_LOOKBACK_DAYS).filter((x) => !bvid || x.bvid === bvid)
-  if (!candidates.length) return { ok: false, why: '你这几天还没在那个视频下说过话' }
+  const named = wantRoot ? candidates.find((x) => Number(x.rpid) === wantRoot) ?? null : null
+  // 2026-11-19 二修：只给了「回哪一条」也算数——顶层评论里的 @ 就是这种形状，
+  // 她没在这个视频下说过话时，被回的那条本身就是楼根，能直接回（见下面 foreign）。
+  if (!candidates.length && !(bvid && (wantRoot || parent))) return { ok: false, why: '你这几天还没在那个视频下说过话' }
   // issue #63（PR #79 补）：两个编号填反时 parentRpid 会是她自己的评论，
   // 一发出去就成了自己回自己。先拦下来，别把编号错误变成一条真评论。
   if (candidates.some((x) => Number(x.rpid) === parent)) return { ok: false, why: '那条是你自己的评论，不是别人回给你的' }
@@ -596,11 +659,58 @@ export async function postReply(o = {}) {
     return aids.get(bv)
   }
 
-  // 她点名的主楼必须是她这几天在这个视频下的评论（candidates 里有）。对不上——编号填错、
-  // 把回复的编号也填了进来——就当没填，照不填时那样按被回复那条逐楼找。不能悄悄换成
-  // 最近那条：那样回复会挂到别的楼下，被回复的人收不到通知，自回检查也落空（issue #63）。
-  const wantRoot = Number(o.rootRpid ?? 0) || 0
-  const named = wantRoot ? candidates.find((x) => Number(x.rpid) === wantRoot) ?? null : null
+  // 她点名的主楼不在她自己的评论里时（2026-11-19，@ 她的那条可能根本不在她的楼里），
+  // 先看被回复的那条是不是真在那一楼里：在，就回到那条下面；不在（编号填错、
+  // 把回复编号填了进来），返回 null，照不填时那样按被回复那条逐楼找。
+  // 不能悄悄换成最近那条：那样回复会挂到别的楼下，被回复的人收不到通知（issue #63）。
+  //
+  // 2026-11-19 二修：rootRpid 变成参数——只给了 parentRpid 时，若那条自己就是楼根
+  // （别人在顶层评论里 @ 她），也拿它当楼根试一次。楼中楼当 root 传进去接口回
+  // 「没有该评论」（12006），所以这一步不会把楼中楼误判成楼根。
+  const foreign = async (rootRpid) => {
+    const gRoot = Number(rootRpid) || 0
+    if (!gRoot || !bvid || named) return null
+    const a = await aidOf(bvid)
+    if (!a) return null
+    const r = await client.subReplies(a, gRoot, { ps: 20 }).catch(() => null)
+    if (!r?.ok) return null
+    const row = (r.data ?? []).find((s) => Number(s.rpid) === parent) ?? null
+    // parent 就是主楼时（别人在顶层评论里 @ 她），楼里查不到它自己，看 data.root 在不在。
+    const topMid = parent === gRoot ? Number(r.root?.mid) || 0 : 0
+    if (!row && !topMid) return null
+    const parentMid = Number(row?.mid) || topMid
+    // 这个函数只走「不是她自己的楼」：登录号不知道时（owner 没记 account、cookie 也没有
+    // DedeUserID）没有可靠办法认她自己，**不能**退回「楼主就是她」——外楼的楼主就是
+    // 被 @ 的那个人，那样每个人都会被当成她自己、每条 @ 都被拒。认不出就不拦，
+    // 与 loginMid 的注释「不知道是谁，就别跳过任何一条」同一条规矩。
+    const self = Number(mine) || 0
+    if (self && parentMid && parentMid === self) return { ok: false, why: '那条是你自己的评论，不是别人回给你的' }
+    const isOwnerKnown = Boolean(parentMid && isHis(self, owners, parentMid))
+    if (full && !isOwnerKnown) return { ok: false, why: '今天回够了' }
+    const rr = await client.replyReply(a, gRoot, parent, safeText)
+    if (!rr.ok) return { ok: false, why: describe(rr) }
+    await appendEvent(
+      { type: 'meta', text: `creply:${dk} ${bvid} ${gRoot} ${parent}${isOwnerKnown ? ' owner' : ''}` },
+      { day: 0, stage: 1, source: 'system' },
+      root,
+    ).catch(() => {})
+    await appendEvent(
+      { type: 'meta', text: `cseen:${dk} ${parent}` },
+      { day: 0, stage: 1, source: 'system' },
+      root,
+    ).catch(() => {})
+    return { ok: true, rpid: rr.data?.rpid ?? 0, sent: safeText }
+  }
+  if (wantRoot && !named) {
+    const f = await foreign(wantRoot)
+    if (f) return f
+  } else if (!wantRoot && parent && bvid && !candidates.length) {
+    // 她在这个视频下没说过话、又只给了 parentRpid：只有这一条路可选，试一次。
+    // 有候选时不试——那会为每次回评论白打一个请求，而 @ 的提示行现在都带楼根。
+    const f = await foreign(parent)
+    if (f) return f
+  }
+  if (!candidates.length) return { ok: false, why: '你这几天还没在那个视频下说过话' }
   let mineRow = null
   let parentRow = null
   let aid = 0

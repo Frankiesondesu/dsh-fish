@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { deriveSelfCached, deriveSelf } from './derive.js'
 import { validateEvent, tsMs, HER_TYPES } from './schema.js'
 import { readEvents, appendEvent, rootDir, ensureHer, paths, readJson } from './store.js'
-import { loadConfig, dateKey, inWindow, pickWakeTime, updateConfig, biliOn } from './settings.js'
+import { loadConfig, dateKey, wakeDayKey, inWindow, pickWakeTime, updateConfig, biliOn } from './settings.js'
 import { plan } from './generator.js'
 import { findTemplate } from './events.js'
 import { offerPrompt, SLEEP_TODAY, sleepPrompt, sleepQuestion } from './persona.js'
@@ -25,19 +25,20 @@ import { offerDueDay, offerLimits, pendingOffer, grantableRules } from './unlock
 import { holdWake } from './wakewin.js'
 import { detectAbsence, lastAbsenceEvent } from './absence.js'
 import { createClient } from './bili.js'
-import { gather, browseCountToday, recordBrowse, lastBrowseAt, browseGapMs } from './browse.js'
+import { gather, browseCountToday, recordBrowse, lastBrowseAt, browseGapMs, browseStatsLine } from './browse.js'
+import { watchedToday } from './watch.js'
 import { seenOn, pendingGlances, staleGlances, DIGEST_PREFIX } from './whatseen.js'
 import { riskState, browsePlan, noteRisk, isRiskCode } from './risk.js'
 import { scanReplies, renderReplies, repliesScanDue, markRepliesSeen, REPLY_SHOW_MAX } from './comment.js'
 import { atScanDue, scanMentions, renderMentions, recordMentions, markMentionsSeen, mentionsToday, AT_DAY_MAX, AT_SHOW_MAX } from './at.js'
 import { flushReport } from './report.js'
-import { talkSessionId, homeStatus } from './home.js'
+import { talkSessionId, homeStatus, hotTalk } from './home.js'
 import { refreshSelfDoc } from './selfdoc.js'
 import { setWakeSection, clearWakeSection, getWakeSection, liveAgentOf } from './identity.js'
 import { queueNote, deliverQueued } from './sessionnote.js'
 import { awayNow, awayLine } from './outing.js'
 import { askInChat, picked } from './askinchat.js'
-import { restedToday, settleStaleAsks } from './ask.js'
+import { restedToday, settleStaleAsks, askForAppoint, answersByAsk, ASK_TTL_MS } from './ask.js'
 import { takeDueAlarm, markAlarmFired } from './alarm.js'
 import { devModeSync } from './devmode.js'
 import { readPause } from './pause.js'
@@ -46,20 +47,27 @@ import { deliverWake, ensureSessionLive, reviveIfBlank, WAKE_PING } from './deli
 import { followWake, planWakeCompaction, compactWake, looksLikeNothingSaid, looksLikeStreamFailure } from './compact.js'
 import { logLine } from './log.js'
 import { recordGrant, GRANT_YES, GRANT_NO } from './grant.js'
-import { readNotes, renderNotes, pickNudge, nudgeSeen } from './note.js'
-import { dueAppointment, appointPrompt, markNotified } from './appoint.js'
+import { readNotes, wakeNotesOf, nudgeSeen, filterNotes } from './note.js'
+import { dueAppointment, dueAppointments, appointPrompt, markNotified, momentOf, APPT_GRACE_MS, APPT_MIN_GAP_MS } from './appoint.js'
 import { curiosityOf, renderEcho } from './curiosity.js'
 import { deskFor } from './desk.js'
+import { worksForDesk } from './works.js'
 import { wishesOf } from './wish.js'
 import { currentAllowTools, configuredAllowTools, visibleAllowTools } from './restrict.js'
 import { gapwallsOf } from './gapwall.js'
-import { driveOf, deskHasMaterial } from './drive.js'
-import { interestOf, topicLabel } from './interest.js'
+import { driveOf, deskHasMaterial, silentStreakOf } from './drive.js'
+import { interestOf, topicLabel, interestGateOf } from './interest.js'
 import { lastLeaveAt, lastSeenAt } from './curiosity.js'
 import { dreamOn } from './dream.js'
 import { hoursSinceLastWake, staleForDesk, staleLines, tableFor } from './dreamtable.js'
 import { freeWakeFor } from './freewake.js'
+import { firstWakeOfDay } from './firstwake.js'
+import { sleepFacts } from './sleepfact.js'
+import { doingConfig, markDoingTurn, clearDoingTurn } from './doing.js'
 import { readOutings, readPossessions } from './outing.js'
+import { autoBackupDue, catchupBackup, runAutoBackup } from './autobackup.js'
+import { cloudDue, runCloudBackup, drainQueue } from './cloudbackup.js'
+import { sizeText } from './backup.js'
 
 // fork.30：唤醒节奏的纯计算搬进 wake-math.js；这里 import 回来自用，并原样转出去
 import { todayCounts, isLastWakeOfDay, nextWakeAt, gapSinceLastWake, gapSqueeze, shouldLogSkip, wakeTimeLine } from './wake-math.js'
@@ -109,6 +117,92 @@ const WAKE_FAIL_MANUAL = '手动 '
 const IDLE_WAIT_MS = 10 * 60_000
 // turn/start 之后迟迟等不到 turn/end（宿主重启、事件丢了），超过这么久就不再当她在忙
 const BUSY_STALE_MS = 15 * 60_000
+// 对话热窗的默认值（分钟）：和 settings.js 的 daily.quietMin 对齐；配置坏了按这个算
+const QUIET_MIN_DEFAULT = 10
+// 醒来时段只剩这么点还没安静下来，这一次就不叫了（再叫就撞在对话尾巴上）
+const QUIET_GIVEUP_MS = 30 * 60_000
+
+/**
+ * 到点的约定要不要现在就叫（2026-11-18，issue #149）。
+ *
+ * 规则是用户 m01744 定的：
+ *   · 宽限 5 分钟——在里面被别的事绊住，等她说完再叫，不算晚；
+ *   · 过了宽限就一定要叫她，哪怕她正在说话（wake 会等这一轮结束），
+ *     因为「提醒迟到」本身就是这个功能要修的毛病；
+ *   · 连着叫不醒的那天，仍然按 wakeRetryBlocked 让一让，别原地打转。
+ * 纯函数，好测。
+ */
+export function appointWakePlan({ now = Date.now(), appt, lastWakeAt = 0, busy = false, retryBlocked = false } = {}) {
+  const at = momentOf(appt)
+  if (at == null) return { action: 'skip', why: '没定时刻' }
+  if (Number(now) < at) return { action: 'wait', why: '还没到' }
+  const lateMinutes = Math.max(0, Math.floor((Number(now) - at) / 60_000))
+  const inGrace = lateMinutes <= Math.floor(APPT_GRACE_MS / 60_000)
+  if (retryBlocked) return { action: 'wait', why: '叫不醒，过一会儿再试', lateMinutes }
+  // 宽限期内让一让：她正在说话，或十分钟内刚叫过她一次。
+  if (inGrace && (busy || (lastWakeAt && Number(now) - Number(lastWakeAt) < APPT_MIN_GAP_MS))) {
+    return { action: 'wait', why: busy ? '正在说话' : '刚叫过', lateMinutes }
+  }
+  return { action: 'wake', lateMinutes }
+}
+
+/**
+ * 这条约定他当时怎么答的（2026-11-18）。
+ * 没问过 → null；问过没答 → pending；问过一天没答 → unanswered；
+ * 答了 → approve / reject / later。只陈述记录下来过的事，不猜。
+ */
+export function appointAnswerOf(events = [], appt = null, now = Date.now()) {
+  const ask = askForAppoint(events).get(String(appt?.id ?? ''))
+  if (!ask) return null
+  const ans = answersByAsk(events).get(ask.id)
+  if (ans) {
+    return {
+      verdict: String(ans?.ask?.verdict ?? ''),
+      reason: String(ans?.ask?.reason ?? ''),
+      via: String(ans?.ask?.via ?? ''),
+      answeredAt: ans.ts,
+    }
+  }
+  const age = Number(now) - tsMs(ask)
+  return { verdict: age >= ASK_TTL_MS ? 'unanswered' : 'pending' }
+}
+
+/** 最近一次唤醒是什么时候（毫秒）；没有就是 0。 */
+export function lastWakeAtOf(events = []) {
+  let last = 0
+  for (const e of events) {
+    if (e?.type !== 'meta') continue
+    if (!String(e.text ?? '').startsWith('wake:')) continue
+    const t = new Date(e.ts ?? e.at ?? 0).getTime()
+    if (Number.isFinite(t) && t > last) last = t
+  }
+  return last
+}
+
+/** 配置里的对话热窗分钟数，夹到 0–60。 */
+function quietMinOf(config = {}) {
+  const n = Number(config?.daily?.quietMin)
+  if (!Number.isFinite(n)) return QUIET_MIN_DEFAULT
+  return Math.min(60, Math.max(0, n))
+}
+
+/** 离醒来时段结束还有多少分钟。算不出来时给 Infinity（当作还早）。 */
+function minutesToWindowEnd(window, now = new Date()) {
+  const w = Array.isArray(window) ? window : null
+  if (!w || w.length !== 2) return Infinity
+  const toMin = (s) => {
+    const [h, m] = String(s ?? '').split(':').map(Number)
+    return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : null
+  }
+  const a = toMin(w[0])
+  const b = toMin(w[1])
+  if (a === null || b === null) return Infinity
+  const cur = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60
+  let end = b <= a ? b + 1440 : b // 跨零点时段
+  let diff = end - cur
+  if (diff < 0) diff += 1440
+  return diff
+}
 
 /**
  * 她此刻手上真正有的工具名（issue #58，2026-11-08）。
@@ -278,6 +372,22 @@ export function monthlyDue({ sleepDue = false, dk = '', events = [] } = {}) {
 }
 
 /**
+ * 从一条单通道 `log` 里取「警告车道」（2026-11-20，用户 m02056 授权按 A 档改）。
+ *
+ * 为什么这么绕：`wake()` / `deliverBrowseReview()` / `askOfferInChat()` 这些内部函数
+ * 只收得到一个 `log` 参数，签名一改就是十几个调用点。`startScheduler` 把三条车道
+ * **挂在同一个函数对象上**（`log.warn` / `log.error`），这里按需取；拿不到就回落原道，
+ * 所以测试里只传 `log: (...a) => logs.push(...)` 的调用点行为完全不变。
+ */
+function warnOf(log) {
+  return typeof log?.warn === 'function' ? log.warn : log
+}
+
+function errorOf(log) {
+  return typeof log?.error === 'function' ? log.error : warnOf(log)
+}
+
+/**
  * 主人 @ 她时的一次轻量叫醒（2026-11-11，用户 m00767 / m00816）。
  *
  * 不复用 wake()：那条走 plan()、可能被判 quiet，还占 wakesPerDay——
@@ -292,7 +402,9 @@ async function wakeForMentions(ctx, sessionId, dk, log) {
   const text = [
     wakeTimeLine(now, { manual: true }),
     '',
-    '{T}在 B 站 @ 了你，那句话已经放在便条里。',
+    // 2026-11-13（issue #136 A）：别再说「便条」——插件里「便条」专指 her_note
+    // 那叠纸条，这条 @ 的正文根本不在那儿。它就在这条叫醒消息上面那条里。
+    '{T}在 B 站 @ 了你，那句话就在你上面那条消息里。',
     '要不要接、要不要去看那条视频、要不要回{T}，由你自己判断；不回也可以。',
   ].join('\n')
   const gen = setWakeSection(text, sessionId)
@@ -316,25 +428,77 @@ async function wakeForMentions(ctx, sessionId, dk, log) {
     clearTimeout(timer)
     clearWakeSection(gen, sessionId)
     try { watcher.off?.() } catch { /* ignore */ }
-    log('at', `叫醒没送进去：${err?.message ?? err}`)
+    warnOf(log)('at', `叫醒没送进去：${err?.message ?? err}`)
     return { ok: false, why: String(err?.message ?? err) }
   }
 }
 
+/**
+ * 有人 @ 她：先把那条正文递进会话，再决定要不要叫醒（2026-11-13，issue #136 A）。
+ *
+ * 顺序是这次修的东西。原来是「先叫醒，woke.ok 为真就跳过投递」——于是正文一直
+ * 排在 session-notes.json 里等这条会话重开，而她在叫醒后听见的却是「那句话已经
+ * 放在便条里」。插件里「便条」是 her_note 那叠纸条，她照着去翻，翻到的是空的。
+ * 先投后叫：叫醒时正文已经是上面那条消息，话术也就落得住了。
+ *
+ * deps 只是给单测换掉投递/叫醒的两个动作，生产调用不用传。
+ */
+export async function deliverMentions(o = {}) {
+  const { root, ctx, picked = [], agent = null, h = null, dk = '', config = null, busy = false, log = () => {} } = o
+  const deps = o.deps ?? {}
+  const deliver = deps.deliver ?? ((a) => deliverQueued(a, root, { home: true }))
+  const wake = deps.wake ?? ((c, sid, day, lg) => wakeForMentions(c, sid, day, lg))
+  // 没开着会话（agent 为空）就不递：正文留在队列里，等她下次打开时补进去。
+  // 2026-11-20（用户 m03134 第 12 轮）：这句以前是 `.catch(() => null)`，@ 正文没递进去
+  // 也照样往下走，最后那行「已经叫醒」就成了半句真话。deliverQueued 只回 delivered 数、
+  // 不抛错，所以「投进去几句」本身就是唯一能看出来的结论。
+  let delivered = 0
+  if (agent) {
+    const d = await Promise.resolve(deliver(agent)).catch((err) => ({ ok: false, delivered: 0, why: String(err?.message ?? err).slice(0, 120) }))
+    delivered = d?.ok ? Number(d.delivered) || 0 : 0
+    if (d?.stuck > 0 || !d?.ok) {
+      warnOf(log)('at', `@ 正文没递进对话：${d?.why ?? `还有 ${d?.stuck ?? 0} 句压着没投进去（会话头没写完？），等下次打开再试`}`)
+    }
+  }
+  const ownerOnes = picked.filter((x) => x.fromOwner)
+  const woke = ownerOnes.length > 0 && agent && !busy && config?.at?.ownerWake !== false
+    ? await wake(ctx, h?.sessionId, dk, log)
+    : null
+  return { woke, ownerOnes, delivered }
+}
+
 export function startScheduler(ctx, deps = {}) {
   const root = deps.root ?? rootDir()
-  const log = deps.log ?? ((...a) => console.log('[dsh-fish]', ...a))
+  // 三条车道（2026-11-20，用户 m02056 授权按 A 档改）：以前只有一个 `log`，
+  // 所有东西都落成 info——真机上 3872 行里有 207 行是「级别写着 info、内容其实是失败」，
+  // `grep warn` 一条都抓不到。现在按性质分道：
+  //   log      → 正常流水（info）
+  //   log.warn → 失败了但还能接着跑（备份没成、扫回复没成）
+  //   log.error→ 这一拍/这一轮直接没跑成（tick、wake、proactive）
+  // 内部函数（wake / deliverBrowseReview / askOfferInChat）只收一个 `log`，
+  // 所以三条车道挂在**同一个函数对象**上，内部用 warnOf()/errorOf() 取；
+  // 调用方没传那两条时自动回落，测试里只传 log 的行为完全不变。
+  const baseLog = deps.log ?? ((...a) => console.log('[dsh-fish]', ...a))
+  // 包一层再挂属性：不去改写调用方传进来的那个函数（测试里同一个 log 可能被复用）
+  const log = (...a) => baseLog(...a)
+  log.warn = deps.logWarn ?? baseLog
+  log.error = deps.logError ?? (deps.logWarn ?? baseLog)
 
   // 每次 tick 的记忆（内存态，重启即清空；配额以 events.jsonl 为准）
   let lastTick = 0
   let running = false
   let disposed = false
+  // 启动后的第一拍要无条件刷一次兜底档（用户 m00597：可能只开两分钟就关）。
+  let firstTick = true
   let lastAbsenceKey = null
   let timer = null
   let wakeTimer = null
   // skip 日志去重（2026-10-28）：同一小时、同一原因只记一次。
   // 存成 `${dk}T${hour}|${why}` 一行，交给 shouldLogSkip 判。
   let skipLogged = ''
+  // 额度类 skip（`今日事件已满(2/2)`）按天去重（2026-11-20 用户 m02056）：
+  // 那个数字一天只变一次，按小时记等于每个整点重述一遍。
+  let quotaSkipLogged = ''
   // away 心跳降噪（2026-10-29 用户 m02241）：出门/请神期间 tick 每 60 秒跑一次，
   // 原来每次都写一条「away 此刻在外面：X · 已 N 分钟」——一晚上几百行同样的东西，
   // 真正的异常（装不上装备、台账冲突）反而被淹掉看不见。
@@ -346,6 +510,10 @@ export function startScheduler(ctx, deps = {}) {
   // 安静刷站的尝试间隔（内存态）：真正的配额与节奏由 events.jsonl 判，
   // 这里只防「网络抖一下 → 每分钟去撞一次 B 站」。
   let lastQuietTry = 0
+  // 「这一轮的折叠让位给别人了」已经记过账的会话（2026-11-20，万卷/识海适配）。
+  // 不记的话，用户只看到日志里一句「这轮没有可收的」，以为插件没干活；每轮都记
+  // 的话，又变成一堆记账行——按会话记一次就够，重启后按会话再来一次。
+  const contendedNoted = new Set()
 
   // 哪个会话正在一轮里（turn/start → turn/end）。叫醒排在她正在说的那一轮后面时，
   // 那一轮的 turn/end 会先把 fish:wake 段清掉，真正醒来的那一轮反而看不到处境。
@@ -373,7 +541,7 @@ export function startScheduler(ctx, deps = {}) {
   const busyElsewhere = (id) => {
     try {
       const r = ctx.bail?.('dsh-fish/busy', id)
-      if (typeof r?.then === 'function') r.then(undefined, (e) => log('dsh-fish/busy 监听拒绝', e?.message ?? e))
+      if (typeof r?.then === 'function') r.then(undefined, (e) => errorOf(log)('dsh-fish/busy 监听拒绝', e?.message ?? e))
       return r === true
     } catch { return false }
   }
@@ -466,8 +634,8 @@ export function startScheduler(ctx, deps = {}) {
     }
     // ---- 劲儿（0.9.0，用户 m02031）----
     // 用户的定案：把「什么时候开这一轮」从掷骰子换成攒劲儿。
-    //   底噪：每小时 0.12，攒到 0.8 想动一次，两次至少隔两小时；
-    //   冲动：桌上有没答的问题 +0.06、有新句子 +0.04、他回了她留的话 +0.12（封顶 +0.3）；
+    //   底噪：每小时 0.08，攒到 0.8 想动一次（约 10 小时），两次至少隔两小时；
+    //   冲动：桌上有没答的问题 +0.12、有新句子 +0.04、他回了她留的话 +0.18（封顶 +0.4）；
     //   折扣：她上一次开口没人接，底噪 ×0.7（打扰成本，Horvitz）。
     // 骰子退役（fork.50 之前的那套 chance 掷签不再用）——劲儿决定「该不该醒」，
     // 醒来说什么仍旧是模型的事。fork.50 的「想不想」保留，折在劲儿值上（见下）。
@@ -484,16 +652,52 @@ export function startScheduler(ctx, deps = {}) {
     // 够不着的那件事按家里那条会话的工具表算；那条还是冷的，就先拿白名单顶（issue #58，见 toolInHandNow）。
     const homeSid = await homeStatus(root).then((h) => h.sessionId).catch(() => '')
     const hasForDrive = toolInHandNow(homeSid, { unverified: true })
-    const driveDesk = { gaps: gaps.length, stale: 0, echo: echoBack, favorite: interest.length > 0, wish: wishesOf(events, { now, has: hasForDrive }).length, wall: gapwallsOf(events, { now }).length }
+    // 家里的东西（1.0.4，2026-11-16）：桌上多半件事实——手上还摊着一件没弄完的。
+    // 只用来回答「有没有东西可说」，不新增冲动：弄自己的东西不攒劲儿，劲儿仍按开口算。
+    let workDesk = { wip: null }
+    try { workDesk = await worksForDesk(root, { now }) } catch { workDesk = { wip: null } }
+    const wishes = wishesOf(events, { now, has: hasForDrive })
+    const walls = gapwallsOf(events, { now })
+    const driveDesk = { gaps: gaps.length, stale: 0, echo: echoBack, favorite: interest.length > 0, wish: wishes.length, wall: walls.length, work: workDesk.wip ? 1 : 0 }
     const pc = proactiveConfig(config)
+    // 动手回合（1.0.2 上游，用户 m01237）：只是多一个「做一件」的出口，
+    // 不新增定时器、不占开口额度；开着时桌上什么都没有也可以起一轮。
+    const doing = doingConfig(config)
+    // 新料门（1.0.4 上游，用户 m03985）：外部反馈里最扎人的不是「老醒」，是醒来说不出新东西。
+    // 24 小时内真发生过一件事（他接了她的话、她刚问出一个没答案的问题、够不着/撞墙刚发生、
+    // 手上还摊着一件没弄完的）才算「有新东西」；只有旧句子和兴趣时，劲儿再满也不起。
+    const FRESH = 24 * 3600_000
+    const fresh = (gaps.some((g) => now - Number(g.lastAt) <= FRESH))
+      || (echoBack && leave > 0 && now - leave <= FRESH)
+      || wishes.some((w) => now - Number(w.at) <= FRESH)
+      || walls.some((w) => now - Number(w.ts) <= FRESH)
+      || events.some((e) => e?.type === 'ask' && now - tsMs(e) <= FRESH)
+      || Boolean(workDesk.wip)
+    // 连续空醒两次之后门槛抬高，不是关掉（1.0.4 上游，见 drive.js 的 silentBoost）。
+    const silentStreak = silentStreakOf(events)
     let drv = null
+    // 兴趣门（1.0.4 上游，用户 m04366）：兴趣平时只排序；开了门之后，
+    // 一件反复出现、七天没因它起过的事，可以在劲儿到 0.9 时单独起一轮。
+    // 限额和冷却都在 interest.js 里，这里只认结果、不改判定。
+    // 闹钟那一拍（forced）不进这些闸（fork.43），interestGate 留默认值给正文拼装用。
+    let interestGate = { ok: false, why: '', label: '' }
     if (!forced) {
       // 0.9.1：seen 算不算打断安静，配置可切（桌面在函数级已算好，含上游的 wish/wall）
-      drv = driveOf({ events, now, stage: model.stage, desk: driveDesk, seenCountsAsHeard: pc.idleCountsSeen })
+      drv = driveOf({ events, now, stage: model.stage, desk: driveDesk, seenCountsAsHeard: pc.idleCountsSeen, silentStreak })
+      interestGate = interestGateOf({ events, now, config, value: drv.value })
       // 空桌不醒（0.9.0，用户 m02937）：桌上什么都没有时，劲儿再满也不起——
       // 否则她只能回一句「没什么要说的」，既占额度又在对话里留一条噪音。
-      if (!deskHasMaterial(driveDesk)) {
+      // （动手回合开着时放行——上游口径。）
+      if (!deskHasMaterial(driveDesk) && !doing.enabled) {
         const why = `桌上没有可说的东西（劲儿 ${drv.value.toFixed(2)}）`
+        if (why !== proactiveSkip) {
+          proactiveSkip = why
+          log('drive', why)
+        }
+        return false
+      }
+      if (!fresh && !doing.enabled && !interestGate.ok) {
+        const why = interestGate.why && pc.interestGate ? `这半天没有新东西（${interestGate.why}）` : '这半天没有新东西'
         if (why !== proactiveSkip) {
           proactiveSkip = why
           log('drive', why)
@@ -545,6 +749,18 @@ export function startScheduler(ctx, deps = {}) {
       if (proactiveSkip !== why) { proactiveSkip = why; log('proactive skip', why) }
       return false
     }
+    // 对话热窗（2026-11-15，用户 m00829）：她自己的「安静多久」只认 heard，
+    // 把「记你原话」设成 0 时永远不重置；这里再按「他上一次说话」拦一道。
+    const quietMin = quietMinOf(config)
+    if (quietMin > 0) {
+      const hot = await hotTalk(root, { now, quietMin })
+      if (hot) {
+        lastProbe = now - 25 * 60_000
+        const why = `你还在说话（${Math.max(1, Math.round(hot.gap / 60_000))} 分钟前）`
+        if (proactiveSkip !== why) { proactiveSkip = why; log('proactive skip', why) }
+        return false
+      }
+    }
 
     const requestId = `proactive-${now}`
     // 这一轮她写的话不算他来过：唤醒时间窗开到 turn/end（投递只等入队，见 wakewin.js），
@@ -574,7 +790,16 @@ export function startScheduler(ctx, deps = {}) {
       // 处境等会话接上再拼（issue #58）：冷会话的 agent 到上面这一步才建出来，
       // 悬着的事里哪张卡已经到手，要按她这条会话真有的工具算，不按白名单猜。
       const material = recentMaterial(events, { now })
-      const loose = looseEnds(events, { now, has: toolInHandNow(sessionId, { agent: live.agent }) })
+      const inHand = toolInHandNow(sessionId, { agent: live.agent })
+      const loose = looseEnds(events, { now, has: inHand })
+      // 动手回合（1.0.2 上游）：工具名只在她的记录里点到过时才进正文（用户 m01618）。
+      // 便条只作她自己的材料，最多两张；预约不进主动回合（到点由定时叫醒提）。
+      let ownNotes = []
+      if (doing.enabled) {
+        try {
+          ownNotes = filterNotes(await readNotes(root), 'open').slice(0, 2)
+        } catch { ownNotes = [] }
+      }
       const text = proactiveSection({
         now,
         state: st,
@@ -584,6 +809,11 @@ export function startScheduler(ctx, deps = {}) {
         countSeen: pc.idleCountsSeen,
         // 2026-11-06（用户）：bili.enabled=false 的部署不给她这个念头——提了也是够不着
         canLook: config?.bili?.enabled !== false,
+        doing: doing.enabled,
+        tools: inHand ? [...inHand] : [],
+        notes: ownNotes,
+        works: workDesk,
+        interest: interestGate.ok ? interestGate.label : '',
       })
       gen = setWakeSection(text, sessionId)
 
@@ -600,6 +830,8 @@ export function startScheduler(ctx, deps = {}) {
       // 2026-11-05（0.9.0 用户 m02223 真机复核）：这条消息在对话里就是一行「回合触发条」，
       // 标题只由 source.kind 决定（`TurnTriggerNodeView`），form/summary 对它无效；
       // 正文写什么会被她当成别人说的话。详见 lib/deliver.js 文件头。
+      // 先打上「这一轮是动手回合」的标记，投递成功才留着；失败下面会清掉。
+      if (doing.enabled) markDoingTurn(sessionId, now)
       const sent = await deliverWake(ctx, sc, sessionId, {
         text: WAKE_PING,
         rpcId: requestId,
@@ -608,12 +840,13 @@ export function startScheduler(ctx, deps = {}) {
       if (!sent.ok) {
         // 没送进去就没有这一轮：处境和窗口当场收掉，监听也摘掉，
         // 不然要等到别的哪一轮结束才清，那一轮开头还挂着这次的处境（跟 wake() 失败时一样）
+        clearDoingTurn(sessionId)
         try { follow.off() } catch { /* ignore */ }
         clearWakeSection(gen, sessionId)
 
         releaseWake()
         try { watcher.off?.() } catch { /* ignore */ }
-        log('proactive deliver failed', sent.why ?? '')
+        errorOf(log)('proactive deliver failed', sent.why ?? '')
         return false
       }
       // 这一拍已经花掉了劲儿：投递成功就记（失败上面已经 return，不会白扣）。
@@ -622,12 +855,18 @@ export function startScheduler(ctx, deps = {}) {
       if (!forced) {
         await appendEvent({ type: 'meta', text: `drive-spend:${dk}:${now}` }, { day: model.day, stage: model.stage, source: 'timer' }, root).catch(() => {})
       }
+      // 兴趣门也要记一笔（1.0.4 上游）：下一次从「七天没为它起过 / 今天还没起过」算。
+      // 闹钟那一拍 interestGate 恒为 false（见上面 fork 的 forced 通路），自然不记。
+      if (interestGate.ok) {
+        await appendEvent({ type: 'meta', text: `interest-turn:${dk}:${now}` }, { day: model.day, stage: model.stage, source: 'timer' }, root).catch(() => {})
+      }
       // 记在哪一条上，等这一轮**真的结束**再说（0.9.0 用户 m00803）。
       // 以前投递成功就写 `proactive-turn:`（额度+冷却），于是「醒着但没话说」也扣额度——
       // 市场插件 dsh-speak-up 0.2.9 的 issue #8 是同一类 bug（冷却按投递算，不按她真的说话算）。
       // 现在她说了话才记 `proactive-turn:`；只是醒了一下，记 `proactive-silent:`，
       // 并把这一轮从模型看到的历史里折成一行墓碑（省上下文，人类对话记录不动）。
       void follow.done.then(async (out) => {
+        clearDoingTurn(sessionId)
         try {
           // 没认出那条 ping / 投递本身失败了：这一轮根本不存在，一个字都不该记。
           if (!Number.isSafeInteger(out.startSeq) || out.startSeq < 0) {
@@ -645,6 +884,12 @@ export function startScheduler(ctx, deps = {}) {
             : (out.spoke !== true || broken || looksLikeNothingSaid(out.said))
           // fork.43：她自己定的闹钟不占主动配额、不起冷却——turn / silent 两行都不写。
           if (!forced) {
+            // 没开口、但动过手（1.0.4 上游，用户 m03985）：这一轮不是空的，不折、也不记成
+            // 「醒着没说话」。她自己做了一件事，痕迹留在对话里；额度按「真开口」算，这里不占。
+            if (quiet && out.anyTool === true) {
+              log('proactive', '她自己醒了一轮，做了件事，没说话（这一轮留着）')
+              return
+            }
             if (!quiet) {
               await appendEvent({ type: 'meta', text: `proactive-turn:${dk}:${now}` }, meta, root).catch(() => {})
               log('proactive', `开了一次空手回合，她开口了${drv ? `（劲儿 ${drv.value.toFixed(2)}）` : ''}`)
@@ -658,24 +903,54 @@ export function startScheduler(ctx, deps = {}) {
             : null
           // 一轮可能被宿主的投影切成几段：各段单独换，边界节点原样留着。
           let folded = 0
-          if (plan) for (const run of plan.runs) if (await compactWake(out.session, run, { log })) folded += 1
+          // 被别人的折叠盖住、让位的段数（2026-11-20）。宿主原生压缩、万卷这类
+          // 会主动折的插件都会造成它；和「宿主因为别的原因拒了」分开记。
+          let contended = 0
+          if (plan) {
+            for (const run of plan.runs) {
+              const ok = await compactWake(out.session, run, {
+                log,
+                onFail: (why) => {
+                  if (why === 'contended') contended += 1
+                },
+              })
+              if (ok) folded += 1
+            }
+          }
+          if (contended > 0 && !contendedNoted.has(sessionId)) {
+            // 进程里跑过的房间有限，兜个上限免得常驻内存一直长
+            if (contendedNoted.size > 50) contendedNoted.delete(contendedNoted.values().next().value)
+            contendedNoted.add(sessionId)
+            // 记账行进事件流（观测台/排查能查到），日志里另说一句（见下）
+            await appendEvent(
+              { type: 'meta', text: `compact-skipped:contended:${dk}` },
+              meta,
+              root,
+            ).catch(() => {})
+          }
           const tail = broken ? '，这一轮上游断流了（那行报错不算她开口）'
             : out.spoke !== true ? ''
               // 配了发送工具时，只写正文是「没发出去」，不见得是没话说，这句可以写得很长。
               // 也可能调了工具但失败了，所以不说「没调」
               : pc.sendTools.length > 0 ? '，只写了正文，没发出去' : '，只说了句没什么要说的'
           const head = forced ? '按她定的点醒了一次' : '醒了一次'
+          // fork 的行文是「没有开口」（上游写「没说什么」——同一件事的两种措辞，
+          // fork 保留自己的行文，proactive-speech 测试按 fork 的行找）；折叠计数
+          // 用上游 1.0.7 的 compactWake/contended 口径。
           log('proactive', folded > 0
-            ? `${head}，没有开口${tail}（这一轮折成 ${folded} 行，盖住 ${plan.shadowed} 个节点）`
-            : `${head}，没有开口${tail}（${out.ok ? '这轮没什么可折' : out.why}）`)
+            ? `${head}，没有开口${tail}（这一轮折成 ${folded} 行${contended > 0 ? `，${contended} 段让了位` : ''}）`
+            : contended > 0
+              ? `${head}，没有开口${tail}（这轮有 ${contended} 段已经落在别人的折叠里，跳过）`
+              : `${head}，没有开口${tail}（这轮没什么可折的）`)
         } catch (err) {
-          log('proactive settle', err?.message ?? err)
+          errorOf(log)('proactive settle', err?.message ?? err)
         }
       }).catch(() => {})
       return true
     } catch (err) {
       // 没送进去就没有这一轮：处境和窗口当场收掉，监听也摘掉，
       // 不然要等到别的哪一轮结束才清，那一轮开头还挂着这次的处境（跟 wake() 失败时一样）
+      clearDoingTurn(sessionId)
       clearWakeSection(gen, sessionId)
       releaseWake()
       try { watcher.off?.() } catch { /* ignore */ }
@@ -689,6 +964,55 @@ export function startScheduler(ctx, deps = {}) {
     // 同一分钟内只算一次（setInterval 漂移保护）
     if (now - lastTick < 30_000) return
     lastTick = now
+
+    // ---- 自动备份（用户 m00002 / m00597）：挂在出门判断之前 ----
+    // 出门 / 请神只是「家里的日程暂停」，数据还在原地长；备份要照做，
+    // 所以这一段必须在下面那个 away 早退之前。
+    // 自己关掉失败：备份是附带的事，存不下来不该让她今天叫不醒。
+    //
+    // 分两条腿（见 lib/autobackup.js 头注释）：
+    //   ① 兜底那份：启动后的第一拍一定刷一次（force），之后每拍看「库里有新东西吗、
+    //      距上一份够不够半小时」。用户可能开了两分钟就关掉，所以第一拍不能省。
+    //   ② 历史档：还是按 everyDays 攒。
+    try {
+      const { config } = await loadConfig(root)
+      const caught = await catchupBackup(root, { now: new Date(now), config, log, force: firstTick })
+      firstTick = false
+      if (caught.ok) log('backup', `兜底那份刷成新的：${caught.name}（${sizeText(caught.bytes)}，${caught.files} 个文件）`)
+      // 只有真出错才说。跳过的那些理由（关着 / 没有新东西 / 还没到半小时）是常态，别刷屏。
+      else if (!caught.skipped && caught.why) log('backup', `兜底那份这次没刷：${caught.why}`)
+
+      const due = autoBackupDue(config, new Date(now))
+      if (due.due) {
+        const r = await runAutoBackup(root, { now: new Date(now), config, log })
+        if (r.ok) log('backup', `自动备份好了：${r.name}（${sizeText(r.bytes)}，${r.files} 个文件${r.removed ? `，顺手清掉 ${r.removed} 份旧的` : ''}）`)
+        else warnOf(log)('backup', `这次没能自动备份：${r.why}`)
+      }
+    } catch (e) {
+      warnOf(log)('backup', `自动备份出错：${e?.message ?? e}`)
+    }
+
+    // ---- 云端备份（用户 m01090 / m01091）：本地那一份存完之后再往外送 ----
+    // 顺序是有意的：本地先落盘，再传云端。云端挂了不等于没备份，只是这一趟没送到远处。
+    // 失败进队列、按退避重试，不让一次网络抖动把这一份永远丢掉。
+    // 也挂在 away 早退之前：人出门了数据还是会在本机动（比如她自己刷站），备份不该停。
+    try {
+      const { config } = await loadConfig(root)
+      const due = cloudDue(config, new Date(now), root)
+      if (due.due) {
+        const r = await runCloudBackup(root, { now: new Date(now), config, log })
+        if (r.ok) {
+          const okCount = (r.results ?? []).filter((x) => x.ok).length
+          if (okCount) log('cloud', `云端备份推上去了：${r.name}（${okCount} 个地方）`)
+        } else if (r.why) warnOf(log)('cloud', `这次没往云端送：${r.why}`)
+      } else {
+        // 不到期的那些理由（关着 / 还没目标 / 刚推过）不出日志，只重试欠着的。
+        const drained = await drainQueue(root, { config, now: new Date(now), log })
+        if (drained.ok) log('cloud', `补送成功：积压的 ${drained.ok} 份送出去了`)
+      }
+    } catch (e) {
+      warnOf(log)('cloud', `云端备份出错：${e?.message ?? e}`)
+    }
 
     // ---- 她出门了 / 被请神了：家里这套日程整段暂停（用户 m07453 第 6 条）----
     // 两条会话并行会互相踩 events.jsonl：那边在写、这边在读，还会在侧栏里
@@ -733,7 +1057,8 @@ export function startScheduler(ctx, deps = {}) {
       lastAbsenceKey = absenceKey
 
       const { config } = await loadConfig(root)
-      const dk = dateKey()
+      // 醒来日：跨零点的 00:00–结束 归前一天（wakeDayKey），配额/落点/状态同一个口径。
+      const dk = wakeDayKey(config, new Date(now))
 
       // 请求事件（0.7.6，2026-10-30 m01274）：超过 24 小时没人答的，记成「以后再说」。
       // 放在 tick 里而不是专用定时器：这里本来就在读事件流，省一次闹钟。
@@ -769,7 +1094,13 @@ export function startScheduler(ctx, deps = {}) {
       // 投递用 queueNote：她醒着就立刻补进当前这条会话，没开着就等她下次打开。
       try {
         if (repliesScanDue(config?.comment, now, config)) {
-          const waiting = await scanReplies({ root, events, dateKey: dk }).catch(() => [])
+          const waiting = await scanReplies({ root, events, dateKey: dk }).catch((err) => {
+            // 2026-11-20（用户 m02056）：以前这里的 catch 是空的，扫回复整个抛出来
+            // 也只显示「没人回你」。里面逐条失败现在由 comment.js 自己记，这里只兜
+            // 整段抛出的那一种（读事件、读 cookie 这类外围失败）。
+            warnOf(log)('扫回复抛了异常', String(err?.message ?? err).slice(0, 120))
+            return []
+          })
           // 无论有没有人回都记一次：不记的话每 30 秒就会重新问一遍 B 站（-412 就是这么撞出来的）。
           await updateConfig({ comment: { lastScanAt: new Date(now).toISOString() } }, root).catch(() => {})
           if (waiting.length) {
@@ -778,27 +1109,47 @@ export function startScheduler(ctx, deps = {}) {
             const shown = waiting.slice(0, REPLY_SHOW_MAX)
             const txt = renderReplies(shown)
             if (txt) {
-              await queueNote(root, txt).catch(() => null)
+              // 2026-11-20（用户 m03134 第 12 轮）：这两步以前都是 `.catch(() => null)`，
+              // 排不进便条 / 递不进会话都被吞掉，下一行照样说「已经递过去」——日志在说谎，
+              // 用户报「她没看见有人回」时也对不上原因。现在两个结论都摊开记。
+              const q = await queueNote(root, txt).catch((err) => ({ ok: false, queued: 0, why: String(err?.message ?? err).slice(0, 120) }))
               const h = await homeStatus(root).catch(() => null)
               const agent = h?.sessionId ? liveAgentOf(ctx, h.sessionId) : null
-              if (agent) await deliverQueued(agent, root, { home: true }).catch(() => null)
-              await markRepliesSeen(root, shown, { dateKey: dk }).catch(() => 0)
-              log('comment', `有人回她了（${waiting.length} 条），已经递过去。`)
+              const d = q.ok && agent
+                ? await deliverQueued(agent, root, { home: true }).catch((err) => ({ ok: false, delivered: 0, why: String(err?.message ?? err).slice(0, 120) }))
+                : null
+              if (!q.ok) {
+                warnOf(log)('comment', `有人回她了（${waiting.length} 条），但这几句没排进便条：${q.why}`)
+              } else if (d && d.stuck > 0) {
+                warnOf(log)('comment', `有人回她了（${waiting.length} 条），排进便条了但没递进对话（${d.stuck} 句还压着）：那句现在投不进去（会话头没写完？），等下次打开再试`)
+              }
+              // 只有真排进队列才标 seen：没排上还标 seen，这几条以后不会再被扫到，
+              // 等于「当作她看过了」却什么都没看见（和 2026-11-06 那个重复投的 bug 反过来）。
+              if (q.ok) await markRepliesSeen(root, shown, { dateKey: dk }).catch(() => 0)
+              if (q.ok && d?.ok && d.delivered > 0) {
+                log('comment', `有人回她了（${waiting.length} 条），已经递进对话，也标成看过了。`)
+              } else if (q.ok) {
+                log('comment', `有人回她了（${waiting.length} 条），排进便条等她下次开口，也标成看过了。`)
+              }
             }
           }
         }
       } catch (err) {
-        log('comment', `扫回复失败：${err?.message ?? err}`)
+        warnOf(log)('comment', `扫回复失败：${err?.message ?? err}`)
       }
 
       // ---- 有人在 B 站 @ 她了吗（2026-11-11，用户 m00767）----
-      // 主人 @ 算一次主动叫醒：递完便条当场叫，不等下一次日程；非主人 @ 只递不叫。
+      // 主人 @ 算一次主动叫醒：先把那条正文递进会话，再当场叫，不等下一次日程；
+      // 非主人 @ 只递不叫（issue #136 A：顺序反过来会让她醒着却摸不到正文）。
       // 每天最多 AT_DAY_MAX 条；风控 / 网络失败退避 30 分钟，只记日志，不打扰她。
       // 这条与「回复扫描」分开：那边是她评论楼里的事，这边是消息中心的 @。
       try {
         if (atScanDue(config?.at, now, config) && mentionsToday(events, dk) < AT_DAY_MAX) {
           const got = await scanMentions({ root, events, dateKey: dk })
             .catch((err) => ({ ok: false, code: 'FAIL', items: [], message: String(err?.message ?? err) }))
+          // 2026-11-20（用户 m02056）：以前这里只在整段抛出时记一句，扫本身回了
+          // NOT_LOGIN / NETWORK / 失败码都静默——她「没被 @ 过」和「没查成」在日志里长得一样。
+          if (!got.ok) warnOf(log)('at', `扫 @ 没成：${got.code ?? 'FAIL'} ${String(got.message ?? '').slice(0, 120)}`)
           const later = got.ok ? {} : (Number(got.code) === -412 || got.code === 'NETWORK')
             ? { backoffUntil: new Date(now + 30 * 60_000).toISOString() }
             : {}
@@ -811,22 +1162,28 @@ export function startScheduler(ctx, deps = {}) {
             await recordMentions(root, picked, { day: atModel.day, stage: atModel.stage })
             const txt = renderMentions(picked)
             if (txt) {
-              await queueNote(root, txt).catch(() => null)
+              // 2026-11-20（用户 m03134 第 12 轮）：排不进便条以前是 `.catch(() => null)`——
+              // 正文被吞掉，下一行照样说「已经叫醒」。@ 条数已由 recordMentions 记过，
+              // 这里不重排，只把「这几句没交给它」摊开。
+              const q = await queueNote(root, txt).catch((err) => ({ ok: false, queued: 0, why: String(err?.message ?? err).slice(0, 120) }))
+              if (!q.ok) warnOf(log)('at', `有人在 B 站 @ 她了（${picked.length} 条），但这几句没排进便条：${q.why}`)
               const h = await homeStatus(root).catch(() => null)
               const agent = h?.sessionId ? liveAgentOf(ctx, h.sessionId) : null
-              const ownerOnes = picked.filter((x) => x.fromOwner)
-              const woke = ownerOnes.length > 0 && agent && !isBusy(h.sessionId) && config?.at?.ownerWake !== false
-                ? await wakeForMentions(ctx, h.sessionId, dk, log)
-                : null
-              // 没叫醒（非主人 @ / 她正忙 / 没开屋子）就退成便条：她醒着时补进当前会话。
-              if (!woke?.ok && agent) await deliverQueued(agent, root, { home: true }).catch(() => null)
+              // 2026-11-13（issue #136 A）：先递正文，再叫醒。原来是叫醒成功就跳过
+              // 投递，正文一直排着，而她醒来先听见「那句话放在便条里」。
+              const { woke, delivered } = await deliverMentions({
+                root, ctx, picked, agent, h, dk, config,
+                busy: Boolean(h?.sessionId && isBusy(h.sessionId)),
+                log,
+              })
               await markMentionsSeen(root, picked, { dateKey: dk }).catch(() => 0)
-              log('at', `有人在 B 站 @ 她了（${picked.length} 条${ownerOnes.length ? '，含主人' : ''}）${woke?.ok ? '，已经叫醒' : ''}。`)
+              const where = !agent ? '，正文排着等她下次打开' : delivered > 0 ? '，正文已经递进对话' : ''
+              log('at', `有人在 B 站 @ 她了（${picked.length} 条${picked.some((x) => x.fromOwner) ? '，含主人' : ''}）${where}${woke?.ok ? '，已经叫醒' : ''}。`)
             }
           }
         }
       } catch (err) {
-        log('at', `扫 @ 失败：${err?.message ?? err}`)
+        warnOf(log)('at', `扫 @ 失败：${err?.message ?? err}`)
       }
 
       // ---- 主动说话（0.8.1 本机实验，2026-10-30 用户 m04610）----
@@ -839,14 +1196,20 @@ export function startScheduler(ctx, deps = {}) {
       try {
         if (inWindow(config, new Date(now)) && await maybeProactive({ events, config, dk, now })) return
       } catch (err) {
-        log('proactive failed', err?.message ?? String(err))
+        errorOf(log)('proactive failed', err?.message ?? String(err))
       }
 
-      // 日程：每天在时间窗内抽一个点。抽到的点已存在（今天已经安排过）就不再改。
-      const scheduled = await ensureSchedule(root, config, events, dk)
-      if (!scheduled) return
+      // ---- 到点的约定（2026-11-18，issue #149 / 用户 m01744）----
+      // 带时刻的约定不看作息窗口、也不等今天抽的落点：那是两个人定下的时刻。
+      // 宽限 5 分钟，过了就一定要叫她。老的「只写日子」的约定仍走下面的日程。
+      const apptsDue = await dueAppointments(root, now).catch(() => [])
+      const timedDue = apptsDue.find((a) => a.time) ?? null
 
-      if (!inWindow(config, new Date())) return
+      // 日程：每天在时间窗内抽一个点。抽到的点已存在（今天已经安排过）就不再改。
+      const scheduled = await ensureSchedule(root, config, events, dk, now)
+      if (!scheduled && !timedDue) return
+
+      if (!timedDue && !inWindow(config, new Date())) return
 
       // ---- 安静刷站（2026-11-07，用户 m00365）----
       // 恢复「自动刷」，但不挂在唤醒上：这一趟只取数、只记账，不叫醒、不往正文里塞素材。
@@ -860,18 +1223,74 @@ export function startScheduler(ctx, deps = {}) {
         } catch { /* 刷站失败不拖累叫醒 */ }
       }
 
+      // 2026-11-17（用户 m00778 / m00796）：wakesPerDay=0 时没有醒来便条，
+      // 自动逛的队列只涨不落。按积压单独开一个「翻一翻」回合：不占 wakesPerDay、
+      // 不挂主动回合、不把标题塞进每一轮；只把这一批摆给她，看不看由她定。
+      try {
+        if (await maybeBrowseReview(ctx, { root, config, dk, now, events, log, isBusy, busyElsewhere })) return
+      } catch (err) {
+        warnOf(log)('browse review failed', err?.message ?? String(err))
+      }
+
       const counts = await todayCounts(events, dk)
-      if (now < scheduled.at) return    // 还没到今天的落点
+      if (!timedDue && now < scheduled.at) return    // 还没到今天的落点
 
       // 叫醒一直失败时（会话没了、宿主起不来）别每分钟再试一次，每次都往事件流写一行 wakefail。
-      if (wakeRetryBlocked(events, dk, now)) return
+      const blocked = wakeRetryBlocked(events, dk, now)
 
       const model = deriveSelfCached(events, { growthDays: config.growthDays })
+
+      // ---- 定到几点的事（2026-11-18）----
+      // 到点就要她看见：宽限外卖她一句「等一会儿」，过了宽限必叫（wake 会等她这一轮说完）。
+      if (timedDue) {
+        const sidT = (await readJson(join(paths(root).root, 'home.json'), null).catch(() => null))?.sessionId
+          ?? deps.sessionId
+        const busyT = Boolean(sidT && (busyElsewhere(sidT) || isBusy(sidT)))
+        const planT = appointWakePlan({ now, appt: timedDue, lastWakeAt: lastWakeAtOf(events), busy: busyT, retryBlocked: blocked })
+        if (planT.action === 'wait') {
+          const why = `约定 ${timedDue.time}：${planT.why}`
+          const next = shouldLogSkip(skipLogged, dk, now, why)
+          if (next) { skipLogged = next; log('skip', why) }
+          return
+        }
+        if (planT.action === 'wake') {
+          const answer = appointAnswerOf(events, timedDue, now)
+          const appointDecision = {
+            action: 'wake',
+            template: { id: 'appoint' },
+            prompt: appointPrompt(timedDue, now, { answer }),
+            occurrences: 0,
+            reason: `appointment ${timedDue.id}`,
+            alternatives: [],
+          }
+          running = true
+          let said = false
+          try {
+            const before = new Set(events.map((e) => e.id))
+            await wake(ctx, root, model, config, appointDecision, dk, log, {
+              ...deps, events, apptDue: timedDue, isBusy, waitIdle, isDisposed: () => disposed,
+            })
+            // 只有真的叫醒过才记「提过了」：屋子没接上时不该把它当成已经说过。
+            const after = await readEvents(root).catch(() => ({ events: [] }))
+            said = (after.events ?? []).some((e) => !before.has(e.id)
+              && e?.type === 'meta' && String(e.text ?? '').startsWith(`wake:${dk} appoint`))
+          } finally {
+            running = false
+          }
+          if (said) await markNotified(root, timedDue.id, now, { lateMinutes: planT.lateMinutes })
+          return
+        }
+      }
+
+      if (blocked) return
       // 空档补偿只影响这一次挑选的冷却判断（见 gapSqueeze）
       // 通用预约簿（2026-11-08）：到点的约定优先于今天的卡。它不占「提问」配额，
       // 但仍受当天事件/唤醒上限约束——plan() 说 skip 就不抢；quiet 时也该叫醒。
       let apptDue = null
-      let decision = plan(model, config, counts, events, { squeeze: gapSqueeze(gapSinceLastWake(events)) })
+      // 便条也读进来（2026-11-14，用户 m00209）：约定到期、事件弧的后两集要看
+      // 「这件事现在走到哪儿」。读失败就当没有，不拖累叫醒。
+      const planNotes = await readNotes(root).catch(() => [])
+      let decision = plan(model, config, counts, events, { squeeze: gapSqueeze(gapSinceLastWake(events)), notes: planNotes })
       if (decision.action !== 'skip') {
         apptDue = await dueAppointment(root, now).catch(() => null)
         if (apptDue) {
@@ -914,6 +1333,18 @@ export function startScheduler(ctx, deps = {}) {
         //
         // 同一个原因一小时最多记一条：配额是当天固定的，原因不变就没必要重述。
         // 用内存变量而不是事件流：这只是日志噪音，不值得污染 events.jsonl。
+        //
+        // 2026-11-20（用户 m02056）：额度类（`今日事件已满(2/2)`）改按**天**记一条。
+        // 那个数字就是当天配额、一天只变一次，按小时记等于每个整点重述一遍——
+        // 真机上 00:29 / 01:00 / 02:00 连着三行一模一样的。忙、还在说话那几类
+        // 是「等一会儿就自己好」的瞬时状态，仍然一小时提醒一次。
+        if (isQuotaSkip(decision.why)) {
+          const nextQuota = shouldLogQuotaSkip(quotaSkipLogged, dk, decision.why)
+          if (!nextQuota) return
+          quotaSkipLogged = nextQuota
+          log('skip', decision.why)
+          return
+        }
         const next = shouldLogSkip(skipLogged, dk, now, decision.why)
         if (!next) return
         skipLogged = next
@@ -937,6 +1368,25 @@ export function startScheduler(ctx, deps = {}) {
         return
       }
 
+      // ---- 对话热窗（2026-11-15，用户 m00829）----
+      // 上面那条只看「她正在一轮里」，而一轮只有几秒；你一句我一句聊着的时候，
+      // 两次消息之间几乎总是空的——落点就撞进对话中间。这里按「他上一次说话」判：
+      // 热窗内先不叫，下一拍再看；安静下来才叫。时段快结束了还热着，就放弃这一次。
+      const quietMin = quietMinOf(config)
+      if (quietMin > 0) {
+        const hot = await hotTalk(root, { now, quietMin })
+        if (hot) {
+          const gapMin = Math.max(1, Math.round(hot.gap / 60_000))
+          const leftMs = minutesToWindowEnd(config?.window, new Date(now)) * 60_000
+          const why = leftMs <= QUIET_GIVEUP_MS
+            ? `你还在说话（${gapMin} 分钟前），时段快结束了，这一次就不叫了`
+            : `你还在说话（${gapMin} 分钟前），等安静下来再叫`
+          const next = shouldLogSkip(skipLogged, dk, now, why)
+          if (next) { skipLogged = next; log('skip', why) }
+          return
+        }
+      }
+
       running = true
       try {
         await wake(ctx, root, model, config, decision, dk, log, { ...deps, events, apptDue, isBusy, waitIdle, isDisposed: () => disposed })
@@ -945,7 +1395,7 @@ export function startScheduler(ctx, deps = {}) {
       }
     } catch (err) {
       // 永不抛出：一次失败不能污染后续 tick
-      log('tick failed', err?.message ?? err)
+      errorOf(log)('tick failed', err?.message ?? err)
     }
   }
 
@@ -956,6 +1406,21 @@ export function startScheduler(ctx, deps = {}) {
 
   return {
     tick,
+    /**
+     * 退出前再抢刷一次兜底档（用户 m00597：谁也不知道哪次启动是最后一次）。
+     * 刻意忽略半小时节流——关机的这几分钟里长出来的东西，正是最容易丢的那一段；
+     * 但「库里没新东西」还是跳过，别为了一次关机多写一份一模一样的。
+     * 由 index.js 的 shutdown 挂进它的 Promise.race：进程不给时间就算了，写文件本身是原子的。
+     */
+    async flushBackup() {
+      try {
+        const { config } = await loadConfig(root)
+        const r = await catchupBackup(root, { config, log, force: true })
+        if (r.ok) log('backup', `临走前把兜底那份刷成最新的（${sizeText(r.bytes)}，${r.files} 个文件）`)
+      } catch (e) {
+        warnOf(log)('backup', `临走前没能刷兜底那份：${e?.message ?? e}`)
+      }
+    },
     dispose() {
       disposed = true
       try { offBusy?.() } catch { /* ignore */ }
@@ -971,18 +1436,41 @@ export function startScheduler(ctx, deps = {}) {
  * 今天的唤醒落点。写进 meta 事件（`sched:YYYY-MM-DD HH:MM`），
  * 这样重启后同一个落点会被沿用，不会因为重启就重新抽一次、把时间漂掉。
  */
-async function ensureSchedule(root, config, events, dk) {
+export async function ensureSchedule(root, config, events, dk, now = null) {
   const marker = `sched:${dk} `
+  // 取**最后一条**：窗口改过之后会补抽一次，旧落点留在事件流里，不能又拿它当准。
+  let lastAt = null
   for (const e of events) {
-    if (e.type === 'meta' && String(e.text ?? '').startsWith(marker)) {
-      const at = Date.parse(String(e.text).slice(marker.length).trim())
-      if (Number.isFinite(at)) return { at, reused: true }
+    if (e.type !== 'meta' || !String(e.text ?? '').startsWith(marker)) continue
+    const at = Date.parse(String(e.text).slice(marker.length).trim())
+    if (Number.isFinite(at)) lastAt = at
+  }
+  const [y, mo, d] = dk.split('-').map(Number)
+  // 落点还属于这个「醒来日」、而且还在新窗口里就沿用；否则重抽。
+  // 用 wakeDayKey 而不是 dateKey：跨零点时段 00:00–结束 的落点属于**前一天**，
+  // 旧版把它放在当天凌晨，这里必须认出来并重抽，否则那个点一抽出来就已经过去了。
+  if (lastAt !== null) {
+    if (wakeDayKey(config, new Date(lastAt)) === dk && inWindow(config, new Date(lastAt))) {
+      return { at: lastAt, reused: true }
     }
   }
+
   const seed = hashSeed(dk)
   const minutes = pickWakeTime(config, seed)
-  const [y, mo, d] = dk.split('-').map(Number)
-  const at = new Date(y, mo - 1, d, Math.floor(minutes / 60), minutes % 60, 0, 0).getTime()
+  const [sh, sm] = String(config.window[0]).split(':').map(Number)
+  const startMin = sh * 60 + sm
+  // 跨零点窗口的尾段（00:00–结束）落在**次日**，不是当天凌晨；否则它一抽出来就已经是过去。
+  const dayOffset = minutes < startMin ? 1 : 0
+  let at = new Date(y, mo - 1, d + dayOffset, Math.floor(minutes / 60), minutes % 60, 0, 0).getTime()
+  // 改完时段重抽时，别把新落点也抽到已经过去的那一刻——否则一开应用就立刻补醒一次。
+  // 只在 tick 传了 now（窗口内）时收口；直接调 ensureSchedule 的测试保持原样。
+  if (now && at <= new Date(now).getTime()) {
+    const [eh, em] = String(config.window[1]).split(':').map(Number)
+    const endDay = (eh * 60 + em) <= startMin ? 1 : 0
+    const endAt = new Date(y, mo - 1, d + endDay, eh, em, 0, 0).getTime()
+    const from = new Date(now).getTime()
+    if (endAt > from) at = from + Math.floor(Math.random() * (endAt - from))
+  }
   await appendEvent(
     { type: 'meta', text: `${marker}${new Date(at).toISOString()}` },
     { day: 0, stage: 1, source: 'timer' },
@@ -998,6 +1486,28 @@ function hashSeed(s) {
     h = Math.imul(h, 16777619)
   }
   return ((h >>> 0) % 100000) / 100000
+}
+
+/**
+ * 她最近总说到的那件事，拿去当一次搜索词（2026-11-17，用户）。
+ *
+ * 只取兴趣模块给出的第一条（就是桌上那句「你最近总说到「X」」里的 X），
+ * 太短的不给——两个字的口头禅搜出来全是噪声，至少四个字才像一件事。
+ *
+ * @param {object[]} events
+ * @param {Date|number} now
+ * @param {number} max
+ * @returns {string[]}
+ */
+function interestWordsOf(events, now, max = 1) {
+  try {
+    const t = now instanceof Date ? now.getTime() : Number(now) || Date.now()
+    const top = interestOf(events ?? [], t)[0]
+    const label = String(top ? topicLabel(top.text) : '').trim()
+    return label.length >= 4 ? [label].slice(0, max) : []
+  } catch {
+    return []
+  }
 }
 
 /**
@@ -1053,7 +1563,14 @@ export async function lookBeforeWake(root, model, config, dk, deps, log) {
       : { ...config, browse: { ...config.browse, topN: bp.topN, deepRead: bp.deepRead } }
 
     const client = deps.client ?? createClient({ log: (...a) => log?.('bili', ...a) })
-    const r = await gather(client, model, cfg2, { root, dk, events })
+    // 2026-11-17（用户）：这一趟用第几个搜索词、她最近总说到什么，都交给候选选择去用。
+    const r = await gather(client, model, cfg2, {
+      root,
+      dk,
+      events,
+      round: browseCountToday(events, dk),
+      interests: interestWordsOf(events, deps.now ?? new Date()),
+    })
     if (!r.ok || !r.text) {
       // 只把 B 站亲自回的 -352/-412/-509 记成持久罚则。
       // 我们自己的 COOLDOWN（内存里那 60 秒）不是证据，不能记——否则一次小磕碰会自我加码。
@@ -1124,8 +1641,14 @@ export async function quietBrowse(root, model, config, dk, deps = {}, log = () =
   if (!forced && browseCountToday(events, dk) >= perDay) return no('今天的次数用完了')
   if (!forced) {
     // 一天几次要摊开：不能一进时段就一口气刷完，那和「定时投喂」没区别。
+    // 2026-11-17（用户 1.0.3 报告第 4 条）：按实际醒着窗口摊，不再写死 12 小时。
+    const [sh, sm] = String(bw[0] ?? '00:00').split(':').map(Number)
+    const [eh, em] = String(bw[1] ?? '23:59').split(':').map(Number)
+    const startMin = (Number(sh) || 0) * 60 + (Number(sm) || 0)
+    const endMin = (Number(eh) || 0) * 60 + (Number(em) || 0)
+    const bwMin = endMin >= startMin ? endMin - startMin : 24 * 60 - startMin + endMin
     const last = lastBrowseAt(events)
-    if (last > 0 && now.getTime() - last < browseGapMs(perDay)) return no('还没到下一趟')
+    if (last > 0 && now.getTime() - last < browseGapMs(perDay, bwMin)) return no('还没到下一趟')
   }
 
   const bp = browsePlan(config, st)
@@ -1139,13 +1662,26 @@ export async function quietBrowse(root, model, config, dk, deps = {}, log = () =
     // 安静刷不投递、不叫醒：翻到的东西她这一趟没看见，所以不记 `looked:`（那是
     // 「她真读过」的账，记了会把她自己去看的路挡掉），也不替她记别人的话（issue #62 第 3 条，
     // 2026-11-09 用户拍板）。自动刷自己的去重用 `browsed:`。
-    const r = await gather(client, who, cfg2, { root, dk, events, mark: 'browsed', voice: false })
+    // 2026-11-17（用户）：这一趟用第几个搜索词、她最近总说到什么，都交给候选选择去用。
+    const r = await gather(client, who, cfg2, {
+      root,
+      dk,
+      events,
+      mark: 'browsed',
+      voice: false,
+      round: browseCountToday(events, dk),
+      interests: interestWordsOf(events, now),
+    })
     if (!r.ok || !r.picks?.length) {
       if (isRiskCode(r.code)) noteRisk(root, r.code, now)
       if (r.note) log?.('browse empty', r.note)
       return no(r.note || '什么都没翻到')
     }
     await recordBrowse(root, dk, r.picks, who)
+    // 2026-11-17（用户 1.0.3 报告第 2 条）：每趟都记“候选 → 过滤 → 实际”，
+    // 不然用户只看到 topN=10 实际 8/7/6/5，不知道少的几条去了哪里。
+    log?.('browse', browseStatsLine(r.stats, r.picks.length))
+    if (r.note) log?.('browse note', r.note)
     return { ok: true, picks: r.picks, note: '' }
   } catch (err) {
     if (isRiskCode(err?.code)) noteRisk(root, err?.code, now)
@@ -1244,11 +1780,224 @@ export function browseDigestLine(items, opts = {}) {
     return fold ? `最近没翻到什么新的${fold}。` : ''
   }
   const show = all.slice(0, max)
-  const names = show.map((x) => (x.title ? `《${x.title}》` : x.bvid)).join('、')
+  // 2026-11-17（用户 m01347）：只报标题她打不开——bili_watch 只收 BV 号，bili_look 的
+  // what=video 也要 bvid。标题后面把 BV 带上，20 条约多 240 字，换她拿到就能直接看。
+  const names = show.map((x) => (x.title ? `《${x.title}》 ${x.bvid}` : x.bvid)).join('、')
   const more = all.length > show.length ? ' 等' : ''
   // 不说「今天」，也不说「上次醒来之后」：这个队列是跨天攒的，两种说法都会撒谎。
   const head = '最近你自己又翻到了'
   return `${head} ${countPhrase(all.length)}：${names}${more}${fold}。想看哪条，用 bili_look 打开它；想知道画面是什么样，用 bili_watch 看一眼。`
+}
+
+/**
+ * 「翻一翻」回合（2026-11-17，用户 m00778 / m00796）。
+ *
+ * 问题：wakesPerDay=0 时没有定时醒，醒来便条永远不出现，自动逛的队列只涨不落。
+ * 用户要的不是「再叫醒一次」，也不是把标题塞进每一轮；他要一个**单独回合**：
+ * 按积压多少动态触发，每次把一批没念过的摆给她，让她自己决定看哪条、或者不看。
+ * 一条都不能跳过：只有**摆出来过的**才记 digest，没轮到的继续排队。
+ *
+ * 只在 wakesPerDay=0 时启用：>0 时定时醒来的便条已经在做同一件事，不重复。
+ */
+export const BROWSE_REVIEW_MAX = 4
+// 投递失败后的缓冲（2026-11-17 用户 m01977）：失败一次先等 10 分钟再试，
+// 别让 tick 每分钟都往她门口敲一遍。
+const BROWSE_REVIEW_FAIL_BACKOFF_MS = 10 * 60_000
+export const BROWSE_REVIEW_MAX_CAP = 12
+
+/** 一天最多整理几次：跟着积压上限走，4–12 次；积压越大，允许来的次数越多。 */
+export function browseReviewMaxFor(config = {}) {
+  const perDay = Math.max(0, Number(config?.browse?.perDay ?? 0) || 0)
+  const topN = Math.max(0, Number(config?.browse?.topN ?? 0) || 0)
+  const intake = perDay * topN
+  if (!intake) return BROWSE_REVIEW_MAX
+  const batch = Math.max(1, browseReviewNamesFor(config))
+  return Math.max(BROWSE_REVIEW_MAX, Math.min(BROWSE_REVIEW_MAX_CAP, Math.ceil(intake / batch)))
+}
+
+/** 一次整理摆几条：复用 digestNamesFor 的收支平衡，只是把「每天醒几次」换成「每天整理几次」。 */
+export function browseReviewNamesFor(config = {}) {
+  const perDay = Math.max(0, Number(config?.browse?.perDay ?? 0) || 0)
+  const topN = Math.max(0, Number(config?.browse?.topN ?? 0) || 0)
+  const perTurn = Math.ceil((perDay * topN) / 2)
+  if (!perTurn) return DIGEST_NAMES_MAX
+  return Math.max(DIGEST_NAMES_FLOOR, Math.min(DIGEST_NAMES_CAP, perTurn + 2))
+}
+
+/** 积压越多来得越勤：<1 批不触发；1–2 批 6h；2–4 批 3h；≥4 批 1.5h。 */
+export function browseReviewGapMs(pending, batch) {
+  const b = Math.max(1, Number(batch) || DIGEST_NAMES_MAX)
+  const ratio = Math.max(0, Number(pending) || 0) / b
+  if (ratio >= 4) return 90 * 60_000
+  if (ratio >= 2) return 180 * 60_000
+  return 360 * 60_000
+}
+
+export function browseReviewToday(events, dk) {
+  const key = `browse-review:${dk}`
+  return (events ?? []).filter((e) => e?.type === 'meta' && String(e.text ?? '').startsWith(key)).length
+}
+
+export function lastBrowseReviewAt(events) {
+  const marks = (events ?? []).filter((e) => e?.type === 'meta' && String(e.text ?? '').startsWith('browse-review:'))
+  return marks.length ? tsMs(marks[marks.length - 1]) : 0
+}
+
+function lastBrowseReviewFailureAt(events) {
+  const marks = (events ?? []).filter((e) => e?.type === 'meta' && String(e.text ?? '').startsWith('browse-review-failed:'))
+  return marks.length ? tsMs(marks[marks.length - 1]) : 0
+}
+
+/** 该不该开这个回合；返回 { pending, batch } 或 null。 */
+export function browseReviewDue(events, config, { now = Date.now(), dk } = {}) {
+  if (!biliOn(config) || !config?.browse?.enabled) return null
+  // 每天自动刷设为 0，就不自动开整理回合（手动按钮仍可开）。
+  if (Number(config?.browse?.perDay ?? 1) <= 0) return null
+  // 上一次投递失败：先等一会儿，别每分钟重试。
+  const lastFail = lastBrowseReviewFailureAt(events)
+  if (lastFail > 0 && now - lastFail < BROWSE_REVIEW_FAIL_BACKOFF_MS) return null
+  const wakes = Number(config?.wakesPerDay ?? 1)
+  // 有定时醒的时候，便条自己会清；只有积压满一批、且今天还没用满额度，才额外开一趟。
+  if (wakes > 0) {
+    const maxPerDay = browseReviewMaxFor(config)
+    if (browseReviewToday(events, dk) >= maxPerDay) return null
+    const pending = pendingGlances(events, { now, days: Infinity })
+    const batch = browseReviewNamesFor(config)
+    const last = lastBrowseReviewAt(events)
+    // 有定时醒时也补清尾（2026-11-17 用户 m01894）：不足一批时，距上次自动整理
+    // 满 12 小时、且这之后没有新的 browse，就把剩下的摆一次，别让 1–6 条永远卡着。
+    if (pending.length < batch) {
+      if (!pending.length) return null
+      if (!(last > 0 && now - last >= 12 * 60 * 60_000)) return null
+      if (lastBrowseAt(events) > last) return null
+      return { pending, batch }
+    }
+    // 间隔也跟额度走：额度越大，允许补得越勤；最少 90 分钟，别把一天排成连轴转。
+    const minGap = Math.max(90 * 60_000, Math.floor((24 * 60 * 60_000) / Math.max(1, maxPerDay)))
+    if (last > 0 && now - last < minGap) return null
+    return { pending, batch }
+  }
+  if (wakes !== 0) return null
+  if (browseReviewToday(events, dk) >= browseReviewMaxFor(config)) return null
+  const pending = pendingGlances(events, { now, days: Infinity })
+  const batch = browseReviewNamesFor(config)
+  if (!pending.length) return null
+  // 窄门槛：不足一批也开，但至少 3 条、且是批量的三分之一；免得 1 条就把她叫起来。
+  const trigger = Math.max(3, Math.ceil(batch / 3))
+  const last = lastBrowseReviewAt(events)
+  if (pending.length < trigger) {
+    // 清尾（2026-11-17，用户 m01347）：窄门槛会留下 1–6 条永远不够 trigger 的尾巴。
+    // 距上次整理满 12 小时、且这之后没有新的 browse，就把剩下的摆一次；
+    // 有新 browse 说明队列还在长，等它自己凑够一批。
+    if (!(last > 0 && now - last >= 12 * 60 * 60_000)) return null
+    if (lastBrowseAt(events) > last) return null
+    return { pending, batch }
+  }
+  if (last > 0) {
+    const gap = pending.length < batch ? 360 * 60_000 : browseReviewGapMs(pending.length, batch)
+    if (now - last < gap) return null
+  }
+  return { pending, batch }
+}
+
+/** 这一轮摆给她看的那段话：只说标题和剩余画面额度，不替她决定看不看。 */
+export function browseReviewText(pending, batch, opts = {}) {
+  const show = (pending ?? []).slice(0, Math.max(1, Number(batch) || 1))
+  const left = Math.max(0, Math.floor(Number(opts?.left) || 0))
+  const lines = show.map((x, i) => {
+    const dur = Number(x?.duration) > 0 ? ` · ${Math.max(1, Math.round(Number(x.duration) / 60))} 分钟` : ''
+    const up = x?.up ? ` — ${x.up}` : ''
+    // 同上：标题不是可操作的东西，BV 号才是 bili_watch / bili_look(video) 要的入口。
+    const name = x?.title ? `《${x.title}》 ${x.bvid}` : x.bvid
+    return `${i + 1}. ${name}${up}${dur}`
+  })
+  const videoOn = opts?.videoOn !== false
+  const tail = !videoOn
+    ? '现在不看视频画面，只翻标题和评论；不想看就不看。'
+    : left > 0
+      ? `今天还能看 ${left} 条视频的画面：想细看哪条用 bili_watch，想翻标题和评论用 bili_look。`
+      : '今天看画面的额度用完了，只能翻标题和评论；不想看就不看。'
+  return [
+    `【翻一翻】这些是你之前刷到、还没看过的，共 ${pending.length} 条；这次先摆 ${show.length} 条。`,
+    ...lines,
+    '这一轮只做一件事：看标题，决定哪条想细看。看过、或者决定不看，都算这一条已经看过——不用为了清空而看。',
+    tail,
+  ].join('\n')
+}
+
+async function noteBrowseReviewFailure(root, now, manual) {
+  // 手动整理失败不拖累自动回合；只有自动投递失败才写退避标记。
+  if (manual) return
+  await appendEvent({ type: 'meta', text: `browse-review-failed:${now}` }, { source: 'timer' }, root).catch(() => {})
+}
+
+async function deliverBrowseReview(ctx, { root, config, events, dk, now, pending, batch, log, isBusy, busyElsewhere, force, manual = false }) {
+  const sc = ctx?.sessionController
+  if (!sc) {
+    await noteBrowseReviewFailure(root, now, manual)
+    return false
+  }
+  const sessionId = await talkSessionId(ctx, { root, log }).catch(() => '')
+  if (!sessionId) {
+    await noteBrowseReviewFailure(root, now, manual)
+    return false
+  }
+  if (!force && (busyElsewhere?.(sessionId) || isBusy?.(sessionId))) return false
+  const perDay = Math.max(0, Number(config?.video?.perDay ?? 2) || 0)
+  const videoOn = config?.video?.enabled !== false && perDay > 0
+  const left = videoOn ? Math.max(0, perDay - watchedToday(events, dk)) : 0
+  const shown = pending.slice(0, batch)
+  const text = browseReviewText(pending, batch, { left, videoOn })
+  const rpcId = `browse-review-${now}`
+  const gen = setWakeSection(text, sessionId)
+  const watcher = watchTurnEnd(ctx, sessionId, () => clearWakeSection(gen, sessionId))
+  let sent
+  try {
+    sent = await deliverWake(ctx, sc, sessionId, { text: WAKE_PING, rpcId, log })
+  } catch (err) {
+    sent = { ok: false, why: err?.message ?? String(err) }
+  }
+  if (!sent?.ok) {
+    try { watcher.off?.() } catch { /* ignore */ }
+    clearWakeSection(gen, sessionId)
+    await noteBrowseReviewFailure(root, now, manual)
+    log?.('browse review failed', sent?.why ?? '')
+    return false
+  }
+  await appendEvent({ type: 'meta', text: `digest:${dk} ${shown.map((x) => x.bvid).join(' ')}` }, { source: 'timer' }, root).catch(() => {})
+  // 手动整理单独记账（2026-11-17 用户 m01894）：它不进自动整理的每日额度，
+  // 也不改自动整理的上次时间；否则手动清一次，自动回合会以为今天已经整理过。
+  const mark = manual ? 'browse-review-manual:' : 'browse-review:'
+  await appendEvent({ type: 'meta', text: `${mark}${dk}` }, { source: 'timer' }, root).catch(() => {})
+  log?.('browse review', `${shown.length}/${pending.length}${manual ? '（手动）' : ''}`)
+  return true
+}
+
+/** 由 tick 调用：只在窗口内、且 wakesPerDay=0 时开这个单独回合。 */
+export async function maybeBrowseReview(ctx, deps = {}) {
+  const { root, config, dk, now, log, isBusy, busyElsewhere } = deps
+  if (!root || !config) return false
+  if (!inWindow(config, new Date(now))) return false
+  const fresh = await readEvents(root).then((r) => r.events).catch(() => deps.events ?? [])
+  const due = browseReviewDue(fresh, config, { now, dk })
+  if (!due) return false
+  return deliverBrowseReview(ctx, { root, config, events: fresh, dk, now, ...due, log, isBusy, busyElsewhere })
+}
+
+/** 设置页按钮：现在去刷一次视频（不受积压阈值限制，但摆过的照样记账）。 */
+export async function reviewNow(ctx, deps = {}) {
+  const root = deps.root ?? rootDir()
+  const { events } = await readEvents(root)
+  const { config } = await loadConfig(root)
+  // 2026-11-17（用户 m01894）：按钮只要求 B 站开着；自动刷关着也允许手动清旧积压。
+  if (!biliOn(config)) return { ok: false, why: 'B 站关着' }
+  const dk = wakeDayKey(config, new Date())
+  const now = Date.now()
+  const pending = pendingGlances(events, { now, days: Infinity })
+  if (!pending.length) return { ok: false, why: '没有要整理的' }
+  const batch = browseReviewNamesFor(config)
+  const ok = await deliverBrowseReview(ctx, { root, config, events, dk, now, pending, batch, log: deps.log, force: true, manual: true })
+  return ok ? { ok: true, count: Math.min(batch, pending.length) } : { ok: false, why: '没送进去' }
 }
 
 /**
@@ -1284,11 +2033,23 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
   // 没有便条时 renderNotes 返回空串，filter(Boolean) 把它跳过，一个字都不多。
   // 读失败也绝不拖垮一次唤醒——她醒着这件事比桌上的纸条重要。
   // 2026-11-12（用户 m01513）：没写日子的改成低频轮换——每 7 天提一张，提过记 `nshow:`。
+  // 2026-11-21（用户 m02695）：`nshow:` 只记**真摆出来**的那张。以前记的是 pickNudge 选中的，
+  // 可有到期或在等的便条时 renderNotes 会把没日子的那张收起来，于是它被默默记下、
+  // 七天冷却白白重置，那张永远轮不到。现在由 wakeNotesOf 一并回 nudgeId。
   const notesList = await readNotes(root).catch(() => [])
   const noteEvents = await readEvents(root).then(({ events }) => events).catch(() => [])
   const seenNudge = nudgeSeen(noteEvents)
-  const nudgeNote = pickNudge(notesList, now, seenNudge)
-  const notesLine = notesList.length ? renderNotes(notesList, now, { seen: seenNudge }) : ''
+  const wakeNotes = notesList.length ? wakeNotesOf(notesList, now, { seen: seenNudge }) : { text: '', nudgeId: '' }
+  const notesLine = wakeNotes.text
+  const nudgeNoteId = wakeNotes.nudgeId
+
+  // 2026-11-14（用户 m00704）：这一天过夜后的第一次醒来，给一句事实。
+  // 不派活、不提梦——她读到「你刚醒」，桌上有没有旧句子照旧由空醒判。
+  const firstWake = firstWakeOfDay(noteEvents, now.getTime())
+  // 2026-11-17（用户 m02678）：首醒不只给「你刚醒」，还给她这一段「不在」的事实：
+  // 从几点到几点没有动静、中间醒过几次、睡前最后写下的那一句（带 id）。
+  // 只说事实，不写「睡」，也不提「梦」。
+  const sleep = firstWake ? sleepFacts(noteEvents, now.getTime()) : null
 
   // ---- 空醒（2026-11-05，用户 m00684）----
   // 见 lib/freewake.js 文件头。摆料要出现的那一次、或者到日子了的那一次，
@@ -1357,11 +2118,12 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
           rows: staleRows,
           gapHours: hoursSinceLastWake(evs, now.getTime()),
           shownToday,
+          head: !sleep,
         })
       }
       free = sleepDue ? null : freeWakeFor({ tableText, events: evs, dk, now: now.getTime(), config })
     } catch (err) {
-      log('dream table', err?.message ?? err)
+      warnOf(log)('dream table', err?.message ?? err)
     }
   }
 
@@ -1373,6 +2135,9 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
     wakeTimeLine(now, { manual: deps.manual === true, insideWindow: inWindow(config, now) }),
     '',
   ]
+  // 只在当天第一次「睡醒」那一次说；后面几次醒来，这一觉已经过去了。
+  if (firstWake) parts.push('你刚醒。')
+  if (sleep?.text) parts.push(sleep.text)
   // 空醒时材料站在原本「任务」的位置上；不是空醒就照旧先派这一轮的活。
   if (free) {
     if (tableText) parts.push(tableText)
@@ -1501,6 +2266,9 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
         // 不另起一段——「一张桌子」是 L 文档定下的约定。
         const favItem = interestOf(evc, now.getTime())[0]
         const fav = favItem ? topicLabel(favItem.text) : ''
+        // 家里的东西（1.0.4，2026-11-16）：桌上一共多一行事实——
+        // 手上那件还没弄完的。读失败就当没有，不拖垮这次唤醒。
+        const works = await worksForDesk(root, { now: now.getTime() }).catch(() => ({ wip: null }))
         const desk = deskFor({
           gaps: curiosityOf(evc, now),
           // 摆料那一轮 tableText 已经把旧句子摆出来了，桌子别再摆第二遍
@@ -1512,6 +2280,7 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
           wishes: wishesOf(evc, { now: now.getTime(), has: toolInHandNow(sessionId, { agent: live.agent }) }),
           // 撞过墙的那件事：她试过、手上没有的（用户 m00493 的 ②）。
           walls: gapwallsOf(evc, { now: now.getTime() }),
+          works,
           at: now,
         })
         if (desk) parts.push('', desk)
@@ -1519,7 +2288,7 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
         if (echo) parts.push('', echo)
       }
     } catch (err) {
-      log('curiosity', err?.message ?? err)
+      warnOf(log)('curiosity', err?.message ?? err)
     }
   }
   // 工具说明与上网说明不在这里重复：那两段在身份文档里（selfdoc.js 的
@@ -1534,7 +2303,11 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
   if (canSpeak) {
     // 有人回她了才把素材递过去。没人回、或者她今天还没说话，就没必要提这件事。
     const events = (await readEvents(root).catch(() => ({ events: [] }))).events
-    const waiting = await scanReplies({ root, events, dateKey: dk }).catch(() => [])
+    const waiting = await scanReplies({ root, events, dateKey: dk }).catch((err) => {
+      // 同上面那处：整段抛出才会到这里，逐条失败在 comment.js 里记。
+      warnOf(log)('拼叫醒正文时扫回复抛了异常', String(err?.message ?? err).slice(0, 120))
+      return []
+    })
     if (waiting.length) {
       const shown = waiting.slice(0, REPLY_SHOW_MAX)
       const txt = renderReplies(shown)
@@ -1607,7 +2380,7 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
           parts.push('', offerPrompt(r))
           offered = { id: ev.id, rule: r.id, title: r.title }
         } catch (err) {
-          log('grant offer failed', err?.message || err)
+          warnOf(log)('grant offer failed', err?.message || err)
         }
         break
       }
@@ -1636,7 +2409,7 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
   const content = parts.filter(Boolean).join('\n').trim()
   // 空正文就别唤醒：没有处境可讲，起了也是空转。
   if (!content) {
-    log('wake skipped: empty body')
+    warnOf(log)('wake skipped: empty body')
     return
   }
   // 给 wake 段加一句性质说明：对话里那句括号短句是叫醒信号，不是用户的话。
@@ -1699,7 +2472,7 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
     clearWakeSection(gen, sessionId)
     releaseWake()
     try { watcher.off?.() } catch { /* ignore */ }
-    log('wake skipped: 处境是空的')
+    warnOf(log)('wake skipped: 处境是空的')
     return
   }
   try {
@@ -1731,9 +2504,9 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
     )
     // 没写日子的便条提过哪一张：递进去了才算提过（2026-11-12，用户 m01513）。
     // 和 digestShown 同一个道理——屋子没接上、这次没开口，不该让它进入 7 天冷却。
-    if (nudgeNote?.id) {
+    if (nudgeNoteId) {
       await appendEvent(
-        { type: 'meta', text: `nshow:${nudgeNote.id} ${dk}` },
+        { type: 'meta', text: `nshow:${nudgeNoteId} ${dk}` },
         { day: model.day, stage: model.stage, source: 'timer' },
         root,
       ).catch(() => {})
@@ -1760,7 +2533,7 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
     // 预约簿：真的叫醒了她才算「到点提过了」。上面任何一步抛错都不会走到这里，
     // 所以投递失败不会白白吃掉这一次约定——下一个落点还会再试。
     if (deps.apptDue) {
-      await markNotified(root, deps.apptDue.id, now.getTime()).catch((err) => log('appoint notify failed', err?.message ?? err))
+      await markNotified(root, deps.apptDue.id, now.getTime()).catch((err) => warnOf(log)('appoint notify failed', err?.message ?? err))
     }
     // 便条里念到的那几条，同一个道理：递进去了才算「提过」。
     // 以前在取会话之前就记，屋子没接上、这次没开口，那几条也被当成念过，以后再也轮不到。
@@ -1836,7 +2609,7 @@ async function wake(ctx, root, model, config, decision, dk, log, deps = {}) {
       { day: model.day, stage: model.stage, source: 'timer' },
       root,
     ).catch(() => {})
-    log('wake failed', err?.message ?? err)
+    errorOf(log)('wake failed', err?.message ?? err)
     try { watcher.off?.() } catch { /* ignore */ }
   }
 }
@@ -1879,9 +2652,9 @@ async function askOfferInChat(ctx, root, { sessionId, offer, log = () => {} } = 
     const verdict = said === GRANT_YES ? 'approve' : said === GRANT_NO ? 'reject' : ''
     if (!verdict) return
     const w = await recordGrant(root, { offerId: offer.id, rule: offer.rule, verdict })
-    if (!w.ok) log('offer grant failed', w.error)
+    if (!w.ok) warnOf(log)('offer grant failed', w.error)
   } catch (err) {
-    log('offer ask failed', err?.message || err)
+    warnOf(log)('offer ask failed', err?.message || err)
   }
 }
 
@@ -1928,12 +2701,17 @@ export async function wakeNow(ctx, deps = {}) {
   }
   const { events } = await readEvents(root)
   const { config } = await loadConfig(root)
+  // model 用 fork 的缓存版（fork.31，账本缓存失效由 fork.26 管）；dk 用 1.0.1 上游的
+  // wakeDayKey：跨零点时段 00:00–结束 的落点属于前一天，与配额/状态同口径。
   const model = deriveSelfCached(events, { growthDays: config.growthDays })
-  const dk = dateKey()
+  const dk = wakeDayKey(config, new Date())
   const counts = { dateKey: dk, sent: 0, questions: 0, proactive: 0 }
   // 2026-11-05（用户 m02562）：「让她去刷 B 站」这个按钮砍掉了，
   // 手动叫醒一律走 plan()，和定时那条一样。
-  let decision = plan(model, config, counts, events, { squeeze: gapSqueeze(gapSinceLastWake(events)) })
+  // 便条同样要读（2026-11-14）：手动叫醒也得看见「这件事走到哪儿」，否则同一次醒来
+  // 走哪条路决定了她看不看得见自己的进展——那是两套世界。
+  const callNotes = await readNotes(root).catch(() => [])
+  let decision = plan(model, config, counts, events, { squeeze: gapSqueeze(gapSinceLastWake(events)), notes: callNotes })
   const log = deps.log ?? (() => {})
   // 2026-11-04（用户 m01466）：手动叫醒也要认最小间隔。
   //
@@ -1988,3 +2766,13 @@ export async function wakeNow(ctx, deps = {}) {
   }
   await wake(ctx, root, model, config, decision, dk, log, { ...deps, sessionId, manual: true })
   return { ok: true, template: decision.template?.id, sessionId }}
+
+export function shouldLogQuotaSkip(prev, dk, why) {
+  const next = `${String(dk ?? '')}|${String(why ?? '')}`
+  return next === prev ? '' : next
+}
+
+export function isQuotaSkip(why) {
+  return /^今日.{0,8}已满[(（]/.test(String(why ?? ''))
+}
+

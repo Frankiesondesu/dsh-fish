@@ -1,3 +1,4 @@
+import { registerSessionPressure } from './session-pressure.js'
 /**
  * observe.js —— 观测台（唯一的"看"，没有"改"）
  *
@@ -11,8 +12,12 @@
  */
 
 import { readEvents, rootDir, paths, readDaily, listDiary, readOwner, diaryDatesWritten } from './store.js'
-import { loadConfig, updateConfig, configFileInfo, dateKey, validateToolNames, sanitizeToolNames, biliOn } from './settings.js'
-import { deriveSelfCached, consistency, novelty, gateNeed } from './derive.js'
+import { loadConfig, updateConfig, configFileInfo, dateKey, validateToolNames, sanitizeToolNames, biliOn, windowProblem } from './settings.js'
+// 她自己的第三人称（1.0.1，issue #139）：只填固定文案里的 {S}，不碰动态原文。
+import { selfPronounOf, fillSelf, selfPronounFor } from './selfpronoun.js'
+// deriveSelfCached 是 fork 的缓存版（身份文档每轮现算太贵，fork.31）；deriveSelf
+// 是上游 1.0.1 起新代码路径在用的原始版，两套并存。
+import { deriveSelf, deriveSelfCached, consistency, novelty, gateNeed } from './derive.js'
 // 记忆体检（0.7.6，2026-10-30 用户 m00342）：只读诊断，不算分、不写盘。
 import { examine } from './health.js'
 // 记账行与「她的事」的分界（2026-11-02，用户 m00335）：只决定怎么数、怎么展示，不删行。
@@ -21,10 +26,12 @@ import { countEvents, isNoiseMeta } from './meta.js'
 // 依赖方向必须是 quality → derive + persona，不能反过来塞进 derive（会成环）。
 import { stability, stabilityBand } from './quality.js'
 import { firedLog, CATALOG } from './events.js'
-import { wakeNow, quietBrowse } from './scheduler.js'
+import { wakeNow, quietBrowse, reviewNow } from './scheduler.js'
 import { sayToHer } from './say.js'
 import { readInbox, markRead, writeInboxFile } from './inbox.js'
 import { listReports, buildReport } from './report.js'
+// 她留下的东西（1.0.4，2026-11-16）：只读列表 + 读回某一版（读了不留痕、不写事件）。
+import { listWorks, worksSummary, readWorkText, worksDir, WORK_LIST_MAX } from './works.js'
 import { itemsFromEvents, browseCountToday, parseBrowseLine } from './browse.js'
 import { seenOn } from './whatseen.js'
 import { readAway } from './away.js'
@@ -32,6 +39,7 @@ import { coverPath, fetchCover } from './cover.js'
 import { memoryCooldown } from './bili.js'
 import { avatarFile, avatarInfo, saveAvatar, removeAvatar } from './avatar.js'
 import fs from 'node:fs'
+import { spawn } from 'node:child_process'
 import { commentCountToday, replyCountToday, herComments, scanReplies } from './comment.js'
 import { repliedToOthers, mentionsToday } from './at.js'
 import { noteSpeakEnabled, speakOn } from './speak.js'
@@ -52,7 +60,7 @@ import { keepsakesOfTrip, pendingKeepsakes, readKeepsakes, recentKeepsakes, deci
 // 同名段在目标 agent 的 scoped ctx 上覆盖宿主那一段。
 import { possessInto, releasePossession, releaseNoteText } from './possess.js'
 // 请求事件（0.7.6，2026-10-30 m01274）：观测台「住所」页要能看到她问过什么、答过什么。
-import { askView, quotaOf, pendingAsks, settleAsk, ASK_KINDS } from './ask.js'
+import { askView, quotaOf, pendingAsks, settleAsk, markAskDone, ASK_KINDS } from './ask.js'
 // 梦（2026-10-30 m02837，本机实验 A 案）：只在 .dev 下存在这个页面。
 import { dreamView } from './dream.js'
 // 对话的名字在 `session/title` 事件里，header 里没有（2026-10-29 用户 m00761）。
@@ -62,19 +70,34 @@ import { applyHandover, hasOwnStart, IMPORT_TEMPLATE } from './import.js'
 import { answerCard } from './cardanswer.js'
 // 常见问题解答（2026-10-28 用户要求）：设置 → 反馈页的按钮点开，在新窗口里看全文。
 import { FAQ, FAQ_TITLE, renderFaqPage } from './faq.js'
+import { WIKI_TITLE, WIKI_INTRO, wikiData, renderWikiPage } from './wiki.js'
+// 说明的第三个出口：本机回环上的只读小站（2026-11-16 用户 m03816）。
+// 「点一下由浏览器打开」只有这条路能走通——详见 lib/wikiserve.js 文件头那三段。
+import { startWikiServer, closeWikiServer, wikiUrl } from './wikiserve.js'
+// 桥的投递口（1.0.6，2026-11-19 用户 m00805）：宿主内那两条路由被信任栅栏守着，
+// 外部桥拿不到那枚 cookie，所以另开一个只在本机回环上的口子。默认关（bridge.port = 0）。
+import { startBridgeServer, closeBridgeServer, bridgeUrl } from './bridgeserve.js'
 import { readHomeRecord, retireHomeSessions } from './retire.js'
 import { collectBackup, backupFileName, restoreBackup, bundleBytes, sizeText, RESTORE_MAX_BYTES } from './backup.js'
+// 自动备份（2026-11-14，用户 m00002）：定时把同样的包存进数据文件夹的 backups/。
+import { autoBackupStatus, autoBackupSizeText, runAutoBackup, runLatestBackup, readAutoBackup } from './autobackup.js'
+// 云端备份（2026-11-14，用户 m01090）：本地存完之后再往用户自己的云上送一份。
+import { cloudStatus, cloudSizeText, cloudDue, runCloudBackup, testTarget, readyTargets, isOurs as isRemoteName } from './cloudbackup.js'
+import { driver } from './clouddrive.js'
+import { normTarget, mergeTargetSecrets } from './cloudtargets.js'
+import { readPass, writePass, passFingerprint, isEncrypted, decryptBuffer } from './cloudcrypto.js'
 // 扫码登录（2026-11-01 用户定案）：二维码的生成与轮询都在宿主这儿做——
 // passport 那两条接口没有 CORS 头，页面里直接 fetch 会被浏览器挡死。
 // 同时这也是隐私边界：key 与换来的 cookie 只活在宿主内存里，页面拿不到原文。
 import { createQrLogin, QR_TTL_MS } from './biliqr.js'
-import { bootstrapHome, homeStatus, wakeIfBlank, talkSessionId } from './home.js'
+import { bootstrapHome, homeStatus, wakeIfBlank, talkSessionId, rotateTalkSession } from './home.js'
 import { selfDocStatus } from './selfdoc.js'
 import { personaBudget, BELIEF_SHOWN, shownCount, keepCount } from './persona.js'
+import { writeTurnExport } from './turnexport.js'
 // 立场清单（2026-10-25，用户设计「纵向·立场」）：四道门走完之后长出来的那张清单。
 import { buildStances, gatesDone, stanceSummary } from './stance.js'
 import { looksMojibake } from './guard.js'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 // 本地通路（fork 新增，2026-11-01）：给进程外的 IM 网关一把共享密钥。
@@ -172,6 +195,9 @@ async function appendIdMarks(root, prefix, ids) {
     }
     return { ok: true, lines: written, total: lines.length }
   } catch (err) {
+    // 2026-11-20（用户 m03134）：请神/出门那几趟的裁决标记写不进去，以前只在返回值里。
+    // 标记没写上的后果是「下次还显示待裁决」——用户看到重复卡片时会来问，得留一行。
+    logLine('warn', ['标记没写进事件流', prefix, `${written}/${lines.length}`, String(err?.message ?? err).slice(0, 120)], root)
     return { ok: false, lines: written, total: lines.length, why: String(err?.message ?? err).slice(0, 120) }
   }
 }
@@ -372,6 +398,15 @@ async function lazyCover(root, bvid) {
 export function registerObserve(ctx, deps = {}) {
   const root = deps.root ?? rootDir()
   const disposers = []
+
+  // 2026-11-20（用户 m02056，A+B 日志体检）：以前观测台里这些按钮背后的事
+  // （刷一趟、叫醒、备份、请神、重置、换房、递一句话）全都用 `console.log`
+  // 打一行，只进宿主 stdout，**不进 dsh-fish.log**。用户点了一下没反应，
+  // 拿日志来问的时候文件里一个字都没有。现在统一走日志文件。
+  // 保留 `[dsh-fish]` 前缀，和以前控制台里看到的样子一致。
+  const flog = (level = 'info') => (...a) => {
+    logLine(level, ['[dsh-fish]', ...a.map((x) => String(x))], root)
+  }
   // 数据目录被整个换过之后（重开一局、从备份恢复），让这个实例当场把占用声明重新写上。
   // 没有就什么都不做（单测、启动没认领到的实例）；写不成不影响那两条路本身的结果。
   const reclaimTenant = async () => {
@@ -381,6 +416,51 @@ export function registerObserve(ctx, deps = {}) {
   const awayFromBeat = (fn) => (typeof deps.tenancy?.quiet === 'function' ? deps.tenancy.quiet(fn) : fn())
   // 恢复接口一次收多少字节。deps.restoreLimit 只给单测用（不用真造一份 96MB 的包）。
   const restoreLimit = Number(deps.restoreLimit) > 0 ? Number(deps.restoreLimit) : RESTORE_MAX_BYTES
+
+  // 她这轮还没说完（手动换房要拦住：换房那一刻正在跑的回话会落在旧房间里）。
+  // 与 scheduler.js 的 turn/start、turn/end 同一对事件；15 分钟还没等到 turn/end
+  // 就当「宿主把事件丢了」，不再当忙——否则一次丢事件会把换房永久锁死。
+  const inflight = new Map()
+  const offInflight = ctx.on?.('session/event', (session, event) => {
+    const id = session?.header?.id ?? session?.id
+    if (!id) return
+    if (event?.type === 'turn/start') inflight.set(String(id), Date.now())
+    else if (event?.type === 'turn/end') inflight.delete(String(id))
+  })
+  if (typeof offInflight === 'function') disposers.push(offInflight)
+
+  // 恢复的三段（跑、重新认领、回执）由两条路共用：「从备份恢复」和「加密的那份直接恢复」。
+  // 各写一遍的话，回执里那几个数字（跳过多少、封存在哪）迟早会对不上。
+  const runRestore = async (bundle, skipBad) => {
+    const r = await awayFromBeat(() => restoreBackup(bundle, root, { skipBad }))
+    // 恢复把整个数据目录换了一份，占用声明不在里面（backup.js 不装也不放回）。
+    // 搬走以后才失败的那种也一样要重新写上，所以不看 r.ok。
+    await reclaimTenant()
+    return r
+  }
+  const replyRestore = (res, r) => {
+    if (!r.ok) {
+      // issue #65：先点名，再让人选跳不跳过。这时候旧档、新档都还没动。
+      if (r.needDecision) {
+        return send(res, 409, { ok: false, needDecision: true, error: r.why, badFiles: r.badFiles, badCount: r.badCount })
+      }
+      return send(res, 409, { ok: false, error: r.why })
+    }
+    return send(res, 200, {
+      ok: true,
+      restored: r.restored,
+      quarantined: r.quarantined,
+      // 导出时就没打进包的文件，恢复出来也不会有。照报成功会让人以为全回来了。
+      skipped: r.skipped,
+      // skipped 最多带前 200 条，回执报的条数用这个
+      skippedCount: r.skippedCount,
+      // 包里只记了个数、没写名字的（事件流顶到恢复上限附近时才有），已经算在 skippedCount 里
+      skippedUnlisted: r.skippedUnlisted,
+      // 人选的「跳过碎字文件」：这些没写回去，其余照常（issue #65）
+      skippedBad: r.skippedBad,
+      note: fillSelf('重启 DSH 之后{S}才是这份档的样子。', selfPronounFor(root)),
+    })
+  }
 
   // 自带升级通道（2026-10-29）：状态机只活在内存里，应用一重启就作废。
   // 留着上次下好的包反而危险——之后可能被当成"当前版本"装上去。
@@ -393,23 +473,66 @@ export function registerObserve(ctx, deps = {}) {
 
   // 扫码登录的那台小机器（2026-11-01）。待确认的 cookie 只躺在这里的内存里，
   // 进程一结束就没了；deps.qrLogin 是留给单测的注入口。
-  const qrLogin = deps.qrLogin ?? createQrLogin({ log: (m) => console.log('[dsh-fish]', m) })
+  const qrLogin = deps.qrLogin ?? createQrLogin({ log: flog('info') })
+
+  // 在系统文件管理器里打开一个目录（2026-11-17，用户要能直接看见她做的东西在哪）。
+  // deps.openFolder 是留给单测的注入口——测试环境里真去调 explorer 会弹出窗口。
+  const openFolder = deps.openFolder ?? openFolderInSystem
 
   // ---- 信任栅栏：失败即拒绝 ----
+  //
+  // 宿主 `connection.requestRejection(req)` 返回的是**数字**（403 不认这个地址 / 401 没认证），
+  // 不是一个带 status、message 的对象（app.asar 里 dsh-client-connection 的 admit()：
+  // `return { rejection: 403 }` / `{ rejection: 401 }`）。1.0.6 之前这里当对象取 `.status`，
+  // 于是 401 被压成 403、正文永远是英文的 'forbidden' ——桥那头看到的只有一句
+  // 「被禁」，分不清「地址不认」和「缺一枚 cookie」，也就没法自己补上登录态。
+  // 现在数字照原样回；对象形状（万一下一版宿主改回对象）也照样认。
+  // 2026-11-19 用户 m00805（QQ 桥接接入时踩到）。
+  function rejectionCode(rejection) {
+    if (typeof rejection === 'number') return rejection
+    const n = Number(rejection?.status)
+    return Number.isFinite(n) && n >= 400 && n <= 599 ? n : 403
+  }
+  function rejectionMessage(rejection) {
+    if (typeof rejection === 'number') {
+      // 这两句是给人看的：桥的维护者照着它就能判断下一步做什么。
+      return rejection === 401
+        ? 'unauthenticated（这条路由要 App 的登录 cookie，外部进程请用插件自带的本机投递口）'
+        : 'forbidden（这个 Host 不认）'
+    }
+    const s = String(rejection?.message ?? '').trim()
+    return s || 'forbidden'
+  }
   function guarded(handler) {
     return async (req, res) => {
       const conn = safeGet(ctx, 'connection')
       if (!conn) return send(res, 503, { error: 'connection service unavailable' })
       try {
         const rejection = conn.requestRejection?.(req)
-        if (rejection) return send(res, rejection.status ?? 403, { error: rejection.message ?? 'forbidden' })
-      } catch {
+        if (rejection) return send(res, rejectionCode(rejection), { error: rejectionMessage(rejection) })
+      } catch (err) {
+        // 2026-11-20：信任校验自己抛了，这条请求被挡回。
+        // 以前只在响应体里说一句「trust check failed」，日志里查不到是谁被挡、为什么。
+        logLine('warn', [
+          '信任校验抛错，这次请求没进处理',
+          `${req?.method ?? ''} ${req?.url ?? ''}`.trim(),
+          String(err?.message ?? err).slice(0, 160),
+        ], root)
         return send(res, 503, { error: 'trust check failed' })
       }
       try {
         await handler(req, res)
       } catch (err) {
-        send(res, err?.statusCode ?? 500, { error: String(err?.message ?? err) })
+        // 这是整套观测台路由的兜底。4xx 是请求本身不对（如 413 太大），记 warn；
+        // 5xx 是处理里真炸了，记 error——以前这里一条日志都不写，设置页白屏时无从下手。
+        const code = err?.statusCode ?? 500
+        logLine(code >= 500 ? 'error' : 'warn', [
+          '处理这条请求时抛错',
+          `${req?.method ?? ''} ${req?.url ?? ''}`.trim(),
+          `-> ${code}`,
+          String(err?.message ?? err).slice(0, 200),
+        ], root)
+        send(res, code, { error: String(err?.message ?? err) })
       }
     }
   }
@@ -539,13 +662,102 @@ export function registerObserve(ctx, deps = {}) {
     // 的处境明确指向 B 站首页。
     let focus = ''
     try { focus = new URL(String(req.url ?? '/'), 'http://localhost').searchParams.get('focus') ?? '' } catch { /* 解析失败就当没传 */ }
-    const r = await wakeNow(ctx, { root, focus, log: (...a) => console.log('[dsh-fish]', ...a) })
+    const r = await wakeNow(ctx, { root, focus, log: flog('info') })
     // 失败时补一个 error 字段：前端 jpost 只认得 error，不然界面只会显示「HTTP 409」，
     // 而真正的原因（「今天已经叫过三次了」这类）就在 r.why 里。
     send(res, r.ok ? 200 : 409, r.ok ? r : { ...r, error: r.why || '这次没叫醒' })
   }
 
+  // 会话压力分析（1.0.4 上游，PR #146）：只读观测，挂在自己的路由上，不影响本地通路。
+  const pressure = registerSessionPressure(ctx, root)
+  disposers.push(pressure.dispose)
+
+  // ---- 桥接投递的两条路（2026-11-19，用户 m00805）----
+  //
+  // 这两个函数**同时**挂在两处：
+  //   · 宿主内的 prefix 路由（/dsh-fish/say、/dsh-fish/whoami），套 guarded()；
+  //   · 插件自己的回环投递口（lib/bridgeserve.js），不套——那是给外部桥用的，
+  //     它没有、也拿不到栅栏要的那枚 cookie。
+  // 所以业务逻辑只能有一份：写成独立的 handler，两处都引它。抄两份迟早会分叉
+  // （这条在项目里出过好几次，见 /config 白名单那次事故）。
+  const sayHandler = async (req, res) => {
+    if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+    // 带图的请求会大很多（base64 膨胀 4/3），单独给一个更高的上限
+    const raw = await readBody(req, 12_000_000)
+    let body = {}
+    try { body = JSON.parse(raw || '{}') } catch { return send(res, 400, { error: 'body 不是 JSON' }) }
+    const text = String(body.text ?? '').trim()
+
+    // 图：落盘成文件，然后只把**路径**递给她（她用 read_image 读）
+    // 不走 content block / attachment 体系——那是给附件上传用的，插件侧没有稳定入口；
+    // 而 read_image 这条路已实测可用（2026-10-23：她读出一张写着 7 的图并答「七」）。
+    let imagePath = ''
+    if (body.image) {
+      const dec = decodeBase64Image(body.image)
+      if (!dec.ok) return send(res, 400, { error: dec.why })
+      const saved = await saveImage(root, dec.buf, { prefix: 'him' })
+      if (!saved.ok) return send(res, 400, { error: saved.why })
+      imagePath = saved.path
+    }
+
+    if (!text && !imagePath) return send(res, 400, { error: 'text 不能为空' })
+    const r = await sayToHer(ctx, text, {
+      root,
+      imagePath,
+      // scene / channel / speaker / room / title / guest 原样往下传：
+      // 归一与兜底都在 say.js 里做，这里不再判一遍（两处判据迟早会分叉）。
+      scene: body.scene,
+      channel: body.channel,
+      speaker: body.speaker,
+      room: body.room,
+      title: body.title,
+      guest: body.guest,
+      owner: body.owner,
+      log: flog('info'),
+    })
+    // 一律 200：请求本身是合法的，被拦下是**规则的结果**，不是接口出错。
+    // 用 503 会让观测台的 jpost 抛异常，把「这句我没递给她」变成一句技术错误。
+    send(res, 200, r)
+  }
+
+  const whoamiHandler = async (req, res) => {
+    if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
+    const h = await homeStatus(root)
+    const tenant = deps.tenancy?.tenant ?? { ok: true }
+    send(res, 200, {
+      // 有这四个字段，桥就能判断"是不是同一个家"：root 是身份，sessionId 是房间。
+      ok: true,
+      plugin: 'dsh-fish',
+      version: deps.version ?? '',
+      root,
+      // 家建好没有。没建好也能投递（say 会自己去建），所以这不是"能不能用"的意思。
+      home: Boolean(h.sessionId),
+      // 她住的那条会话。/say 不带 channel 时，话就落在这儿。
+      sessionId: h.sessionId ?? '',
+      // 这个数据目录现在归不归本进程写。false = 别处也开着一份，写进去会混。
+      writable: tenant.ok !== false,
+      // 这个进程的投递口开在哪儿（空串 = 没开）。桥照着它就够，不用自己拼端口。
+      bridge: bridgeUrl(),
+    })
+  }
+
   const routes = [
+    ['/session-pressure', async (req, res) => {
+      if (req.method === 'POST') {
+        let body
+        try { body = JSON.parse(await readBody(req)) } catch { return send(res, 400, { ok: false }) }
+        const ok = await pressure.select(body?.id, body?.selected)
+        return send(res, ok ? 200 : 400, { ok })
+      }
+      if (req.method !== 'GET') return send(res, 405, { ok: false })
+      const options = new URL(req.url, 'http://x').searchParams
+      if (options.has('trend')) {
+        const result = await pressure.trend(options.get('trend'), options.get('diagnostics') === '1')
+        return send(res, result ? 200 : 404, result ?? { ok: false })
+      }
+      if (options.get('wait') === '1') await pressure.waitForIdle()
+      return send(res, 200, await pressure.view(options.get('composite') === '1', options.get('session') || null, options.get('light') === '1'))
+    }],
     ['/status', async (req, res) => {
       // 旁观者视角：全部由宿主写下的 meta + 配置 + 时钟算出，她不参与
       const { events } = await readEvents(root)
@@ -656,7 +868,7 @@ export function registerObserve(ctx, deps = {}) {
           return { id: p.id, rule: p.grant?.rule, title: r?.title ?? '', text: p.text ?? '', day: p.day ?? null }
         })(),
         grants: activeGrants(events, Date.now()),
-        config: { window: config.window, daily: config.daily, diary: { enabled: config.diary.enabled, visible: config.diary.visible }, absenceAfterDays: config.absenceAfterDays, proactive: config.proactive },
+        config: { window: config.window, daily: config.daily, diary: { enabled: config.diary.enabled, visible: config.diary.visible }, absenceAfterDays: config.absenceAfterDays, proactive: config.proactive, self: { pronoun: selfPronounOf(config) } },
         meta: { root, skippedLines: skipped, configFresh: fresh, configBroken: broken, dateKey: dateKey(), version: normalizeVersion(deps.version) || String(deps.version ?? '') },
         // 这个家是谁的（2026-10-28 m01319）：两个工作区指向同一个 root 时，
         // 设置页要能直接看见「已有一个实例占着」，而不是等她写丢了才发现。
@@ -754,7 +966,7 @@ export function registerObserve(ctx, deps = {}) {
 
     ['/diary', async (req, res) => {
       const { config } = await loadConfig(root)
-      if (!config.diary.enabled) return send(res, 200, { enabled: false, visible: false, items: [], note: '她没在写日记' })
+      if (!config.diary.enabled) return send(res, 200, { enabled: false, visible: false, items: [], note: fillSelf('{S}没在写日记', selfPronounOf(config)) })
       const dates = await listDiary(root)
       if (!config.diary.visible) {
         // 不可见时不返回任何正文，只给日期目录——她自己知道写了什么，玩家不知道
@@ -770,6 +982,75 @@ export function registerObserve(ctx, deps = {}) {
       const items = []
       for (const d of dates.slice(0, 1)) items.push({ date: d, text: await readDaily('diaryDir', d, root) })
       send(res, 200, { enabled: true, visible: true, dates, items })
+    }],
+
+    // 她留下的东西（1.0.4，2026-11-16）。两条路：
+    //   GET  /works              列表 + 概况（第一件 / 最近一件）
+    //   POST /works {id,version} 读某一版正文
+    // 「看」这件事刻意不留痕：账里不记、她没有已读回执、桌上不会因此摆出「他看过了」。
+    // 看见了就会有回应，回应就成了交差——留下的东西不该变成交出去的东西。
+    ['/works', async (req, res) => {
+      if (!req.method || req.method === 'GET') {
+        const url = new URL(req.url, 'http://x')
+        const want = Number(url.searchParams.get('limit') ?? 0)
+        const limit = Number.isSafeInteger(want) && want > 0 ? Math.min(want, WORK_LIST_MAX) : WORK_LIST_MAX
+        const [items, summary] = await Promise.all([listWorks(root, { limit }), worksSummary(root)])
+        // dir 一起给：界面上写一行路径、配一颗「打开文件夹」，
+        // 用户才知道她做的东西到底落在哪儿（2026-11-17 用户提的；路径本身选得中，不再单配复制按钮）。
+        return send(res, 200, { items, summary, dir: worksDir(root) })
+      }
+      if (req.method === 'POST') {
+        let body = {}
+        try { body = JSON.parse((await readBody(req, 20_000)) || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+        const id = typeof body.id === 'string' ? body.id : ''
+        const title = typeof body.title === 'string' ? body.title : ''
+        const version = Number(body.version) || 0
+        const got = await readWorkText(root, { id, title, version })
+        if (!got.ok) return send(res, 404, { error: got.note || '翻不到这件东西' })
+        return send(res, 200, { ok: true, id: got.id, title: got.title, state: got.state, version: got.version, versions: got.versions, kind: got.kind || 'text', file: got.file || '', text: got.text })
+      }
+      return send(res, 405, { error: '只认 GET 与 POST' })
+    }],
+
+    // 在系统文件管理器里打开「她的东西」（2026-11-17，用户要能直接看到作品在哪）。
+    // 只认 POST，而且目录由服务端算：客户端传不了任何路径，所以没有穿越这一说。
+    // 文件夹还没建出来（她一件都没留）时退回到数据根目录——那里至少能找到 works.json。
+    ['/works-open', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: '只认 POST' })
+      const made = worksDir(root)
+      let dir = made
+      try {
+        if (!fs.statSync(made).isDirectory()) dir = paths(root).root
+      } catch { dir = paths(root).root }
+      if (!(await openFolder(dir))) return send(res, 200, { ok: false, error: '这个环境打不开文件夹，路径就在界面上，手动复制一下就行。' })
+      return send(res, 200, { ok: true, dir })
+    }],
+
+    // 作品里的图 / 声音 / 影像（1.0.5，2026-11-16）。只读，只认 works/ 目录下的文件。
+    // 路径由台账给（相对 root）：这里再挡一次穿越，不是 works/ 下面的就不给。
+    ['/work-file', async (req, res) => {
+      if (req.method && req.method !== 'GET') return send(res, 405, { error: '只认 GET' })
+      const url = new URL(req.url, 'http://x')
+      const want = String(url.searchParams.get('p') || '')
+      const base = resolve(worksDir(root))
+      const file = resolve(root, want)
+      if (!want || !(file === base || file.startsWith(base + sep))) return send(res, 404, { error: '没有这个文件' })
+      let buf
+      try { buf = fs.readFileSync(file) } catch { return send(res, 404, { error: '没有这个文件' }) }
+      const ext = String(file.split('.').pop() || '').toLowerCase()
+      const CT = {
+        png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+        avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml',
+        mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', flac: 'audio/flac',
+        mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+        txt: 'text/plain; charset=utf-8', md: 'text/plain; charset=utf-8',
+      }
+      res.writeHead(200, {
+        'content-type': CT[ext] || 'application/octet-stream',
+        'content-length': buf.length,
+        'cache-control': 'private, max-age=86400',
+      })
+      res.end(buf)
     }],
 
     ['/config', async (req, res) => {
@@ -798,11 +1079,15 @@ export function registerObserve(ctx, deps = {}) {
         // persona 不在这里：它是导入动作的副产物（见 lib/import.js），
         // 不给「从设置页直接改」的入口——否则就等于给了一个「关掉那两条禁令」的开关。
         // proactive 是 2026-10-30 加的（本机实验，.dev 专属）：她主动开口的频率与概率。
-        // 2026-11-06：加 world（her_world 查天气的坐标）；2026-11-07 补 recall/rules/outing。
+        // fork：加 world（her_world 查天气的坐标）；2026-11-07 补 recall/rules/outing。
         // 缺了它们客户端整表提交会被 400 挡回来（viewer 的防漂移测试抓的）。
-        // owner 是 2026-11-12 加的（issue #127）：主人的代词（他/她/TA），只从 config.json
-        // 或 /config 接口写，设置页没有这一项（不给人格旋钮）。at 是 2026-11-11 的 @ 开关。
-        const allowed = ['growthDays', 'wakesPerDay', 'window', 'daily', 'diary', 'absenceAfterDays', 'avoid', 'browse', 'bili', 'video', 'comment', 'at', 'notify', 'chat', 'rooms', 'memory', 'tools', 'observe', 'ui', 'proactive', 'drive', 'interest', 'dream', 'owner', 'world', 'recall', 'rules', 'outing', 'ask']
+        // owner 是 2026-11-12 加的（issue #127）：主人的代词（他/她/TA）。它不是「她本人的
+        // 性格」——它改的是给她的文本里怎么称呼主人，默认「他」时一个字都不动；设置页
+        // 没有这一项（不给人格旋钮）。at 是 2026-11-11 的 @ 开关。
+        // self / backup / cloud 是 1.0.1 上游加的；bridge 是 1.0.7 上游加的（桥接投递口）。
+        // backup 不挤进 client 的 buildConfig() 整表，而是数据页单独 patch 提交——
+        // 但**仍然必须登记在这里**，否则那几个设置项会收到「这一版还不支持保存」。
+        const allowed = ['growthDays', 'wakesPerDay', 'window', 'daily', 'diary', 'absenceAfterDays', 'avoid', 'browse', 'bili', 'video', 'comment', 'at', 'notify', 'chat', 'rooms', 'memory', 'tools', 'observe', 'ui', 'proactive', 'drive', 'interest', 'dream', 'owner', 'self', 'backup', 'cloud', 'world', 'recall', 'rules', 'outing', 'ask', 'tts', 'device', 'bridge', 'cue']
         const bad = Object.keys(patch).filter((k) => !allowed.includes(k))
         // 这句话会原样冒到界面上，所以写成人话（界面会把它放在「技术信息」那一行）：
         // 原来那句「不允许修改：bili」既不说人话，也让人以为自己填错了。
@@ -816,6 +1101,19 @@ export function registerObserve(ctx, deps = {}) {
             `提交的键 ${Object.keys(patch).join('、')}`,
           ], root)
           return send(res, 400, { error: `这一版还不支持保存：${bad.join('、')}` })
+        }
+        // 时间段的错在服务端也拦一道：客户端已经拦了，但 /config 是本地接口，
+        // 直连或旧页面仍可能把起止相同的值写进来。normalizeConfig 会把它静默
+        // 回退成默认值，用户以为存上了——所以这里直接 400，不留“看起来成功”的假象。
+        const ranges = [
+          [fillSelf('{S}醒着的时间段', selfPronounFor(root)), patch.window],
+          ['上网时段', patch.browse?.window],
+          ['评论时段', patch.comment?.window],
+        ]
+        for (const [label, w] of ranges) {
+          if (w === undefined || w === null) continue
+          const problem = windowProblem(w)
+          if (problem) return send(res, 400, { error: `${label}：${problem}` })
         }
         // 白名单必须真的存在（2026-10-24）：宿主 restrict 遇到不认识的名字会抛错，
         // 整条收窄当场失效、她退回全量工具面。所以坏名字绝不能写进 config。
@@ -903,7 +1201,37 @@ export function registerObserve(ctx, deps = {}) {
             `by=${Object.keys(patch).join(',')}`,
           ], root)
         }
-        return send(res, 200, { ok: true, config: next, droppedTools, toolsLive })
+        // 桥接投递口也当场换（2026-11-19 复查补的）。以前只在启动时读一次 port，
+        // 用户在设置页把端口填上、存了，却要重启 DSH 才认——而界面不会说这一句，
+        // 于是就变成「我明明开了，桥还是连不上」。跟 tools.allow 一样：存完就用。
+        const beforePort = Number(before?.config?.bridge?.port) || 0
+        const nextPort = Number(next?.bridge?.port) || 0
+        if (beforePort !== nextPort) {
+          try {
+            syncBridgePort(nextPort, '设置页')
+          } catch (err) {
+            logLine('warn', ['桥接投递口热更新没成：', String(err?.message ?? err).slice(0, 200)], root)
+          }
+        }
+        // 配置生效快照（2026-11-20，用户 m02056，A+B 日志体检）：
+        // 以前日志里搜 allowComment / perDay / enabled 全是 0 条——「我明明开了」
+        // 这类争论只能靠猜。存一次就落一行关键的生效值，事后能对上是哪一次改的。
+        try {
+          const c = next ?? {}
+          const on = (v) => (v === true ? 'on' : 'off')
+          logLine('info', [
+            'config',
+            `by=${Object.keys(patch).join(',')}`,
+            `bili=${on(c.bili?.enabled)}`,
+            `comment=${on(c.comment?.enabled)}`,
+            `perDay=${Number(c.comment?.perDay) || 0}`,
+            `reply=${on(c.comment?.replyToReplies)}`,
+            `browse=${on(c.browse?.enabled)}`,
+            `proactive=${on(c.proactive?.enabled)}`,
+            `bridge=${Number(c.bridge?.port) || 0}`,
+          ], root)
+        } catch { /* 快照失败不影响保存 */ }
+        return send(res, 200, { ok: true, config: next, droppedTools, toolsLive, bridge: bridgeUrl() })
       }
       send(res, 405, { error: 'method not allowed' })
     }],
@@ -1017,6 +1345,9 @@ export function registerObserve(ctx, deps = {}) {
             const owner = await saveAccount(me, root)
             return send(res, 200, { ok: true, note: `登上了：${me.uname}（uid ${me.mid}）`, mid: String(me.mid), name: String(me.uname), account: owner.account, canWrite: Boolean(me.canWrite) })
           } catch (err) {
+            // 2026-11-20：设置页「测一下这份 cookie」连不上 B 站。以前只回一句「连不上」，
+            // 是网络挂了、cookie 过期还是接口改了，日志里分不出来。
+            logLine('warn', ['登录态：拿这份 cookie 连不上 B 站', String(err?.message ?? err).slice(0, 160)], root)
             return send(res, 200, { ok: false, note: `连不上：${String(err?.message ?? err).slice(0, 60)}` })
           }
         }
@@ -1061,6 +1392,9 @@ export function registerObserve(ctx, deps = {}) {
         }
         return send(res, 200, { ok: true, state: 'ok', name: String(me.uname ?? ''), mid: String(me.mid ?? ''), canWrite: Boolean(me.canWrite) })
       } catch (err) {
+        // 2026-11-20：设置页/状态卡查登录态时没连上。过期与「连不上」是两回事，
+        // 前者不回日志（正常会过期），后者要留一条，排查网络或接口变更时看得到。
+        logLine('warn', ['登录态：查状态时没连上 B 站', String(err?.message ?? err).slice(0, 160)], root)
         return send(res, 200, { ok: false, state: 'error', note: `没连上 B 站：${String(err?.message ?? err).slice(0, 60)}` })
       }
     }],
@@ -1105,6 +1439,15 @@ export function registerObserve(ctx, deps = {}) {
       send(res, 404, { error: 'no such route' })
     }],
 
+    ['/browse-review', async (req, res) => {
+      // POST = 「现在去刷一次视频」（2026-11-17，用户 m00796）。
+      // 和 /browse 的区别：/browse 只出门取数、不叫她；这一条会真的开一个单独回合，
+      // 把还没摆过的视频标题摆给她挑。手动不受积压阈值限制，但摆过的照样记 digest。
+      if (req.method !== 'POST') return send(res, 405, { error: 'POST only' })
+      const r = await reviewNow(ctx, { root, log: (k, m) => logLine('info', [k, String(m ?? '')], root) })
+      return send(res, r.ok ? 200 : 409, r)
+    }],
+
     ['/browse', async (req, res) => {
       // POST = 「现在就去逛一趟」（2026-11-07，用户 m00365）。设置页那个按钮用它。
       // 和 /wake?focus=browse 的区别：**不叫醒、不投递任何消息**——她不会因为这次点击醒来，
@@ -1115,7 +1458,7 @@ export function registerObserve(ctx, deps = {}) {
         const { config } = await loadConfig(root)
         const dk = dateKey()
         const model = deriveSelfCached(events, { growthDays: config?.growthDays })
-        const r = await quietBrowse(root, model, config, dk, { events, force: true }, (k, m) => console.log('[dsh-fish]', k, m ?? ''))
+        const r = await quietBrowse(root, model, config, dk, { events, force: true }, (k, m) => logLine('info', [k, String(m ?? '')], root))
         const picks = r.picks ?? []
         return send(res, r.ok ? 200 : 409, {
           ok: r.ok,
@@ -1212,6 +1555,15 @@ export function registerObserve(ctx, deps = {}) {
       send(res, 200, r)
     }],
 
+    // 「把这一轮她读到的身份文档导出成一份文件」（2026-11-13，用户 m04163）。
+    // 只读旁路：读账本 → 写 out/turn-<时间戳>.md，不改事件流、不进她的提示词。
+    // 为什么要它：身份文档有字数上限，超了是**整段不塞**（不是截断），界面上看不出
+    // 「她为什么没提到那件事」——把这一轮的账摊在文件里，才能对着原文看。
+    ['/turn/export', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: '只能 POST' })
+      const out = await writeTurnExport(root)
+      send(res, out.ok ? 200 : 500, out)
+    }],
     // 「有没有新版」（2026-10-25 用户要求）。
     // 只在设置页点「检查更新」时走一次，插件运行期**从不**自动查——
     // 她不需要知道自己是几号版本，那是装她的人的事。
@@ -1235,6 +1587,9 @@ export function registerObserve(ctx, deps = {}) {
         try {
           r = await checkUpdate({ current, timeoutMs: ms })
         } catch (err) {
+          // checkUpdate 自己永不抛（连不上是常态，它自己吞）。真抛了就是 bug，
+          // 界面只会显示「检查更新失败」，日志里得留个位置。
+          logLine('error', ['检查更新：自己抛了（本该永不抛）', String(err?.message ?? err).slice(0, 200)], root)
           r = { ok: false, current, error: String(err?.message ?? err) }
         }
         // GitHub 地址一并下发，客户端不需要自己拼（仓库改名只改 update.js 一处）。
@@ -1344,12 +1699,12 @@ export function registerObserve(ctx, deps = {}) {
       } catch { send(res, 404, { error: 'no avatar' }) }
     }],
 
-    // 静态图（2026-10-25 两张原理图；2026-10-28 加反馈页的交流群二维码）。
+    // 静态图（2026-10-25 两张原理图；2026-11-14 加第三张主动性图；2026-10-28 加反馈页的交流群二维码）。
     // 只放白名单文件名，不做通用文件服务——这是插件自己的说明书，不是文件浏览器。
     // 用来源：`GET /dsh-fish/media/principle-loop.svg`、`/dsh-fish/media/principle-memory.svg`、
-    // `/dsh-fish/media/feedback-qr.jpg`。
+    // `/dsh-fish/media/principle-drive.svg`、`/dsh-fish/media/feedback-qr.jpg`。
     ['/media', async (req, res) => {
-      const m = String(req.url ?? '').match(/^\/dsh-fish\/media\/((?:principle-[a-z]+\.svg)|(?:feedback-qr\.jpg))$/)
+      const m = String(req.url ?? '').match(/^\/dsh-fish\/media\/((?:principle-[a-z]+\.svg)|(?:feedback-qr\.jpg))(?:\?[^#]*)?$/)
       if (!m) { send(res, 404, { error: 'no file' }); return }
       try {
         const file = fileURLToPath(new URL(`../media/${m[1]}`, import.meta.url))
@@ -1393,6 +1748,7 @@ export function registerObserve(ctx, deps = {}) {
       const diary = await readDaily('diaryDir', want, root).catch(() => null)
       const md = buildReport({
         dateKey: want,
+        selfPronoun: selfPronounOf(config),
         // 和落盘的报告同一份口径（看过画面 / 翻到过 / 递了没看）
         seen: seenOn(events, want),
         events,
@@ -1443,68 +1799,13 @@ export function registerObserve(ctx, deps = {}) {
     //           不传 = 老行为（群里的话一律当外客，一个字不进记忆）。
     // 桥只要 POST 到这里，**不需要自己建 DSH 会话、也不需要碰 instance.json**——
     // 「同时养两条鱼」「两个实例抢一个家」这两个问题就是从这里消失的。
-    ['/say', async (req, res) => {
-      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
-      // 带图的请求会大很多（base64 膨胀 4/3），单独给一个更高的上限
-      const raw = await readBody(req, 12_000_000)
-      let body = {}
-      try { body = JSON.parse(raw || '{}') } catch { return send(res, 400, { error: 'body 不是 JSON' }) }
-      const text = String(body.text ?? '').trim()
-
-      // 图：落盘成文件，然后只把**路径**递给她（她用 read_image 读）
-      // 不走 content block / attachment 体系——那是给附件上传用的，插件侧没有稳定入口；
-      // 而 read_image 这条路已实测可用（2026-10-23：她读出一张写着 7 的图并答「七」）。
-      let imagePath = ''
-      if (body.image) {
-        const dec = decodeBase64Image(body.image)
-        if (!dec.ok) return send(res, 400, { error: dec.why })
-        const saved = await saveImage(root, dec.buf, { prefix: 'him' })
-        if (!saved.ok) return send(res, 400, { error: saved.why })
-        imagePath = saved.path
-      }
-
-      if (!text && !imagePath) return send(res, 400, { error: 'text 不能为空' })
-      const r = await sayToHer(ctx, text, {
-        root,
-        imagePath,
-        // scene / channel / speaker / room / title / guest 原样往下传：
-        // 归一与兜底都在 say.js 里做，这里不再判一遍（两处判据迟早会分叉）。
-        scene: body.scene,
-        channel: body.channel,
-        speaker: body.speaker,
-        room: body.room,
-        title: body.title,
-        guest: body.guest,
-        owner: body.owner,
-        log: (...a) => console.log('[dsh-fish]', ...a),
-      })
-      // 一律 200：请求本身是合法的，被拦下是**规则的结果**，不是接口出错。
-      // 用 503 会让观测台的 jpost 抛异常，把「这句我没递给她」变成一句技术错误。
-      send(res, 200, r)
-    }],
+    ['/say', sayHandler],
 
     // ---- 桥启动前的探问（2026-11-03）----
     // 为什么要有：桥以前只能靠"自己起一个 DSH 实例"来接入，于是两个进程抢一个数据目录，
     // 被 instance.json 判成只读房客。有这条路之后，桥先问一句「家里有没有人在」：
     // 在就直接走 HTTP 投递，不在再考虑别的。**这里只回答事实，不教桥怎么做。**
-    ['/whoami', async (req, res) => {
-      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
-      const h = await homeStatus(root)
-      const tenant = deps.tenancy?.tenant ?? { ok: true }
-      send(res, 200, {
-        // 有这四个字段，桥就能判断"是不是同一个家"：root 是身份，sessionId 是房间。
-        ok: true,
-        plugin: 'dsh-fish',
-        version: deps.version ?? '',
-        root,
-        // 家建好没有。没建好也能投递（say 会自己去建），所以这不是"能不能用"的意思。
-        home: Boolean(h.sessionId),
-        // 她住的那条会话。/say 不带 channel 时，话就落在这儿。
-        sessionId: h.sessionId ?? '',
-        // 这个数据目录现在归不归本进程写。false = 别处也开着一份，写进去会混。
-        writable: tenant.ok !== false,
-      })
-    }],
+    ['/whoami', whoamiHandler],
 
     // ---- P3-2：信箱 ----
     ['/inbox', async (req, res) => {
@@ -1573,7 +1874,7 @@ export function registerObserve(ctx, deps = {}) {
       const model = deriveSelfCached(events, { growthDays: config.growthDays })
       const doc = await selfDocStatus(root)
       const h = await homeStatus(root)
-      const budget = Number(config?.memory?.docBudget ?? 2400)
+      const budget = Number(config?.memory?.docBudget ?? 2800)
       // 用「字」而不是「字节」算用量：中文一个字三字节，按字节算会永远显示撑满。
       // 摆几条判断由配置决定（1–8），身份文档和这里的数字必须同源
       const shownCap = shownCount(config?.memory?.beliefsShown ?? BELIEF_SHOWN)
@@ -1788,6 +2089,14 @@ export function registerObserve(ctx, deps = {}) {
       // 自检要按「真宿主」跑：不传 config 与 host 的话，导出里会假报
       // 「宿主接口缺失」「没有时段配置」——那会让看日志的人按错误线索排查。
       const { config } = await loadConfig(root).catch(() => ({ config: null }))
+      // 导出包里的自检也真跑一次联网（2026-11-20，用户 m02056，A+B 日志体检）：
+      // 以前这里写死 `net: false`，于是每份导出里那条「连着 B 站」永远是
+      // 「跳过（没要求联网检查）」——排查「她发不出去」时最该验的一项，
+      // 恰恰从来没验过。想不碰 B 站就自己加 `?net=0`。
+      const net = url.searchParams.get('net') !== '0'
+      const netClient = net
+        ? createClient({ cookie: (await readOwner(root).catch(() => null))?.cookie || '', log: () => {} })
+        : null
       let checks = null
       try {
         checks = await runChecks({
@@ -1799,7 +2108,8 @@ export function registerObserve(ctx, deps = {}) {
             connection: ctx.get?.('connection') ?? ctx.connection,
           },
           tools: ctx.get?.('tools') ?? ctx.tools,
-          net: false,
+          client: netClient,
+          net,
           now: new Date(),
           preset: config?.tools?.preset ?? '',
           sessionPreset: (await homeStatus(root))?.preset ?? '',
@@ -1807,6 +2117,9 @@ export function registerObserve(ctx, deps = {}) {
           restrictEnabled: config?.tools?.restrict !== false,
         })
       } catch (err) {
+        // 2026-11-20：导出诊断包时自检自己跑不动。导出包会写「自检跑不动」，
+        // 但设置页里只看到一句 summary——根因（哪个探测抛的）以前完全没落盘。
+        logLine('warn', ['自检：跑不动', String(err?.message ?? err).slice(0, 240)], root)
         checks = { summary: `自检跑不动：${String(err?.message ?? err)}`, items: [] }
       }
       // 「她看不见画面」有一半原因在模型本身：模型不吃图，采到帧也白搭。
@@ -1816,7 +2129,23 @@ export function registerObserve(ctx, deps = {}) {
         const h = await homeStatus(root)
         model = await resolveHerModel(ctx, h?.sessionId)
       } catch (err) {
+        // 2026-11-20：探不到「她那条会话用的是哪个模型」。这直接决定她看不看得见画面，
+        // 导出包里那句「读不到：…」要能在运行日志里找到对应的原因。
+        logLine('warn', ['自检：读不到她的模型', String(err?.message ?? err).slice(0, 240)], root)
         model = { provider: '', model: '', imageInput: null, why: `读不到：${String(err?.message ?? err)}` }
+      }
+      // 2026-11-20（用户 m03134 第 12 轮）：以前只有「跑不动」才进日志——跑通了但几项红，
+      // 导出包看得见、运行日志里一个字都没有，用户问「自检说哪几项不对」时对不上。
+      // 这里记一行摘要：全绿 info，有红项 warn 并把 id / 原因带上。
+      if (checks && Array.isArray(checks.items)) {
+        const red = checks.items.filter((x) => !x.ok)
+        const totals = `${checks.items.length - red.length}/${checks.items.length} 项通过`
+        if (!red.length) {
+          logLine('info', ['自检：', totals, '（全部正常）'], root)
+        } else {
+          const detail = red.map((x) => `${x.id}${x.label ? `（${x.label}）` : ''}：${String(x.detail ?? '').slice(0, 120)}`).join('；')
+          logLine('warn', ['自检：', totals, detail], root)
+        }
       }
       const text = buildBundle(root, {
         checks,
@@ -1879,7 +2208,9 @@ export function registerObserve(ctx, deps = {}) {
     ['/backup', async (req, res) => {
       if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
       // 恢复上限也交给打包那一步：事件流（连同包的外壳）装得下时，别的文件挑着放，整份包都装得下。
-      const b = await collectBackup(root, { restoreLimit })
+      // 手动这一份是用户当场按下、旁边写着后果的一次性动作（要能把登录一起带走），
+      // 所以显式带凭据；自动备份与云端那份不吃这个口径，由 backup.withSecrets 管（用户 m00712）。
+      const b = await collectBackup(root, { restoreLimit, withSecrets: true })
       // fileName 给浏览器当下载名；它在 checkBundle 里是多余字段，恢复时会被忽略。
       const out = { ...b, fileName: backupFileName(), restoreLimit }
       // 事件流不设上限（issue #65），包就可能比恢复接口收得下的大。设置页存文件、
@@ -1888,6 +2219,45 @@ export function registerObserve(ctx, deps = {}) {
       // stringify 一遍，文件内容按长度算。restoreBytes / fitsRestore 两个字段自己还没算进去，留 64 字节。
       const restoreBytes = bundleBytes(out) + 64
       send(res, 200, { ...out, restoreBytes, fitsRestore: restoreBytes <= restoreLimit })
+    }],
+
+    // ---- 自动备份（2026-11-14，用户 m00002）----
+    // 和手动那颗的区别只有一个：这份留在数据文件夹里，人不用记得点。
+    // GET /backup/auto         → 现在攒了几份、下一份什么时候、目录在哪
+    // POST /backup/auto        → 不管该不该，现在存一份
+    // GET /backup/auto/file?name=… → 取回一份（设置页「从这份恢复」用）
+    ['/backup/auto', async (req, res) => {
+      if (req.method === 'GET') {
+        const st = await autoBackupStatus(root)
+        return send(res, 200, { ...st, sizeText: autoBackupSizeText(st) })
+      }
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      // 手动点这一下，两条腿都刷：历史档按 keep 攒一份，兜底那份跟着变成最新。
+      // 只刷兜底会让人以为「点了没多出一份」，只存历史档又会让兜底那份停在旧状态。
+      // 2026-11-20（用户 m03134 第 12 轮）：两处原来都传 `flog('warn')`，于是成功那句
+      // 「存了一份 …」也落成 [warn]——点一次按钮日志里就多一条假告警。成功走 info，
+      // 失败由这里按返回值补 warn（runAutoBackup 自己失败时只回 {ok:false}，不记日志）。
+      const bInfo = (lane, msg) => logLine('info', [lane, String(msg)], root)
+      const r = await runAutoBackup(root, { log: bInfo })
+      if (!r.ok) {
+        logLine('warn', ['备份：手动存这一份没成', String(r.why ?? '').slice(0, 160)], root)
+        return send(res, 500, { ok: false, error: r.why || '没能备份' })
+      }
+      const latest = await runLatestBackup(root, { log: bInfo })
+      if (latest && latest.ok === false) {
+        logLine('warn', ['备份：兜底那份没刷成', String(latest.why ?? '').slice(0, 160)], root)
+      }
+      const st = await autoBackupStatus(root)
+      send(res, 200, { ok: true, ...r, sizeText: autoBackupSizeText(st) })
+    }],
+
+    ['/backup/auto/file', async (req, res) => {
+      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
+      const m = /[?&]name=([^&]+)/.exec(String(req.url ?? ''))
+      const name = m ? decodeURIComponent(m[1]) : ''
+      const r = await readAutoBackup(name, root)
+      if (!r.ok) return send(res, 404, { ok: false, error: r.why })
+      send(res, 200, { ok: true, name: r.name, bundle: r.bundle })
     }],
 
     ['/backup/restore', async (req, res) => {
@@ -1901,6 +2271,9 @@ export function registerObserve(ctx, deps = {}) {
       } catch (err) {
         // 超了先把原因回出去：原来是直接断连接，界面上只剩一条看不懂的网络错误。
         if (err?.statusCode === 413) {
+          // 2026-11-20：恢复包超过一次能收的上限。这是「恢复失败」里最常见的一种，
+          // 界面只显示一句人话，日志里要留下上限是多少，才好判断该不该抬。
+          logLine('warn', ['恢复：这份备份太大，一次收不了', `上限 ${sizeText(restoreLimit)}`, '（走 /backup/restore 文本口）'], root)
           return send(res, 413, {
             ok: false,
             error: `这份备份超过了恢复一次能收的 ${sizeText(restoreLimit)}，从这里装不回去，现在的档什么都没动。换机器的话，在原来那台上把数据文件夹整个复制过来。`,
@@ -1909,38 +2282,270 @@ export function registerObserve(ctx, deps = {}) {
         throw err
       }
       let b = null
-      try { b = JSON.parse(raw || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
-      const r = await awayFromBeat(() => restoreBackup(b, root, { skipBad }))
-      // 恢复把整个数据目录换了一份，占用声明不在里面（backup.js 不装也不放回）。
-      // 搬走以后才失败的那种也一样要重新写上，所以不看 r.ok。
-      await reclaimTenant()
-      if (!r.ok) {
-        // issue #65：先点名，再让人选跳不跳过。这时候旧档、新档都还没动。
-        if (r.needDecision) {
-          return send(res, 409, {
+      try { b = JSON.parse(raw || '{}') } catch {
+        // 2026-11-20：用户选了「从备份恢复」，拖进来的却不是备份（或包坏了）。
+        // 界面只回一句 400，日志里留一条：恢复失败里这是第二常见的一类。
+        logLine('warn', ['恢复：拖进来的不是备份（JSON 读不动）', `${Buffer.byteLength(raw, 'utf8')}B`], root)
+        return send(res, 400, { error: 'body 不是合法 JSON' })
+      }
+      const r = await runRestore(b, skipBad)
+      return replyRestore(res, r)
+    }],
+
+    // 加密过的备份（`.json.enc`）恢复：用户从网盘把文件拖到任意一个本地目录，
+    // 点「从备份恢复」选中它，界面把字节原样交到这里来解。
+    // 2026-11-14 用户 m03675：他明确否掉了「只能从云端那一栏取回来」这条路——
+    // 绝大多数人是去网盘客户端下载，文件落在哪儿都有可能，导入按钮必须自己认 .enc。
+    // 为什么要多一条路由而不是在 /backup/restore 里认：那条收的是 JSON 文本
+    // （readBody 会 toString('utf8')，二进制包会被解成替换符，再也解不回来）。这条收原始字节。
+    ['/backup/restore/enc', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      const skipBad = /[?&]skipBad=1(?:&|$)/.test(String(req.url ?? ''))
+      let buf = null
+      try {
+        buf = await readBodyBuffer(req, restoreLimit)
+      } catch (err) {
+        if (err?.statusCode === 413) {
+          // 2026-11-20：拖进来的 .enc 包太大。与文本口那条同一个上限，但走的是原始字节口，
+          // 分开记一条，免得事后分不清是哪条口子挡下的。
+          logLine('warn', ['恢复：这份 .enc 太大，一次收不了', `上限 ${sizeText(restoreLimit)}`, '（原始字节口）'], root)
+          return send(res, 413, {
             ok: false,
-            needDecision: true,
-            error: r.why,
-            badFiles: r.badFiles,
-            badCount: r.badCount,
+            error: `这份备份超过了恢复一次能收的 ${sizeText(restoreLimit)}，从这里装不回去，现在的档什么都没动。换机器的话，在原来那台上把数据文件夹整个复制过来。`,
           })
         }
-        return send(res, 409, { ok: false, error: r.why })
+        throw err
       }
-      send(res, 200, {
-        ok: true,
-        restored: r.restored,
-        quarantined: r.quarantined,
-        // 导出时就没打进包的文件，恢复出来也不会有。照报成功会让人以为全回来了。
-        skipped: r.skipped,
-        // skipped 最多带前 200 条，回执报的条数用这个
-        skippedCount: r.skippedCount,
-        // 包里只记了个数、没写名字的（事件流顶到恢复上限附近时才有），已经算在 skippedCount 里
-        skippedUnlisted: r.skippedUnlisted,
-        // 人选的「跳过碎字文件」：这些没写回去，其余照常（issue #65）
-        skippedBad: r.skippedBad,
-        note: '重启 DSH 之后她才是这份档的样子。',
-      })
+      if (!buf || !buf.length) return send(res, 400, { ok: false, error: '没收到文件内容。' })
+      if (!isEncrypted(buf)) {
+        return send(res, 400, { ok: false, error: '这个文件没加密——它是普通 json，用上面那颗「从备份恢复」更快，不用输口令。' })
+      }
+      // 口令：界面带上来就用；没带（或用户在这个会话里已经设过）就用本机那份。
+      // 优先读请求头不放 query：口令不该出现在 URL 里（日志、历史记录都会留下）。
+      // 头里只能放 ASCII，所以是 encodeURIComponent 过的。
+      const m = /[?&]pass=([^&]*)/.exec(String(req.url ?? ''))
+      const hdr = String(req.headers?.['x-fish-pass'] ?? '')
+      let pass = ''
+      try { pass = hdr ? decodeURIComponent(hdr) : (m ? decodeURIComponent(m[1]) : '') } catch { pass = '' }
+      if (!pass) pass = readPass(root)
+      let text = ''
+      try {
+        text = decryptBuffer(buf, pass).toString('utf8')
+      } catch (e) {
+        // 2026-11-20：拖进来的 .enc 解不开。口令错、文件截断、拖错了包，三种都长一个样，
+        // 界面只回一句错误文本——留一条 warn，带上包大小便于区分「拖错包」和「口令不对」。
+        logLine('warn', ['恢复：这份 .enc 解不开', `${buf.length}B`, pass ? '带了口令' : '没带口令', String(e?.message ?? e).slice(0, 160)], root)
+        return send(res, 400, { ok: false, error: String(e?.message ?? e) })
+      }
+      let b = null
+      try { b = JSON.parse(text) } catch {
+        // 2026-11-20：口令对了、包也解开了，但里面不是备份（拖错了 .enc / 包被截断）。
+        logLine('warn', ['恢复：.enc 解出来了但不是备份', `${buf.length}B`], root)
+        return send(res, 400, { ok: false, error: '这份解出来不是备份（JSON 读不动）。' })
+      }
+      const r = await runRestore(b, skipBad)
+      return replyRestore(res, r)
+    }],
+
+    // ---- 云端备份（2026-11-14，用户 m01090）----
+    // GET  /cloud              → 现在什么样：目标、口令、上次什么时候、有没有欠着的
+    // POST /cloud/target/test  → { id } 只测验一个目标连不连得上、能不能写
+    // POST /cloud/now          → 不管到没到点，现在往每个目标送一份
+    // POST /cloud/pass         → { pass } 设/换加密口令（空串＝清掉，等于关掉加密）
+    // POST /cloud/restore      → { id, name, pass } 从云上取一份回来恢复
+    ['/cloud', async (req, res) => {
+      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
+      const st = await cloudStatus(root)
+      send(res, 200, { ...st, sizeText: cloudSizeText(st) })
+    }],
+
+    ['/cloud/target/test', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      let body = null
+      try { body = JSON.parse(await readBody(req, 1_000_000) || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+      const id = String(body?.id ?? '')
+      const cfg = (await loadConfig(root)).config
+      const saved = (cfg?.cloud?.targets ?? []).find((x) => x.id === id)
+      // 允许「还没保存就测」：界面把当前草稿整条发上来，省得先存一次再测。
+      // 密码类字段界面不回显，草稿里那份是空的——用盘上那条补回来，否则测出来永远说缺密码。
+      let draft = body?.target && typeof body.target === 'object' ? normTarget(body.target, 0) : null
+      if (draft && saved) draft = normTarget(mergeTargetSecrets(draft, saved), 0)
+      const target = saved ?? draft
+      if (!target) return send(res, 400, { ok: false, error: '没认出这个目标是哪一种。' })
+      const use = draft && saved ? draft : target
+      const r = await testTarget(use, { root, config: cfg })
+      send(res, r.ok ? 200 : 400, r)
+    }],
+
+    // 存一条目标 / 删一条目标。
+    // 为什么不直接走 /config 的 cloud.targets：密码类字段界面不回显，交上来是空串——
+    // 走整表提交会把已经填好的令牌当场抹掉，用户只改了个名字就发现连不上了。
+    // 所以这条路由负责「留空＝不改」的合并，界面只管交它看见的那一份。
+    ['/cloud/target', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      let body = null
+      try { body = JSON.parse(await readBody(req, 1_000_000) || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+      const cfg = (await loadConfig(root)).config
+      const list = Array.isArray(cfg?.cloud?.targets) ? cfg.cloud.targets.slice() : []
+      const removeId = String(body?.remove ?? '')
+      if (removeId) {
+        const next = list.filter((t) => t.id !== removeId)
+        if (next.length === list.length) return send(res, 404, { ok: false, error: '没有这一条。' })
+        updateConfig({ cloud: { targets: next } }, root)
+        return send(res, 200, { ok: true, removed: removeId })
+      }
+      const raw = body?.target
+      const draft = raw && typeof raw === 'object' ? normTarget(raw, list.length) : null
+      if (!draft) return send(res, 400, { ok: false, error: '没认出这个目标是哪一种。' })
+      const at = list.findIndex((t) => t.id === draft.id)
+      let saved = null
+      if (at >= 0) saved = normTarget(mergeTargetSecrets(draft, list[at]), at) ?? null
+      else saved = draft
+      if (!saved) return send(res, 400, { ok: false, error: '这条存不下来。' })
+      const next = at >= 0 ? list.map((t, i) => (i === at ? saved : t)) : [...list, saved]
+      updateConfig({ cloud: { targets: next } }, root)
+      send(res, 200, { ok: true, target: publicTarget(saved) })
+    }],
+
+    ['/cloud/now', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      const log = flog('warn')
+      const r = await runCloudBackup(root, { force: true, log })
+      const st = await cloudStatus(root)
+      if (!r.ok) return send(res, 500, { ok: false, error: r.why || '没能推上去', results: r.results ?? [], status: { ...st, sizeText: cloudSizeText(st) } })
+      send(res, 200, { ok: true, ...r, status: { ...st, sizeText: cloudSizeText(st) } })
+    }],
+
+    ['/cloud/pass', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      let body = null
+      try { body = JSON.parse(await readBody(req, 1_000_000) || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+      const pass = String(body?.pass ?? '')
+      if (!pass) {
+        // 清口令＝以后不加密。这份决定得让人明确点，所以单独一条回执说清楚。
+        const w = writePass(root, '')
+        updateConfig({ cloud: { passHint: '' } }, root)
+        return send(res, 200, { ok: w.ok, cleared: true, why: '口令清掉了。之后再传的就是明文备份——只有你自己看得见的云盘也就算了，公开的地方别这么干。' })
+      }
+      const w = writePass(root, pass)
+      if (!w.ok) return send(res, 400, { ok: false, error: w.why })
+      // 存进配置的只是「提示」，方便她想起来自己设的是哪一句；真口令在 cloud-key.txt，不进任何备份。
+      updateConfig({ cloud: { passHint: String(body?.hint ?? '').slice(0, 40) } }, root)
+      send(res, 200, { ok: true, fingerprint: passFingerprint(pass) })
+    }],
+
+    // 云上现在有哪些份——灾后换台机器时本机是空的，只能从那边数。
+    ['/cloud/remote', async (req, res) => {
+      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
+      const m = /[?&]id=([^&]+)/.exec(String(req.url ?? ''))
+      const id = m ? decodeURIComponent(m[1]) : ''
+      const cfg = (await loadConfig(root)).config
+      const t = (cfg?.cloud?.targets ?? []).find((x) => x.id === id)
+      if (!t) return send(res, 404, { ok: false, error: '没有这个目标。' })
+      try {
+        const items = await driver(t.kind).list(t)
+        send(res, 200, { ok: true, items: (items ?? []).filter((x) => isRemoteName(x.name)) })
+      } catch (e) {
+        // 2026-11-20（用户 m03134）：云端失败以前只在设置页回一句「数不回来」，日志里没有。
+        logLine('warn', ['云端：列不出远端那几份', t.kind, String(e?.message ?? e).slice(0, 160)], root)
+        send(res, 502, { ok: false, error: `数不回来：${e?.message ?? e}` })
+      }
+    }],
+
+    // 把云上那一份「取下来放到本机」——不恢复，只落成一个普通的 .json。
+    // 2026-11-14 用户 m03579：加密之后云端是 .json.enc，直接下载回来，「从备份恢复」不认；
+    // 他要的是「先下载到本机，再走一次导入」。所以这里解密完写进 backups/，
+    // 文件名原样（大肥鱼-自动-….json），界面再把路径告诉他。
+    ['/cloud/download', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      let body = null
+      try { body = JSON.parse(await readBody(req, 1_000_000) || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+      const id = String(body?.id ?? '')
+      const name = String(body?.name ?? '')
+      const cfg = (await loadConfig(root)).config
+      const t = (cfg?.cloud?.targets ?? []).find((x) => x.id === id)
+      if (!t) return send(res, 404, { ok: false, error: '没有这个目标。' })
+      if (!isRemoteName(name)) return send(res, 400, { ok: false, error: '这不是一份备份的文件名。' })
+      let buf = null
+      try {
+        buf = await driver(t.kind).get(t, name)
+      } catch (e) {
+        logLine('warn', ['云端：这一份取不回来（下载）', t.kind, name, String(e?.message ?? e).slice(0, 160)], root)
+        return send(res, 502, { ok: false, error: `取不回来：${e?.message ?? e}` })
+      }
+      if (!buf || !buf.length) return send(res, 404, { ok: false, error: '那个地方没有这一份。' })
+      let text = ''
+      if (isEncrypted(buf)) {
+        const pass = String(body?.pass ?? '') || readPass(root)
+        try { text = decryptBuffer(buf, pass).toString('utf8') } catch (e) {
+          // 2026-11-20：从云端下载回来的这份解不开（口令换了 / 包里不是这一套）。
+          // 界面只回一句错误文本，用户报「云端备份恢复不了」时日志里要能对上。
+          logLine('warn', ['云端：下载回来的这份解不开', t.kind, name, `${buf.length}B`, String(e?.message ?? e).slice(0, 160)], root)
+          return send(res, 400, { ok: false, error: String(e?.message ?? e) })
+        }
+      } else {
+        text = buf.toString('utf8')
+      }
+      try { JSON.parse(text) } catch {
+        // 2026-11-20：云端那份下载回来、解开了，但不是备份。可能是别的 .enc，
+        // 也可能是网盘把文件改坏了——留一条 warn，带大小便于区分。
+        logLine('warn', ['云端：下载回来的不是备份', t.kind, name, `${buf.length}B`], root)
+        return send(res, 400, { ok: false, error: '这份解出来不是备份（JSON 读不动）。' })
+      }
+      const plain = name.replace(/\.enc$/i, '')
+      const dir = join(root, 'backups')
+      try {
+        await fs.promises.mkdir(dir, { recursive: true })
+        await fs.promises.writeFile(join(dir, plain), text, 'utf8')
+      } catch (e) {
+        // 2026-11-20：云端下载解密成功、但写不进本地 backups/（权限、磁盘满、路径被占）。
+        // 这条以前是静默 500，用户只看到「存不下来」。
+        logLine('error', ['云端：下载回来的这份存不进 backups', t.kind, name, String(e?.message ?? e).slice(0, 200)], root)
+        return send(res, 500, { ok: false, error: `存不下来：${e?.message ?? e}` })
+      }
+      send(res, 200, { ok: true, name: plain, path: join(dir, plain), bytes: Buffer.byteLength(text, 'utf8'), encrypted: isEncrypted(buf) })
+    }],
+
+    ['/cloud/restore', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      let body = null
+      try { body = JSON.parse(await readBody(req, 1_000_000) || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+      const id = String(body?.id ?? '')
+      const name = String(body?.name ?? '')
+      const cfg = (await loadConfig(root)).config
+      const t = (cfg?.cloud?.targets ?? []).find((x) => x.id === id)
+      if (!t) return send(res, 404, { ok: false, error: '没有这个目标。' })
+      if (!isRemoteName(name)) return send(res, 400, { ok: false, error: '这不是一份备份的文件名。' })
+      let buf = null
+      try {
+        buf = await driver(t.kind).get(t, name)
+      } catch (e) {
+        // 2026-11-20：一键恢复时取远端的这一份失败（网盘挂了 / 名字对不上 / 令牌过期）。
+        // 界面只回 502「取不回来」，日志里要能看出是哪个目标、哪一份、什么原因。
+        logLine('warn', ['云端恢复：这一份取不回来', t.kind, name, String(e?.message ?? e).slice(0, 160)], root)
+        return send(res, 502, { ok: false, error: `取不回来：${e?.message ?? e}` })
+      }
+      if (!buf || !buf.length) return send(res, 404, { ok: false, error: '那个地方没有这一份。' })
+      let text = ''
+      if (isEncrypted(buf)) {
+        const pass = String(body?.pass ?? '') || readPass(root)
+        try { text = decryptBuffer(buf, pass).toString('utf8') } catch (e) {
+          // 2026-11-20：一键恢复取回来的这份解不开。以前只有一句 400，
+          // 用户报「云端的备份恢复不了」时无从判断是口令换了还是包坏了。
+          logLine('warn', ['云端恢复：取回来的这份解不开', t.kind, name, `${buf.length}B`, pass ? '带了口令' : '没带口令', String(e?.message ?? e).slice(0, 160)], root)
+          return send(res, 400, { ok: false, error: String(e?.message ?? e) })
+        }
+      } else {
+        text = buf.toString('utf8')
+      }
+      let b = null
+      try { b = JSON.parse(text) } catch {
+        // 2026-11-20：一键恢复，取回来的这份解开了但不是备份。
+        logLine('warn', ['云端恢复：取回来的不是备份', t.kind, name, `${buf.length}B`], root)
+        return send(res, 400, { ok: false, error: '这份解出来不是备份（JSON 读不动）。' })
+      }
+      const r = await runRestore(b, body?.skipBad === true)
+      return replyRestore(res, r)
     }],
 
     // ---- 导入别人养过的大肥鱼（2026-10-27，用户 m03170 / m03201）----
@@ -1969,7 +2574,7 @@ export function registerObserve(ctx, deps = {}) {
       try { b = JSON.parse(raw || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
       // 来源跟着导入动作一起写进事件流（meta / import-mark:），不再写配置。
       const r = await applyHandover(b.text, root, {
-        log: (m) => console.log('[dsh-fish]', m),
+        log: flog('info'),
         source: b.source ? String(b.source) : '',
       })
       if (!r.ok) return send(res, 409, { ok: false, error: r.why })
@@ -1993,7 +2598,7 @@ export function registerObserve(ctx, deps = {}) {
         day: model.day,
         stage: model.stage,
         called: model.name,
-        note: '人设已经接过来。她是从第 1 天开始的，往后按你和她的事自己长。',
+        note: fillSelf('人设已经接过来。{S}是从第 1 天开始的，往后按你和她的事自己长。', selfPronounOf(cfgNow)),
       })
     }],
 
@@ -2376,7 +2981,13 @@ export function registerObserve(ctx, deps = {}) {
             // 上一趟回家时这条会话要是没开着，交接句排在队列里——接回它的这一刻补投，
             // 否则她会带着上一次「我是大肥鱼」的余味继续（2026-10-30 用户 m03179）。
             const resumed = liveAgentOf(ctx, sessionId)
-            if (resumed) void deliverQueued(resumed, root).catch(() => {})
+            // 2026-11-20（用户 m03134 第 12 轮）：以前是 `.catch(() => {})`，补投失败一声不响。
+            // `stuck` 是「本该交给这条会话、却没交进去」的句数——队列本来就空时不算失败。
+            if (resumed) {
+              void deliverQueued(resumed, root).then((d) => {
+                if (d?.stuck > 0) logLine('warn', ['回家：交接句没补投进去', `${d.stuck} 句还压着`, '（会话头没写完？等下次打开再试）'], root)
+              }).catch((err) => logLine('warn', ['回家：补投交接句时抛了', String(err?.message ?? err).slice(0, 160)], root))
+            }
           } else {
             // 口袋没登记成工作区时退到 `cwd`——照样能开门，只是记忆分区可能落在「未知工作区」。
             const created = wsId ? await sc.create({ workspaceId: wsId }) : await sc.create({ cwd: wsPath })
@@ -2439,7 +3050,14 @@ export function registerObserve(ctx, deps = {}) {
       const body = await readBody(req)
       let b = {}
       try { b = JSON.parse(body || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
-      if (b.action !== 'answer') return send(res, 400, { error: 'action 只能是 answer' })
+      if (b.action !== 'answer' && b.action !== 'done') return send(res, 400, { error: 'action 只能是 answer / done' })
+      if (b.action === 'done') {
+        // 「这事已经过去了」（2026-11-20）：只加一条 meta，不回改裁决。
+        const d = await markAskDone(root, { askId: b.askId })
+        if (!d.ok) return send(res, 409, { ok: false, why: d.why, error: d.why })
+        if (!d.already) logLine('info', ['请求事件：标成已解决', String(b.askId || '')], root)
+        return send(res, 200, { ok: true })
+      }
       const r = await settleAsk(root, {
         askId: b.askId,
         verdict: b.verdict,
@@ -2525,7 +3143,7 @@ export function registerObserve(ctx, deps = {}) {
       const body = await readBody(req)
       let b = {}
       try { b = JSON.parse(body || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
-      const log = (m) => console.log(m)
+      const log = flog('info')
       if (b.action === 'start') {
         const away = await awayNow(root)
         if (away.kind === 'outing') {
@@ -2533,7 +3151,12 @@ export function registerObserve(ctx, deps = {}) {
         }
         // 上一次请神结束时这条会话没开着 → 交接句排队在这里补投，别让她接着上一轮的余味演。
         const prior = liveAgentOf(ctx, String(b.sessionId ?? ''))
-        if (prior) void deliverQueued(prior, root).catch(() => {})
+        // 2026-11-20（用户 m03134 第 12 轮）：同上，吞掉的补投失败现在留一行 warn。
+        if (prior) {
+          void deliverQueued(prior, root).then((d) => {
+            if (d?.stuck > 0) logLine('warn', ['请神：交接句没补投进去', `${d.stuck} 句还压着`, '（会话头没写完？等下次打开再试）'], root)
+          }).catch((err) => logLine('warn', ['请神：补投交接句时抛了', String(err?.message ?? err).slice(0, 160)], root))
+        }
         const r = await possessInto(ctx, {
           root,
           herDir,
@@ -2660,7 +3283,7 @@ export function registerObserve(ctx, deps = {}) {
       // 下面建新会话、之后她的每一次写入都要认它。没有钥匙可抄回来时 resetAll 不留目录，先建出来。
       try { await fs.promises.mkdir(root, { recursive: true }) } catch { /* 建不出来声明也写不成，下一拍再试 */ }
       await reclaimTenant()
-      const retired = await retireHomeSessions(ctx, { root, home, log: (m) => console.log('[dsh-fish]', m) })
+      const retired = await retireHomeSessions(ctx, { root, home, log: flog('info') })
       // 2026-10-26 修（用户 m00260）：重置只搬状态库 + 归档旧会话，**不会**建新会话——
       // 新建发生在 bootstrapHome，而它只在 DSH 启动时跑。于是「点了重置 → 侧栏空着 →
       // 不知道去哪儿说话」。这里重置完立刻把新的一局开出来，不用等下次启动。
@@ -2668,7 +3291,7 @@ export function registerObserve(ctx, deps = {}) {
       const fresh = await bootstrapHome(ctx, {
         root,
         preset: cfg?.tools?.preset ?? '',
-        log: (m) => console.log('[dsh-fish]', m),
+        log: flog('info'),
         // 重置流程本来就是「我要一局新的」：旧会话已经被 retire 归档，
         // 归档态默认不重建（0.6.8），所以这里必须明说要。
         force: true,
@@ -2676,7 +3299,7 @@ export function registerObserve(ctx, deps = {}) {
       // 空白会话在侧栏里是隐形的（宿主 sessionVisible：blank && id !== current → false）。
       // 插件用 API 建的会话不会被设成当前会话，所以要让她先动一轮，侧栏才看得见。
       const woke = fresh.ok
-        ? await wakeIfBlank(ctx, { sessionId: fresh.sessionId, root, log: (m) => console.log('[dsh-fish]', m), freshOnly: !fresh.reused, verify: true })
+        ? await wakeIfBlank(ctx, { sessionId: fresh.sessionId, root, log: flog('info'), freshOnly: !fresh.reused, verify: true })
         : { woke: false }
       send(res, 200, {
         ok: true,
@@ -2706,11 +3329,11 @@ export function registerObserve(ctx, deps = {}) {
       const fresh = await bootstrapHome(ctx, {
         root,
         preset: cfg?.tools?.preset ?? '',
-        log: (m) => console.log('[dsh-fish]', m),
+        log: flog('info'),
         force: true,
       })
       const woke = fresh.ok
-        ? await wakeIfBlank(ctx, { sessionId: fresh.sessionId, root, log: (m) => console.log('[dsh-fish]', m), freshOnly: !fresh.reused, verify: true })
+        ? await wakeIfBlank(ctx, { sessionId: fresh.sessionId, root, log: flog('info'), freshOnly: !fresh.reused, verify: true })
         : { woke: false }
       send(res, fresh.ok ? 200 : 409, {
         ok: fresh.ok,
@@ -2721,6 +3344,47 @@ export function registerObserve(ctx, deps = {}) {
         note: fresh.ok
           ? '新的一局搭好了。点一下「叫醒大肥鱼」，侧栏里才会出现这条会话。'
           : fresh.why,
+      })
+    }],
+
+    // 手动换一间（2026-11-18，用户 m02113 / m02215）：以前只能「先去侧栏归档，再到
+    // 数据页点重新搭一间」——入口藏在归档之后，还得先做一个看起来像删除的动作。
+    // 底层 rotateTalkSession 已经具备改名留档、建新会话、搬交接页，这里只把它接到界面上。
+    // 规矩（用户 m02215 定的）：她这轮还没说完就不换；换完默认叫她一句。
+    ['/home/rotate', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      const body = await readBody(req)
+      let b = {}
+      try { b = JSON.parse(body || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+      if (b.confirm !== 'rotate') return send(res, 400, { error: '要带 confirm:"rotate"' })
+      const h = await homeStatus(root)
+      const current = String(h.sessionId ?? '')
+      const busyAt = inflight.get(String(b.from ?? current))
+      if (busyAt && Date.now() - busyAt < 15 * 60_000) {
+        return send(res, 409, { ok: false, busy: true, error: '她这轮还没说完，等这句话出来再换。' })
+      }
+      const out = await rotateTalkSession(ctx, {
+        root,
+        from: current,
+        log: flog('info'),
+      })
+      if (!out.ok) return send(res, 409, { ok: false, error: out.why || '没换成。' })
+      const woke = await wakeIfBlank(ctx, {
+        sessionId: out.sessionId,
+        root,
+        log: flog('info'),
+        freshOnly: true,
+        verify: true,
+      }).catch(() => ({ woke: false }))
+      send(res, 200, {
+        ok: true,
+        sessionId: out.sessionId ?? '',
+        old: out.old ?? '',
+        skipped: out.skipped === true,
+        woke: woke?.woke === true,
+        note: woke?.woke === true
+          ? '新的一间开好了，也叫了她一声——侧栏里等她说出第一句就会出现。'
+          : '新的一间开好了。到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，侧栏里才看得见。',
       })
     }],
 
@@ -2754,6 +3418,44 @@ export function registerObserve(ctx, deps = {}) {
       res.end(html)
     }],
 
+    // 内置说明（2026-11-16 用户 m02813 / m02816 / m02916 / m03816）。三个出口共用
+    // lib/wiki.js 那一份 ENTRIES，不各维护一套文案：
+    //   · /wiki.data —— 设置页原理页顶部那一条链接要的地址（url 由 wikiserve 现给）。
+    //   · /wiki      —— 整页自包含 HTML（宿主内路由，保留给调试与「存一份」用）。
+    //   · http://127.0.0.1:17321/ —— 同内容的独立小站，浏览器直接打开的那一份。
+    //
+    // 为什么用户原来想要的「新标签页打开」得绕这么一圈（m02916 → m03816 的由来，证据在 asar）：
+    //   桌面版 webContents 的 setWindowOpenHandler 对任何 http(s) 都是
+    //   openExternal + action:'deny'，window.open 会把链接甩给系统浏览器；
+    //   而信任栅栏要的 cookie 是「按本次启动 secret 签名」的，只有 App 自己的
+    //   webContents 带着。所以在浏览器里打开 /dsh-fish/wiki 注定 401——
+    //   与 /faq 当年 target=_blank「点了没反应」是同一个根因。
+    //   回环小站绕开的就是这一层：它不经过宿主，也就没有那枚 cookie 可谈。
+    ['/wiki.data', async (req, res) => {
+      const body = JSON.stringify({ ok: true, title: WIKI_TITLE, intro: WIKI_INTRO, url: wikiUrl(), ...wikiData() })
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': Buffer.byteLength(body),
+        'cache-control': 'no-store',
+      })
+      res.end(body)
+    }],
+
+    ['/wiki', async (req, res) => {
+      let she = '她'
+      try {
+        const { config: c } = await loadConfig(root)
+        she = selfPronounOf(c)
+      } catch { /* 读不到配置就用默认称呼：说明书不该因为这个 500 */ }
+      const html = renderWikiPage({ pronoun: she })
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': Buffer.byteLength(html),
+        'cache-control': 'no-store',
+      })
+      res.end(html)
+    }],
+
     ['/', async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
       res.end(PAGE)
@@ -2761,7 +3463,7 @@ export function registerObserve(ctx, deps = {}) {
   ]
 
   const webServer = safeGet(ctx, 'webServer')
-  if (!webServer?.register) return { dispose() {} }
+  if (!webServer?.register) return { dispose: pressure.dispose }
 
   for (const [p, h] of routes) {
     const ex = p === '/' ? { kind: 'exact', path: PREFIX, handler: guarded(h) } : { kind: 'prefix', path: PREFIX + p, handler: guarded(h) }
@@ -2770,7 +3472,7 @@ export function registerObserve(ctx, deps = {}) {
       if (typeof d === 'function') disposers.push(d)
       else if (d && typeof d.dispose === 'function') disposers.push(() => d.dispose())
     } catch (err) {
-      console.warn('[dsh-fish] 路由注册失败', p, err?.message ?? err)
+      logLine('warn', ['路由注册失败', p, String(err?.message ?? err)], root)
     }
   }
 
@@ -2808,6 +3510,63 @@ export function registerObserve(ctx, deps = {}) {
       console.warn('[dsh-fish] 本地通路注册失败', p, err?.message ?? err)
     }
   }
+
+  // 说明小站（2026-11-16 用户 m03816）：起一次就够，重复 apply 只换 getHtml。
+  // 称呼每次现读——用户改了「旁观者怎么称她」，说明书里那一片 {S} 要跟着改。
+  // 起不来（端口全占）不算失败：设置页那一头看到空地址就显示「正在准备」，
+  // 其余功能一个字都不受影响。
+  startWikiServer({
+    getHtml: async () => {
+      let she = '她'
+      try {
+        const { config: c } = await loadConfig(root)
+        she = selfPronounOf(c)
+      } catch { /* 读不到配置就用默认称呼：说明书不该因为这个 500 */ }
+      return renderWikiPage({ pronoun: she })
+    },
+  })
+  disposers.push(() => { try { closeWikiServer() } catch { /* 已经关了 */ } })
+
+  // 桥的投递口（1.0.6，2026-11-19 用户 m00805）。默认**不**起：`bridge.port` 是 0 时
+  // 这一段整个跳过，一个监听都不多开。要用的桥自己把它设成一个端口，然后打
+  // `http://127.0.0.1:<port>/whoami` 看 `bridge` 字段有没有值。
+  // 起不来（端口被占）不算失败：宿主内那两条路由照旧在，只是桥得换别的办法。
+  // registerObserve 本身是同步的（宿主按同步签名注册），所以读配置这一步折进一个
+  // 不等它的异步块里：晚几十毫秒起来，和 setting 里写什么没有前后依赖。
+  //
+  // 2026-11-19 复查补的：这个函数同时被启动与「设置页改端口」两处调用。
+  // 以前只在注册那一刻读一次配置，用户在设置页把端口从 0 改成 7788，
+  // 存了也白存——必须重启 DSH 才认，而设置页并不会提示这一点。
+  let bridgePortLive = 0
+  function syncBridgePort(portRaw, why = '启动') {
+    const port = Number(portRaw) || 0
+    if (!(port > 0)) {
+      if (bridgePortLive) {
+        try { closeBridgeServer() } catch { /* 已经关了 */ }
+        logLine('info', ['桥接投递口已关', `（${why}）`], root)
+        bridgePortLive = 0
+      }
+      return
+    }
+    if (port === bridgePortLive) return
+    try { closeBridgeServer() } catch { /* 没起过 */ }
+    const st = startBridgeServer({
+      port,
+      handlers: { '/say': sayHandler, '/whoami': whoamiHandler },
+      log: (...a) => logLine('warn', ['桥接投递口：', ...a.map((x) => String(x))], root),
+    })
+    bridgePortLive = port
+    if (st?.url) logLine('info', ['桥接投递口开着：', st.url, `（${why}）`], root)
+  }
+  void (async () => {
+    try {
+      const { config: bc } = await loadConfig(root)
+      syncBridgePort(bc?.bridge?.port, '启动')
+      disposers.push(() => { try { closeBridgeServer() } catch { /* 已经关了 */ } })
+    } catch (err) {
+      logLine('warn', ['桥接投递口没起来：', String(err?.message ?? err).slice(0, 120)], root)
+    }
+  })()
 
   return {
     dispose() {
@@ -2987,6 +3746,40 @@ function safeGet(ctx, key) {
   try { return ctx.get(key) } catch { return null }
 }
 
+/**
+ * 用系统文件管理器打开一个目录（2026-11-17）。
+ * win32 = explorer，darwin = open，其它 = xdg-open。
+ * 只接受服务端算好的目录；explorer.exe 成功时也常回非 0 退出码，所以不看退出码。
+ *
+ * 打不开分两种：命令不存在（ENOENT）、系统不让起进程。前者不是抛错，是**异步的 'error' 事件**——
+ * 原先立刻 return true，等于没打开也告诉界面打开了，兜底文案永远不出现（2026-11-17 修）。
+ * 现在等 'spawn'（进程真起来了）或 'error'（起不来），最多等 800ms：超时就当它开了，
+ * 因为 explorer 打开目录这一步没有可靠的「打开成功」信号，再等下去只会让按钮变慢。
+ */
+function openFolderInSystem(dir) {
+  const cmd = process.platform === 'win32' ? 'explorer' : process.platform === 'darwin' ? 'open' : 'xdg-open'
+  return new Promise((resolve) => {
+    let child
+    try {
+      child = spawn(cmd, [dir], { detached: true, stdio: 'ignore', windowsHide: false })
+    } catch {
+      resolve(false)
+      return
+    }
+    let settled = false
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(ok)
+    }
+    const timer = setTimeout(() => done(true), 800)
+    child.on('spawn', () => done(true))
+    child.on('error', () => done(false))
+    child.unref()
+  })
+}
+
 function send(res, code, obj) {
   if (res.writableEnded) return
   const body = JSON.stringify(obj, null, 2)
@@ -3053,6 +3846,44 @@ function readBody(req, maxBytes = 1_000_000, { mojibake = true } = {}) {
         return reject(err)
       }
       resolve(text)
+    })
+    req.on('error', reject)
+  })
+}
+
+/**
+ * 收原始字节，**不解码**。
+ *
+ * 为什么单独一个：加密过的备份（`.json.enc`）是二进制，`readBody` 会
+ * `Buffer.concat(chunks).toString('utf8')` 一次——密文里任意字节序列都不是合法 UTF-8，
+ * 解出来就是一堆替换符，再也回不去。要验口令、要解密，就必须留住原始字节。
+ * 2026-11-14 用户 m03675（把云端那份下载到本地再点「从备份恢复」）。
+ */
+function readBodyBuffer(req, maxBytes = 1_000_000) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    let over = false
+    req.on('data', (c) => {
+      const b = Buffer.isBuffer(c) ? c : Buffer.from(c)
+      size += b.length
+      if (over) {
+        if (size > 2 * maxBytes) req.destroy()
+        return
+      }
+      if (size > maxBytes) {
+        over = true
+        chunks.length = 0
+        const err = new Error('body too large')
+        err.statusCode = 413
+        reject(err)
+        return
+      }
+      chunks.push(b)
+    })
+    req.on('end', () => {
+      if (over) return
+      resolve(Buffer.concat(chunks))
     })
     req.on('error', reject)
   })

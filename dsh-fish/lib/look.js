@@ -17,7 +17,7 @@ import { createClient } from './bili.js'
 import { readMyReplies, renderMyReplies } from './comment.js'
 import { absorb, renderMaterial, rankVideos, seenBvids, metaTitle, LOOK_BRIEF, WATCH_RULE } from './browse.js'
 import { indexedMaterialKeys, materialIndexLine } from './material.js'
-import { readEvents, rootDir, appendEvent } from './store.js'
+import { readEvents, readOwner, rootDir, appendEvent } from './store.js'
 import { loadConfig, dateKey, biliOn } from './settings.js'
 // 评论区里别人的话（2026-10-24，用户 m02454）
 import { recordVoice } from './voices.js'
@@ -27,6 +27,37 @@ import { toJsonSchema } from './toolschema.js'
 import { guardWrite } from './tenant.js'
 
 import { defineTool } from './tool.js'
+
+/**
+ * 「没读出回复」时到底该说什么（2026-11-13，issue #136 B）。
+ *
+ * 原来这里只有一句写死的话：「你最近没在谁的评论下面被人回过——也可能是我这边
+ * 查不到（B 站这会儿回了个 -412）」。可 -412 从没发生过，她照着这句去理解，
+ * 得到的是一个不存在的风控；真正的原因（没发过评论 / 没人回 / 网络没通）全被
+ * `readMyReplies` 里那句 `continue` 吞掉了。现在按 diag 里的事实分句说。
+ */
+export function repliesMissNote(diag = {}, { bvid = '' } = {}) {
+  const days = Number(diag.days) || 0
+  const failed = Array.isArray(diag.failed) ? diag.failed : []
+  const codes = failed.map((f) => Number(f?.code))
+  if (diag.off) return 'B 站那边是关着的（设置里关了），现在没法去看。'
+  const risk = codes.find((n) => RISK_CODES.has(n))
+  if (risk) return `B 站这会儿没让我查（回了 ${risk}），过一会儿再看。`
+  if (failed.some((f) => String(f?.code) === 'NOT_LOGIN')) return 'B 站登录过期了，查不了回复。'
+  if (failed.some((f) => String(f?.code) === 'NETWORK')) return '网络没通，这次没查成回复。'
+  if (!diag.roots) {
+    return bvid
+      ? `你在 ${bvid} 下面没发过评论，所以没有「谁回你」可看。`
+      : `最近 ${days || '几'} 天你没在 B 站发过评论，所以没有「谁回你」可看。`
+  }
+  if (failed.length) return `有几条（${failed.length} 条）没查成，剩下那些下面没人回你。`
+  // 分不清就不能说成「没有人回你」：她自己是这么说的——「别把「没有」和「查不成」合成一句」。
+  if (Number(diag.unresolved) > 0) return `有 ${diag.unresolved} 条这次没打开（没拿到视频详情），所以分不清是不是有人回你，过一会儿再看。`
+  return '你发过的那几条评论下面还没有人说话。'
+}
+
+/** 风控码：只有这些才算「B 站不让我查」。 */
+const RISK_CODES = new Set([-412, -352, -509])
 
 /**
  * 调一次"看"：返回素材文本。永不抛出。
@@ -48,7 +79,14 @@ export async function lookOnce(o = {}) {
   // 定时器/单测没有会话 → 空串 → 事件里不落这个字段（schema 会丢掉空串）。
   const sessionId = String(o.sessionId ?? '').trim()
   try {
-    const client = o.client ?? createClient({})
+    // 2026-11-18（用户）：带登录态。匿名翻评论时 B 站只回 3 条（实测：同一条视频
+    // 匿名 data=3、登录 data=20），所以「每条读几条热评」设成 15 也只能看到三四条。
+    let client = o.client
+    if (!client) {
+      let cookie = ''
+      try { cookie = (await readOwner(root))?.cookie ?? '' } catch { cookie = '' }
+      client = createClient({ cookie })
+    }
     const cfg = o.cfg ?? (await loadConfig(root)).config
     const what = String(o.what ?? 'home')
     const limit = Math.max(1, Math.min(20, Number(cfg?.browse?.topN ?? 4)))
@@ -67,13 +105,15 @@ export async function lookOnce(o = {}) {
     // 而且那条提醒被她看过一次就被 cseen 掉了，回头再看永远是空的。
     // 这里给她一个自己去看的动作：不滤 cseen，带上回楼中楼要用的编号。
     if (what === 'replies') {
-      const got = await readMyReplies({ root, client, events, bvid: String(o.bvid ?? '').trim() })
-      const txt = renderMyReplies(got, { bvid: String(o.bvid ?? '').trim() })
+      const want = String(o.bvid ?? '').trim()
+      const diag = {}
+      const got = await readMyReplies({ root, client, events, bvid: want, diag })
+      const txt = renderMyReplies(got, { bvid: want })
       if (!txt) {
         return {
           ok: false,
           text: '',
-          note: got.length ? '' : '你最近没在谁的评论下面被人回过——也可能是我这边还查不到（B 站这会儿回了个 -412）。',
+          note: repliesMissNote(diag, { bvid: want }),
           picks: [],
         }
       }
@@ -197,6 +237,13 @@ export async function lookOnce(o = {}) {
         view: Number(p.video.view) || 0,
       }
       await appendEvent({ type: 'meta', text: `look:${dk} ${p.video.bvid} ${JSON.stringify(info)}`, ...stamp }, { ...who }, root).catch(() => {})
+      // 2026-11-17（用户 m01528）：what=video 是她自己点名判断过的一条，
+      // 记一行 judged:，整理回合就不再把它当「还没看过」重新摆一遍。
+      // 只给 what=video 记：search/related/home 是列表，插件替她筛的；
+      // 若也记 judged:，整理回合的「每条至少摆一次」就被绕过了。
+      if (what === 'video') {
+        await appendEvent({ type: 'meta', text: `judged:${p.video.bvid}${title ? ` ${title}` : ''}`, ...stamp }, { ...who }, root).catch(() => {})
+      }
       // 素材索引（1.0.0，用户 m05089）：她点名看过的这条，把最多三句原话落一行。
       // 与 browse.js 同一口径：只记原话，不记简介全文；同一 bvid 只记一次。
       try {
@@ -328,6 +375,7 @@ export function registerLook(ctx, deps = {}) {
         '去看一眼 B 站：首页在推什么、搜一个词、看某条视频之后平台又接着推什么，' +
         '或者直接看指定的那一条（给 BV 号或链接）。' +
         '也可以看你自己发过的评论下面有没有人回你（what=replies）。' +
+        '别人在 B 站 @ 你，不在这个工具里——那时候那条内容会直接递进你的会话。' +
         '只读，不会留下痕迹。给的是标题、简介、标签、热评、弹幕——没有视频画面。' +
         '不用它也可以。',
       // 注意：必须 toJsonSchema 包一层。简写 DSL 直接发出去会被 provider 拒：

@@ -12,9 +12,11 @@ import { promises as fs } from 'node:fs'
 import { readConfig, writeConfig, paths, readJson, mutateJson, readEvents, appendEvent } from './store.js'
 import { deriveSelf } from './derive.js'
 import { normalizePronoun } from './pronoun.js'
+import { normalizeSelfPronoun } from './selfpronoun.js'
 // 请求节奏是 bili 客户端的模块级状态，由配置驱动（issue #5）。
 // 这里有 settings → bili 的单向依赖，bili.js 不反过来引 settings，不会成环。
 import { setPacing } from './bili.js'
+import { normTargets } from './cloudtargets.js'
 
 /**
  * 换会话时最多能带几轮原话。
@@ -26,6 +28,12 @@ import { setPacing } from './bili.js'
  */
 export const CARRY_MAX = 20
 
+/**
+ * 字幕一次读多少的两档（2026-11-21，用户 m01746 / issue #155）。
+ * 语义真身在 lib/sub.js 的 readMode()；这里只定义「哪些字符串算合法」，
+ * 好让配置校验与设置页用的是同一份名单。
+ */
+export const SUB_READS = ['page', 'whole']
 /** 所有可调项。加新项就在这里加，下面读配置会自动补全。 */
 export const DEFAULTS = {
   // 成长
@@ -37,6 +45,12 @@ export const DEFAULTS = {
   // 只换「给她看的文本」里指主人的那个字，不是她的性格开关；不写 = 他。
   owner: { pronoun: '他' },
 
+  // 她自己的第三人称（1.0.1，issue #139）：她 / 他 / 祂。
+  // 只换**旁观者视角的固定文案**（设置页、状态卡、日报标题、自检标签）里指她的
+  // 那个字，不改她的原话、日记、事件原文，也不是她的性格开关；不写 = 她。
+  // 设置页没有这一项（不给人格旋钮），只从 config.json 或 /config 接口写。
+  self: { pronoun: '她' },
+
   // 每日事件配额（用户 m00497 要的自定义项）
   // 注意：原来还有 daily.proactive，与 wakesPerDay 语义重复且调度器根本不读它，
   // 属于"两个旋钮管一件事"，已删除。**唤醒次数只认 wakesPerDay**。
@@ -45,6 +59,10 @@ export const DEFAULTS = {
     // 修好之后 1 条/天会让 18 张卡里的大多数一辈子轮不上，默认放到 2。
     events: 2,          // 每天最多推几条成长事件
     questions: 1,       // 其中"她向你提问"最多几条 —— 防退化成问答机器
+    // 对话热窗（2026-11-15，用户 m00829）：你刚说完话的这几分钟里，定时唤醒与
+    // 主动搭话都不许插进来——落点常常正好在两句之间，她会像突然蹦出来一串提示词。
+    // 0 = 不拦（老行为）；范围 0–60。
+    quietMin: 10,
   },
 
   // 日记
@@ -113,6 +131,19 @@ export const DEFAULTS = {
     sendTools: [],         // 这些工具调成功才算她开了口；空 = 只认正文
     foldSilent: true,      // 没开口的一轮折成一行；一条会话用很久、上下文很大时可以关
     idleCountsSeen: false, // 「他来过」（seen:）也算打断安静；她的对话不进事件流时要开
+    // 主动做事（2026-11-14，用户 m01237）：只在主动回合里多一个「做一件」的出口。
+    // 默认关；消耗类另有日限/同件冷却/连续同类歇一周，规则真身在 lib/doing.js。
+    allowDoing: false,
+    // 兴趣门（2026-11-17，用户 m04366）：同一件事反复出现、七天没因它起过、
+    // 劲儿到 0.9 才允许为它起一轮；一天最多一次。默认关，规则在 lib/interest.js。
+    interestGate: false,
+    consumePerDay: 1,
+    itemCooldownDays: 3,
+    bingeLimit: 3,
+    bingeRestDays: 7,
+    // 外部工具的分类（2026-11-14，用户 m01618）：工具名 → produce|consume|effect|self。
+    // 没标的按 effect：不拦，也不自动当消耗类摆上桌。分类真身在 lib/doing.js。
+    toolClasses: {},
   },
 
   // 她"不想看"的东西（可追加，用户说以后还会加）
@@ -167,6 +198,14 @@ export const DEFAULTS = {
     // 后者信息密度高得多，也更容易被带着走。默认开。
     // 关掉只是 bili_sub 用不了，已经记下的 subs 索引一条不删。
     sub: true,
+    // 一次读多少（2026-11-21，用户 m01706 / m01746 / issue #155）：两档。
+    //   page  —— 默认：一页约 2800 字，想往后读用 from（一小时的视频约 10 页）；
+    //   whole —— 整条一次给，单条上限 3 万字，超过退回一页页读。
+    // 为什么做成设置而不是她每次自己选：多一个参数就多一段工具说明，
+    // 而这是「这台机器愿意为她付多少上下文」的选择，和「允许她读字幕」同级——
+    // 是环境参数，不是她的性格。档位语义的真身在 lib/sub.js 的 readMode()，
+    // 这里只存字符串，认不出来一律退回 page（最省的那档）。
+    read: 'page',
   },
 
   // 她自己的三件事（2026-11-05，用户 m02634）：各自一个开关，默认全开。
@@ -174,6 +213,36 @@ export const DEFAULTS = {
   drive: { enabled: true },     // 主动性：攒够了才自己醒（lib/drive.js）
   interest: { enabled: true },  // 兴趣：摆到桌上的那几行（好奇/旧句子/回音/反复主题）
   dream: { enabled: true },     // 梦（lib/dream.js）
+  // 他这句话碰到她的旧判断时，摆不摆那一行（lib/cue.js，1.0.7）。
+  // 关掉只是以后不再摆；已经发生的事情不动。
+  cue: { enabled: true },
+
+  // 她的声音（2026-11-18，用户要在查看器里自己调）
+  // 这是**环境层的默认值**：edge-tts 用哪副嗓子、平时多快多高多响。
+  // 她每句仍可在 her_voice 调用里传 rate/pitch 临时覆盖——设置页改的是
+  // 「平时的样子」，不是把她的嗓子钉死（fork.55 的能力保留）。
+  // voice 是微软 Edge 神经语音的 ID；校验只认形态（见 voice.js），
+  // 具体候选清单在 viewer/settings-schema.mjs 的下拉里，不在这里重复一份。
+  tts: {
+    voice: 'zh-CN-YunxiNeural',  // 11-04 她听十条挑的，最不「播音」的那个
+    rate: -14,                    // 百分比，-50..50
+    pitch: -8,                    // Hz，-20..20
+    volume: 100,                  // 百分比，0..100（edge-tts 默认 100）
+  },
+
+  // 她的手（2026-11-20，用户「执行」）：操作那台备用手机的屏幕（lib/device.js）。
+  // 走 adb 的**结构化动作**，绝不透传原始 shell——root 只在部署期用来把 adbd
+  // 钉成 TCP 常驻（deploy/termux/adbd-persist.sh），她的运行时路径里没有 root。
+  // 安全闸是双名单：硬禁区（device.js 里写死，设置改不动：设置/安装器/电话/短信/
+  // 微信/QQ/支付宝）赢一切；操作区 allowApps 是用户圈的白名单，前台或目标不在
+  // 名单里一律拒。名单外她能 ask_owner 找你——人工门，不做 AI 审查。
+  device: {
+    enabled: false,             // 默认关：这是唯一能碰到物理设备的工具，由用户打开
+    adbPath: 'adb',             // adb 可执行文件；手机容器里装 android-tools，PC 端填 platform-tools 里 adb.exe 的完整路径
+    adbTarget: '127.0.0.1:5555', // 手机端=本机回环；PC 端=手机IP:5555（adbd 钉常驻后免配对，首次授权一次）
+    allowApps: [],              // 操作区：前台（或目标）在名单里才动手。建议从 tv.danmaku.bili（B 站）起步
+    denyApps: [],               // 用户追加的禁区，与硬禁区合并生效（硬禁区永远赢）
+  },
 
   // 看画面（2026-10-23 加）
   // 她看一条视频的**画面**：抽 9 帧拼成一张图，她 read_image 看。
@@ -240,7 +309,12 @@ export const DEFAULTS = {
   // 一个侧栏会话聊到几百轮，上下文必然撑爆——不是"变慢"，是每轮为几十万字付费，
   // 最后直接失败。所以到点上换新会话，旧的改名留档（不删），原话搬几句过去。
   chat: {
-    rotateAfter: 40,        // 聊满多少轮换新会话（0 = 永不换）
+    // 聊满多少轮换新会话（0 = 永不换）。1.0.1 上游（用户 m00648）默认 40 → 120：
+    // 他日常是一句一句几十字地聊，40 轮只有约 1 万 token，换得太勤反而总在失忆。
+    // 满了也不立刻换——home.js 的 rotationHold 会等 20 分钟以上的停顿，最多再延 10 轮。
+    // （fork 的 rotateWhenKB 是另一个独立触发器，谁先到谁生效；本机 config.json 显式
+    // 配的值优先于这里的默认。）
+    rotateAfter: 120,
     // 会话内容多大换新（KB，0 = 不看大小）。2026-11-09 加：
     // 轮数和上下文大小不严格挂钩——一轮里她可以调很多次工具（11-08 那天 158 次
     // her_say），几轮就把上下文顶到窗口上限，每次调用都全量重发（当天 8700 万
@@ -256,7 +330,7 @@ export const DEFAULTS = {
     // 的人，换窗口时只接得上最后四条，等于断在半句话上。这个数是给用户的
     // 一个旋钮：想接得长就往上调，不想让旧原话占上下文就往下调或写 0。
     // 单位是「轮」（一问一答算一轮），原文一句不改、不改写、不总结。
-    carry: 4,               // 换会话时带过去几轮原话（0 = 不带）
+    carry: 3,               // 换会话时带过去几轮原话（0 = 不带；2026-11-17 用户 m04639 从 4 改 3）
     // 单轮回复字数预算（2026-10-25 加）。
     //
     // 为什么这条不算「人格设置」：它描述的是**这一轮产出的预算**，不是「她是什么样的人」。
@@ -282,15 +356,34 @@ export const DEFAULTS = {
     groupRotateDays: 7,     // 群房用满几天换新（0 = 不换）
   },
 
+  // 提示词（2026-11-14，用户 m02622）
+  // 她自己的房间里要不要读**别的记忆插件**塞进来的段：evolve 的工作区记忆索引
+  // （`evolve:memory-index`）、auto-memory 的「记忆系统固定纪律」与每轮那段
+  // `<memory_system>`。默认关：那是给「帮他干活」的 agent 用的规矩，会让她去调
+  // 自己拿不到的工具。打开之后只在她自己的房间生效（`isHerHome`），
+  // 他本人在别的会话里的自动记忆一点不受影响。
+  prompt: {
+    quietForeignMemory: false,
+    // 会变的段自动挪到最后（2026-11-14，用户 m02835）。默认开：只看「同一段连续几轮
+    // 内容都在变」，把那段排到 beliefs 之后——不改字、不删字，变了也就只带掉它自己后面
+    // 那点尾巴。不同用户装的插件不同，所以判据只看行为，不写死段名。
+    orderVolatileSections: true,
+  },
+
   // 记忆与上下文（2026-10-23 加）
   // docBudget 是她身份文档的字数上限：超了不是报错，是**按优先级丢可选段**
   // （四条黑名单与"你是谁"永远不丢）。她记得越多，文档越该只留最要紧的。
   memory: {
-    docBudget: 2400,        // 身份文档字数预算（600–4000）；2026-10-25 从 1200 提到 1800；
+    docBudget: 2800,        // 身份文档字数预算（600–4000）；2026-10-25 从 1200 提到 1800；
                             // 2026-11-03 提到 2400：新增「这些天」与「上一个房间留的最后一句」两节之后，
                             // 1800 会挤掉「你被打脸过」（501 字），2000 也刚好差 268 字挤掉同一段。
                             // 实测四档：1800/2000 丢打脸，2200 反而丢「你对自己的说法」（更糟），
                             // 2400 一段不丢、余 167 字。数字不是品格，只是"别把已有的段挤掉"。
+                            // 2026-11-14 提到 2800（用户 m00533 要求加预算）：新增「最近收过尾的」
+                            // 一行之后，2400 的余量只剩 167 字，这句话一长就挤掉「你被打脸过」。
+                            // 不取 3000：多出的字没有段要放，预算越大越容易往里塞废话。
+                            // （同日第二轮：「还没收尾的」已从身份文档撤掉——它违反「别天天提醒，
+                            // 也别催」，只在醒的时候出现。所以 2800 现在留给的是收尾句的富余。）
     sleepEveryDays: 7,      // 每几天让她"想一想"一次（0 = 不主动想）
     selfWake: true,         // 醒来时没派活、桌上也没东西时，她可以自己找点事做（空醒，0.9.0）
     sleepKeep: 12,          // 她总共留多少条自述（超出后最早的折进「更早以前」）
@@ -344,30 +437,81 @@ export const DEFAULTS = {
     port: 0,                // 0 = 用宿主 webServer 的端口
   },
 
+  // 自动备份（2026-11-14，用户 m00002）
+  // 手动那颗「备份成一份文件」走浏览器下载，落在用户自己选的地方，插件不管；
+  // 这一组管的是**插件自己定时存**：攒在数据文件夹的 backups/ 里，出事了不用等人想起来点按钮。
+  // 为什么放在 backups/：backup.js 的 SKIP_DIRS 已经把它排除了，扣一份备份不会把旧备份再打进去；
+  // 目录跟着数据文件夹走，用户「搬到别的盘」之后旧备份也跟着搬（不是留在 C 盘一个孤儿目录）。
+  backup: {
+    enabled: true,          // 默认开：这件事的价值就在「人不用记得」
+    everyDays: 1,           // 每几天存一份（1–30）
+    keep: 2,                // 留几份，多的从旧往新删（1–60）。2 份够回退一次，又不占地方
+    lastAt: '',             // 上一次成功的时刻（ISO 字符串）。判断「该不该备份」只看它和数据文件的时间
+    coreOnly: false,        // 只存核心数据（2026-11-15，PR #142）
+    extras: [],             // coreOnly 时额外带上的可选目录（attachments/media/outings/updates/owner）
+    skipAttachments: true,  // 自动备份不带桥接附件与媒体（2026-11-15，用户 m01641）：图片/电子书能把包撑到几十兆
+    withSecrets: false,     // 自动备份与云端带不带凭据（2026-11-16，用户 m00712）。默认不带：
+                            // 这两条都是无人值守、还会被网盘同步走的渠道。手动「备份成一份文件」不受它管
+  },
+
+  // 云端备份（2026-11-14，用户 m01090）
+  // 本地那一份仍然照存（backups/ 里）；这一组管的是「再往远处放一份」。
+  // 不给用户开服务器的机会：目标要么是他已经有的网盘目录 / 仓库 / 邮箱，
+  // 要么是他自己能填的一条 HTTP 或一条命令。
+  // 每加一个目标就多一个对象，形状见 normalizeCloudTarget()。
+  cloud: {
+    enabled: false,         // 默认关：不知道用户有没有云端、要不要传，不能替他决定
+    everyDays: 1,           // 隔几天往云端推一次（1–30），跟着历史档的节奏
+    keep: 3,                // 云端留几份（1–60）；云端空间比本地贵，默认比本地少
+    encrypt: true,          // 默认加密。关掉要用户自己动手，并且界面上要说清后果
+    passHint: '',           // 口令指纹（sha256 前 8 字节），只用来判断「还是不是上次那个口令」
+    latestUp: false,        // 兜底那份（大肥鱼-自动-最新.json）要不要也上云。默认关，见下面注释
+    lastAt: '',             // 上一次成功推上去的时刻（ISO）
+    lastName: '',           // 上一次推上去的那份叫什么（同一份不重复推）
+    targets: [],            // 目标列表
+  },
+
   // 界面（2026-10-25 加）
   // 只放「这一版界面怎么显示」的偏好，与她的成长无关。
   ui: {
     ownerHintDismissed: false, // 用户手动关掉「B 站登录还没存」提示卡后记为 true
   },
+
+  // 桥的投递口（1.0.6，2026-11-19 用户 m00805）
+  // 为什么需要它：宿主内那条 `/dsh-fish/say` 套着 connection 的信任栅栏，要 App 本次
+  // 启动 secret 签名的 cookie（host 的 `admit()` → `browserAuth.isAuthenticated`），
+  // 桌面端只在主窗口 `headers.set('cookie', …)` 里带它，外部进程拿不到 → 外部桥一律 403。
+  // 所以另开一个只在 127.0.0.1 上、自己校验 Host 的口子，把同样的 `/say`、`/whoami`
+  // 挂上去（业务逻辑复用 lib/say.js，不复制一份）。
+  //
+  // **默认 0 = 不起**。这是本项目的规矩（额外能力谁需要谁自己开）：一个默认开着的
+  // 写入端口，等于给本机任何程序一个「以主人名义跟她说话」的入口。
+  bridge: {
+    port: 0,                // 0 = 不开；开了就绑 127.0.0.1
+  },
 }
 
 const LIMITS = {
   growthDays: [7, 180],
-  wakesPerDay: [0, 4],
-  'daily.events': [0, 6],
+  // 2026-11-15（用户 m00130/m00155 批准）：这几项原来是下拉固定档位，改成可自己填的数字。
+  // 上限仍然保留：一次醒来是一次模型调用，12 次/天已经是「醒来时段 3 小时里每 15 分钟一次」的量级。
+  wakesPerDay: [0, 12],
+  'daily.events': [0, 12], // 必须与 wakesPerDay 同步放宽：调度器取两者小的，只抬一个等于没抬
   'daily.questions': [0, 6],
-  'diary.keepDays': [0, 3650],
+  'daily.quietMin': [0, 60], // 对话热窗：他刚说完话的这几分钟里不叫醒（0 = 不拦）  'diary.keepDays': [0, 3650],
   absenceAfterDays: [1, 30],
   'browse.topN': [1, 20],
   'browse.deepRead': [0, 20], // issue #67：absorb 与接口本来都封顶 20，设置页别再说能到 40
   'browse.danmaku': [0, 30],
-  'browse.perDay': [0, 4],
+  'browse.perDay': [0, 10],
   'bili.minIntervalMs': [200, 120000],
   'bili.jitterMs': [0, 60000],
   'video.perDay': [0, 6],
+  // fork.22：抽帧只在「看视频」外挂里做（lite 已删，video.js 不在 fork 里），
+  // 上游的 video.frames 旋钮不引入；谷时额度（offPeakPerDay）是 fork 的，保留。
   'video.offPeakPerDay': [0, 12],
   'avoid.minDuration': [0, 3600],
-  'comment.perDay': [0, 5],
+  'comment.perDay': [0, 10],
   'comment.replyPerDay': [0, 10],
   'comment.scanEveryMin': [5, 720],
   'at.scanEveryMin': [1, 60],
@@ -377,15 +521,32 @@ const LIMITS = {
   'chat.carry': [0, CARRY_MAX],
   'chat.replyChars': [0, 2000],
   'rooms.groupRotateDays': [0, 365],
-  'memory.docBudget': [600, 4000],
+  // 2026-11-15：下限 600 → 1800（600 字装不下现在的身份段）。提高下限会把手存 600–1799 的老值抬到 1800，
+  // 这是本轮唯一会动到老用户的值，用户已知并接受。
+  'memory.docBudget': [1800, 8000],
   'memory.sleepEveryDays': [0, 60],
   'memory.sleepKeep': [0, 100],
   'memory.beliefsShown': [1, 8],
   'memory.hearEvery': [0, 50],
   'rules.holdDays': [1, 30],
   'rules.cooldownDays': [1, 30],
+  // 她的声音（2026-11-18）：与 voice.js 的 voiceTone 边界一致，
+  // 设置页写宽了保存时会被这里静默夹住，所以两边必须逐项相等。
+  'tts.rate': [-50, 50],
+  'tts.pitch': [-20, 20],
+  'tts.volume': [0, 100],
   // issue #69 / PR #76：卡面一直是 1–24，后端却放到 0–240，写进 0 等于关掉「安静多久」
   'proactive.minIdleHours': [1, 24],
+  // 2026-11-15：这一项原来不在 LIMITS 里（只有 proactive.js 自己夹 0–12），两边写法不一致，补进来对齐。
+  'proactive.maxPerDay': [0, 12],
+  // 自动备份（2026-11-14）：1 是最勤的档（一天一份）；0 不用留，关这件事走 enabled。
+  'backup.everyDays': [1, 30],
+  'backup.keep': [1, 60],
+  // 云端备份（2026-11-14）：节奏跟本地历史档同量级，云端空间比本地金贵，上限收窄。
+  'cloud.everyDays': [1, 30],
+  'cloud.keep': [1, 60],
+  // 桥的投递口（1.0.6）：0 = 关；开就是标准端口段，别让 65536 这种值悄悄变成 NaN。
+  'bridge.port': [0, 65535],
 }
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
@@ -434,6 +595,18 @@ function fillDefaults(defaults, actual) {
   return actual === undefined || actual === null ? defaults : actual
 }
 
+/**
+ * 最近一次 loadConfig / updateConfig 归一化过的配置（同步可用）。
+ *
+ * 给同步函数用：如果等不了 await 读盘（systemPrompt.section 的 text() 就是这种），
+ * 又需要知道某个开关，就读这里。没读过盘时是 null——调用方自己决定缺省值，
+ * 别在这猜。
+ */
+let lastConfig = null
+export function configCache() {
+  return lastConfig
+}
+
 /** 规范化 + 夹值。永远返回一个可用的完整配置。 */
 export function normalizeConfig(raw = {}) {
   const cfg = fillDefaults(DEFAULTS, raw || {})
@@ -455,6 +628,9 @@ export function normalizeConfig(raw = {}) {
   // 主人的代词（0.9.9，issue #127）：只认 他 / 她 / TA，认不出来退回「他」。
   cfg.owner = { ...DEFAULTS.owner, ...(cfg.owner && typeof cfg.owner === 'object' && !Array.isArray(cfg.owner) ? cfg.owner : {}) }
   cfg.owner.pronoun = normalizePronoun(cfg.owner.pronoun)
+  // 她的第三人称（1.0.1，issue #139）：只认 她 / 他 / 祂，认不出来退回「她」。
+  cfg.self = { ...DEFAULTS.self, ...(cfg.self && typeof cfg.self === 'object' && !Array.isArray(cfg.self) ? cfg.self : {}) }
+  cfg.self.pronoun = normalizeSelfPronoun(cfg.self.pronoun)
   cfg.diary = { ...DEFAULTS.diary, ...cfg.diary }
   cfg.diary.visible = Boolean(cfg.diary.visible)
   cfg.diary.enabled = Boolean(cfg.diary.enabled)
@@ -463,6 +639,15 @@ export function normalizeConfig(raw = {}) {
   cfg.avoid = { ...DEFAULTS.avoid, ...cfg.avoid }
   cfg.avoid.keywords = dedupe(cfg.avoid.keywords)
   cfg.avoid.upMids = dedupe(cfg.avoid.upMids)
+
+  // 她的手（2026-11-20）：名单去重、去空、保序（同 avoid 的口径）。
+  // 硬禁区在 device.js 里写死，这里只管用户自己那两份名单的干净。
+  cfg.device = { ...DEFAULTS.device, ...cfg.device }
+  cfg.device.enabled = Boolean(cfg.device.enabled)
+  cfg.device.allowApps = dedupe(cfg.device.allowApps)
+  cfg.device.denyApps = dedupe(cfg.device.denyApps)
+  cfg.device.adbPath = String(cfg.device.adbPath ?? '').trim() || 'adb'
+  cfg.device.adbTarget = String(cfg.device.adbTarget ?? '').trim()
 
   // 刷站：布尔严格化 + 关键词去重（同上，可追加）+ 上网时段自校验
   cfg.browse = { ...DEFAULTS.browse, ...cfg.browse }
@@ -487,6 +672,8 @@ export function normalizeConfig(raw = {}) {
   cfg.bili.enabled = cfg.bili.enabled !== false
   // 读字幕的开关：同样只把明确的 false 留下（老配置里没有这一项 = 开）。
   cfg.bili.sub = cfg.bili.sub !== false
+  // 一次读多少（2026-11-21）：只认两档，坏值/老配置一律退回 page。
+  cfg.bili.read = SUB_READS.includes(String(cfg.bili.read)) ? String(cfg.bili.read) : 'page'
 
   // 提醒：布尔严格化 + lastShown 只收字符串（它的值是日期键，不是数字）
   cfg.notify = { ...DEFAULTS.notify, ...cfg.notify }
@@ -527,6 +714,7 @@ export function normalizeConfig(raw = {}) {
   cfg.drive = { enabled: cfg.drive?.enabled !== false }
   cfg.interest = { enabled: cfg.interest?.enabled !== false }
   cfg.dream = { enabled: cfg.dream?.enabled !== false }
+  cfg.cue = { enabled: cfg.cue?.enabled !== false }
   cfg.proactive.enabled = Boolean(cfg.proactive.enabled)
 
   // 她的工具面：preset 名 trim（空 = 用宿主默认组合），allow 去重去空
@@ -540,10 +728,56 @@ export function normalizeConfig(raw = {}) {
   cfg.chat = { ...DEFAULTS.chat, ...cfg.chat }
   cfg.chat.anchor = cfg.chat.anchor === true
   cfg.rooms = { ...DEFAULTS.rooms, ...cfg.rooms }
+  cfg.prompt = { ...DEFAULTS.prompt, ...cfg.prompt }
+  cfg.prompt.quietForeignMemory = cfg.prompt.quietForeignMemory === true
+  cfg.prompt.orderVolatileSections = cfg.prompt.orderVolatileSections !== false
   cfg.ui = { ...DEFAULTS.ui, ...cfg.ui }
   cfg.ui.ownerHintDismissed = Boolean(cfg.ui.ownerHintDismissed)
 
+  // 桥的投递口（1.0.6，2026-11-19 用户 m00805）：只收 0 或合法端口。
+  // 夹值已由 LIMITS 的 `bridge.port` 做过，这里只保证是整数对象，坏值退成 0（不开）。
+  cfg.bridge = { ...DEFAULTS.bridge, ...(cfg.bridge && typeof cfg.bridge === 'object' && !Array.isArray(cfg.bridge) ? cfg.bridge : {}) }
+  {
+    const n = Math.round(Number(cfg.bridge.port))
+    cfg.bridge.port = Number.isFinite(n) && n > 0 && n <= 65535 ? n : 0
+  }
+
+  // 自动备份（2026-11-14）：开关布尔严格化，everyDays / keep 已由 LIMITS 夹过，
+  // lastAt 只收字符串（它的值是 ISO 时间，不是数字）。
+  cfg.backup = { ...DEFAULTS.backup, ...cfg.backup }
+  cfg.backup.enabled = cfg.backup.enabled !== false
+  // 凭据开关（2026-11-16，用户 m00712）：只有明确写 true 才带；缺省、旧配置、串值一律按不带。
+  cfg.backup.withSecrets = cfg.backup.withSecrets === true
+  cfg.backup.lastAt = String(cfg.backup.lastAt ?? '')
+
+  // 云端备份（2026-11-14）：目标是列表，形状的校验在 cloudtargets.js 里，
+  // 这里只做「组级」的布尔/字符串规整——加一个字段不用回来改这里。
+  // ⚠️ targets 必须直接从 raw 取：fillDefaults 对数组只认字符串（那是给 keywords 这类用的），
+  // 对象数组会被它整个清空。踩过一次，配置里刚加的目标当场消失。
+  const rawTargets = raw && typeof raw === 'object' && raw.cloud && typeof raw.cloud === 'object' ? raw.cloud.targets : undefined
+  cfg.cloud = { ...DEFAULTS.cloud, ...cfg.cloud }
+  cfg.cloud.enabled = cfg.cloud.enabled === true
+  cfg.cloud.encrypt = cfg.cloud.encrypt !== false
+  cfg.cloud.latestUp = cfg.cloud.latestUp === true
+  cfg.cloud.passHint = String(cfg.cloud.passHint ?? '')
+  cfg.cloud.lastAt = String(cfg.cloud.lastAt ?? '')
+  cfg.cloud.lastName = String(cfg.cloud.lastName ?? '')
+  cfg.cloud.targets = normTargets(rawTargets)
+
   return cfg
+}
+
+/**
+ * 时段问题：返回 '' 表示可用，否则是一句给人看的原因。
+ * 保存接口用它当场拒收；读取旧配置时 validWindow 仍会回退，不能因为一个坏字段打不开。
+ */
+export function windowProblem(w) {
+  if (!Array.isArray(w) || w.length !== 2) return '时段要写成 [开始, 结束] 两个时间'
+  const a = String(w[0] ?? '')
+  const b = String(w[1] ?? '')
+  if (!TIME_RE.test(a) || !TIME_RE.test(b)) return '时间要写成 HH:MM（比如 08:00）'
+  if (a === b) return '开始和结束不能是同一时刻。要全天，请设 00:00–23:59。'
+  return ''
 }
 
 /**
@@ -552,9 +786,8 @@ export function normalizeConfig(raw = {}) {
  * （否则把"醒来时间"改坏会顺手把"上网时间"也改掉）。
  */
 function validWindow(w, fallback) {
-  const a = Array.isArray(w) ? w : fallback
-  const ok = a.length === 2 && TIME_RE.test(String(a[0])) && TIME_RE.test(String(a[1])) && String(a[0]) !== String(a[1])
-  return ok ? [String(a[0]), String(a[1])] : [...fallback]
+  if (!windowProblem(w)) return [String(w[0]), String(w[1])]
+  return [...fallback]
 }
 
 function dedupe(arr) {
@@ -644,7 +877,7 @@ export function sanitizeToolNames(input, known) {
  * 签名就变了，缓存也没意义。不缓存更简单。
  */
 const CONFIG_CACHE_MAX = 16
-const configCache = new Map() // root -> { key, res }
+const configCacheMap = new Map() // root -> { key, res }
 
 async function configStamp(file) {
   try {
@@ -658,15 +891,15 @@ async function configStamp(file) {
 function rememberConfig(root, key, res) {
   if (!key) return
   // 临时目录用完就删，缓存条目会积灰——按插入顺序淘汰最老的（够用了）
-  if (!configCache.has(root) && configCache.size >= CONFIG_CACHE_MAX) {
-    configCache.delete(configCache.keys().next().value)
+  if (!configCacheMap.has(root) && configCacheMap.size >= CONFIG_CACHE_MAX) {
+    configCacheMap.delete(configCacheMap.keys().next().value)
   }
-  configCache.set(root, { key, res: structuredClone(res) })
+  configCacheMap.set(root, { key, res: structuredClone(res) })
 }
 
 /** 让某个 root 的配置缓存立刻失效（测试与写穿用） */
 export function forgetConfig(root) {
-  configCache.delete(root)
+  configCacheMap.delete(root)
 }
 
 /** 读配置（文件不存在时返回默认值，不写盘） */
@@ -674,7 +907,7 @@ export async function loadConfig(root) {
   const file = paths(root).config
   const key = await configStamp(file)
   if (key) {
-    const hit = configCache.get(root)
+    const hit = configCacheMap.get(root)
     if (hit && hit.key === key) {
       pushPacing(hit.res.config)
       return structuredClone(hit.res)
@@ -695,6 +928,8 @@ export async function loadConfig(root) {
   }
   rememberConfig(root, key, res)
   pushPacing(res.config)
+  // 上游 1.0.7：同步读配置的地方（cue 的开关等）从这份快照拿新值，不用等下一次读盘。
+  lastConfig = res.config
   return res
 }
 
@@ -718,6 +953,8 @@ export async function updateConfig(patch, root) {
     const { config: cur } = await loadConfig(root)
     const merged = deepMerge(cur, patch && typeof patch === 'object' ? patch : {})
     const next = normalizeConfig(merged)
+    // 设置页改完立刻让同步读配置的地方（cue 的开关等）看到新值，不用等下一次读盘。
+    lastConfig = next
     // issue #128（C）：改成长周期会把阶段按新周期重算，可能比之前低。改之前把
     // 「当时的阶段」记成一条 meta，derive 的 `stagePeak` 只认这些记录。
     // 写失败不挡配置保存：少一句「曾到过」，总好过设置存不下去。
@@ -787,6 +1024,31 @@ export function inWindow(cfg, now = new Date()) {
 export function dateKey(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+/**
+ * 醒来日：跨零点窗口的 00:00–结束 这一段，算**前一天**。
+ * 12:00–02:00 的 01:30 仍属于前一天那次窗口，配额、落点、状态都按同一天算；
+ * 否则午夜一过配额就翻新，两次都可能花在凌晨，白天反而不再醒。
+ * 非跨零点窗口就是普通的 dateKey。
+ */
+export function wakeDayKey(config, d = new Date()) {
+  const w = config?.window
+  if (!Array.isArray(w) || w.length !== 2
+    || !TIME_RE.test(String(w[0] ?? '')) || !TIME_RE.test(String(w[1] ?? ''))) {
+    return dateKey(d)
+  }
+  const [sh, sm] = String(w[0]).split(':').map(Number)
+  const [eh, em] = String(w[1]).split(':').map(Number)
+  const start = sh * 60 + sm
+  const end = eh * 60 + em
+  const cur = d.getHours() * 60 + d.getMinutes()
+  if (end <= start && cur <= end) {
+    const y = new Date(d)
+    y.setDate(y.getDate() - 1)
+    return dateKey(y)
+  }
+  return dateKey(d)
 }
 
 /** 时间窗内随机一个落点（同一个 seed 稳定，便于测试） */

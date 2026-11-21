@@ -17,7 +17,10 @@
  * 「没日子的」不再只提一次，也不天天摆：记下满 7 天起，每次醒来最多提一张，
  * 提过就记 `nshow:<id> <dk>`，隔 7 天再提；划掉/放下就不再提（2026-11-12，用户 m01513）。
  * 到期的那几张照旧每次醒来都摆——有日子就有账可算。
- * update（改一句）暂不做：直接覆盖文本会把她改过什么抹掉，要做得先定好留痕的字段。
+ * 2026-11-14（用户 m00209）：一件事做了一半，目标会变、也可能只剩最后一段。
+ *   所以便条现在能**改写那一句**（update，旧文本覆盖掉、只留 revisedAt 的时间痕迹），
+ *   也能**往同一张上记进展**（log，追加不覆盖）。进展落进 `progress` 数组，
+ *   醒来那行和回翻那行都只带最近一笔——她是看着这条路走到哪儿，不是看流水账。
  *
  * 三条硬约束（从 letter.js 沿下来的同一条线）：
  *   1. **不审批**。记一张纸条不是改自己，不设关卡。
@@ -35,6 +38,7 @@ import { rootDir, readJson, writeAtomic, mutateJson } from './store.js'
 import { dateKey } from './settings.js'
 import { defineTool } from './tool.js'
 import { guardWrite } from './tenant.js'
+import { logLine } from './log.js'
 
 /** 纸条文件叫什么。**不能**叫 session-notes.json——那个是"她排队等着要说的话"。 */
 export const NOTES_FILE = 'notes.json'
@@ -50,6 +54,15 @@ export const NOTE_LIST_MAX = 20
 export const NOTE_FILTERS = ['open', 'due', 'done', 'dropped', 'all']
 // fork.57：循环纪念日过了这 many 天就算这年过完，等明年（不是欠账，不挂「晚了 N 天」）。
 const YEARLY_GRACE_DAYS = 3
+/**
+ * 一张便条最多留几笔进展（2026-11-14，用户 m00209）。
+ *
+ * 只留最近几笔：她说的是「这件事做到哪儿了」，不是要她把每天的日记抄进便条。
+ * 满了丢最旧的一笔——跨天的事靠**最近一笔**说明现在在哪，早期那些已经过去了。
+ */
+export const NOTE_PROGRESS_MAX = 5
+/** 一笔进展最多多少字。比正文短：一句进展是「做到哪」，不是「这件事是什么」。 */
+export const NOTE_PROGRESS_TEXT_MAX = 120
 
 export function notesPath(root = rootDir()) {
   return join(root, NOTES_FILE)
@@ -80,15 +93,40 @@ export function normalizeNote(raw) {
     text: text.slice(0, NOTE_TEXT_MAX),
     // 没日子就是空串，不是 null——落盘形状统一，人打开文件看得明白
     due: isDue(raw.due) ? String(raw.due) : '',
+    // 在等某件事：写一句在等什么；这类便条不用日子也会在醒来时摆出来。
+    waiting: String(raw.waiting ?? '').replace(/\s+/g, ' ').trim().slice(0, NOTE_TEXT_MAX),
+    // 划掉时顺手写的一句「怎么算完的」；不写就是空串。
+    doneNote: String(raw.doneNote ?? '').replace(/\s+/g, ' ').trim().slice(0, NOTE_TEXT_MAX),
     created: String(raw.created ?? '') || new Date().toISOString(),
     status,
     // fork.57：每年这一天都要算数（生日/纪念日）。只在有日子时有意义。
     yearly: raw.yearly === true,
     reason: raw.reason == null ? null : String(raw.reason).slice(0, 200),
     closedAt: raw.closedAt == null ? null : String(raw.closedAt),
-    // 只有 update 会写；其余时候是 null。留着它，改过的痕迹至少还在时间上
+    // 只有 update / log 会写；其余时候是 null。留着它，动过的痕迹至少还在时间上
     revisedAt: raw.revisedAt == null ? null : String(raw.revisedAt),
+    // 进展：追加进去的几笔，每笔一句话 + 记下的时刻。坏项直接丢掉，不猜。
+    progress: normalizeProgress(raw.progress),
   }
+}
+
+/** 进展数组的规整：只留形如 `{at, text}` 的，超出上限的砍最旧。 */
+export function normalizeProgress(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  const out = []
+  for (const p of list) {
+    if (!p || typeof p !== 'object') continue
+    const text = String(p.text ?? '').replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    out.push({ at: String(p.at ?? '') || new Date().toISOString(), text: text.slice(0, NOTE_PROGRESS_TEXT_MAX) })
+  }
+  return out.slice(-NOTE_PROGRESS_MAX)
+}
+
+/** 一张便条最近记下的那一笔进展（没有就是 null）。 */
+export function lastProgress(n) {
+  const list = Array.isArray(n?.progress) ? n.progress : []
+  return list.length ? list[list.length - 1] : null
 }
 
 /** `YYYY-MM-DD` 且真是那一天（2026-02-30 不算）。 */
@@ -102,6 +140,58 @@ export function isDue(v) {
 
 export function newNoteId(now = Date.now()) {
   return `note-${now}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+/** 便条在界面上的短编号：`#a1b2`。她按这个指认，不用一字不差抄原话。 */
+export function noteRef(n) {
+  const id = String(n?.id ?? '').replace(/^note-/, '')
+  return `#${(id || '?').slice(-4)}`
+}
+
+/** 最后动过：记下、改一句、记一笔进展、划掉，取最晚那次。 */
+export function lastTouched(n) {
+  const stamps = [
+    n?.created,
+    n?.revisedAt,
+    ...(Array.isArray(n?.progress) ? n.progress.map((p) => p?.at) : []),
+    n?.closedAt,
+  ]
+    .map((s) => Date.parse(String(s ?? '')))
+    .filter((ms) => Number.isFinite(ms))
+  if (!stamps.length) return ''
+  return new Date(Math.max(...stamps)).toISOString()
+}
+
+/**
+ * 时刻 → 本地日期键（`YYYY-MM-DD`）；解析不了给空串。
+ *
+ * 便条里存的是 `new Date().toISOString()`，也就是 UTC 那一刻；而人看的是**本地日历日**。
+ * 直接 `String(t).slice(0, 10)` 切出来的是 UTC 日期：东八区凌晨记下的会算成前一天，
+ * 西半球晚上记下的会算成后一天（2026-11-18，加拿大反馈：`TZ=America/Toronto` 下
+ * 「昨天」的便条被写成「2 天前」）。和 issue #19、`lib/report.js` 的 `localDay()`
+ * 是同一条规矩：先转成本地时间，再取日期。
+ */
+function dayOf(at) {
+  const ms = Date.parse(String(at ?? ''))
+  return Number.isFinite(ms) ? dateKey(new Date(ms)) : ''
+}
+
+/** 把时间写成她一眼能读的年龄：今天 / 昨天 / 3 天前 / 11-02。 */
+export function ageLabel(at, now = Date.now()) {
+  const then = dayOf(at)
+  if (!then) return ''
+  const today = dateKey(now instanceof Date ? now : new Date(now))
+  const days = daysBetween(then, today)
+  if (!Number.isFinite(days) || days <= 0) return '今天'
+  if (days === 1) return '昨天'
+  if (days < 7) return `${days} 天前`
+  return then.slice(5)
+}
+
+/** 一张便条的年龄尾注；没有时间就一个字都不加。 */
+export function touchedLabel(n, now = Date.now()) {
+  const age = ageLabel(lastTouched(n), now)
+  return age ? `（最后动过：${age}）` : ''
 }
 
 /** 两个日期键之间差几天（按本地日历日，不做时区换算）。b - a。 */
@@ -185,8 +275,10 @@ export function pickNudge(notes, now = new Date(), seen = new Map()) {
   const today = dateKey(now instanceof Date ? now : new Date(now))
   const open = []
   for (const n of notes ?? []) {
-    if (!n || n.status !== 'open' || isDue(n.due)) continue
-    const created = String(n.created ?? '').slice(0, 10)
+    if (!n || n.status !== 'open' || isDue(n.due) || n.waiting) continue
+    // 起点按**本地**日历日算：`created` 存的是 UTC 那一刻，切前 10 个字会差一天
+    // （东八区凌晨、西半球晚上），7 天冷却就会提前或推后一天。
+    const created = dayOf(n.created)
     const from = seen.get(n.id) ?? created
     if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) continue
     if (daysBetween(from, today) < NOTE_NUDGE_DAYS) continue
@@ -200,25 +292,33 @@ export function pickNudge(notes, now = new Date(), seen = new Map()) {
 /**
  * 醒来第一段：到期的纸条，以及一张没写日子的。
  *
- * 纯函数（可测），没有可摆的时返回空串——`parts.filter(Boolean)` 会自动跳过，
- * 所以没有便条的那一次唤醒一个字都不会多。
+ * 纯函数（可测），没有可摆的时返回 `{ text: '', nudgeId: '' }`——`parts.filter(Boolean)`
+ * 会自动跳过空串，所以没有便条的那一次唤醒一个字都不会多。
  *
  * 到期的那几张只列**有日子且到期**的（`due <= 今天`），过期不删，她看得见晚了几天。
  * 没日子的不再只提一次：记下满 `NOTE_NUDGE_DAYS` 天起，每满 7 天在醒来时提一张
  * （`pickNudge` 轮换，一次最多一张）；划掉/放下就不再提。
  *
- * 文案只写事实：几号、什么事、晚了几天。不写「逾期」「请尽快」，不排序成"紧急"。
+ * `nudgeId` 是**这一次真摆出来的**那张没日子的便条，没摆就是空串。
+ * 唤醒那边只按它记 `nshow:`——2026-11-21 之前用的是 `pickNudge` 的返回值，
+ * 可有到期或在等的便条时 `renderNotes` 会把没日子的那张收起来，
+ * 于是「选中」不等于「摆出来」：它被默默记下，七天冷却白白重置，那张永远轮不到。
  *
  * @param {Array} notes readNotes() 的结果（已规整）
  * @param {Date|number} [now]
  * @param {{seen?: Map<string,string>}} [opts] seen：nudgeSeen(events) 的结果
- * @returns {string}
+ * @returns {{text: string, nudgeId: string}}
  */
-export function renderNotes(notes, now = new Date(), { seen = new Map() } = {}) {
+export function wakeNotesOf(notes, now = new Date(), { seen = new Map() } = {}) {
   const today = dateKey(now instanceof Date ? now : new Date(now))
   const due = []
+  const waiting = []
   for (const n of notes ?? []) {
     if (!n || n.status !== 'open') continue
+    if (n.waiting) {
+      waiting.push(n)
+      continue
+    }
     if (!isDue(n.due)) continue
     if (n.yearly) {
       // fork.57：循环纪念日不是欠账——每年那天上桌（「就是今天」），过后三天
@@ -234,32 +334,79 @@ export function renderNotes(notes, now = new Date(), { seen = new Map() } = {}) 
     due.push({ ...n, late })
   }
 
-  // 没写日子的：一周最多提一张。pickNudge 只认满 7 天的，所以当天不会冒出来。
-  const nudge = pickNudge(notes, now, seen)
-  if (!due.length && !nudge) return ''
+  // 有到期或在等的，就把没日子的收起来；一张都没有时，才提那张隔些天提一次的。
+  const nudge = due.length || waiting.length ? null : pickNudge(notes, now, seen)
+  if (!due.length && !waiting.length && !nudge) return { text: '', nudgeId: '' }
 
   const lines = []
-  if (due.length) {
-    // 最欠的排最前：到期日早的在前，同一天按记下来的时间
+  if (due.length || waiting.length) {
+    // 最欠的排最前：到期日早的在前，同一天按记下来的时间；在等的排在到期的后面。
     due.sort((a, b) => (a.due < b.due ? -1 : a.due > b.due ? 1 : String(a.created).localeCompare(String(b.created))))
-    const shown = due.slice(0, NOTE_SHOW_MAX)
-    lines.push(`（压着${cnCount(due.length)}张便条）`)
+    waiting.sort((a, b) => String(a.created).localeCompare(String(b.created)))
+    const all = [...due, ...waiting]
+    const shown = all.slice(0, NOTE_SHOW_MAX)
+    lines.push(`（压着${cnCount(all.length)}张便条）`)
     for (const n of shown) {
+      const ref = noteRef(n)
+      const age = ageLabel(lastTouched(n), now)
+      const touched = age ? `最后动过：${age}` : ''
+      if (n.waiting) {
+        // 在等的事可能同时有到期日；两样都给她，不让她在「在等」和「到期」之间二选一。
+        const bits = []
+        if (touched) bits.push(touched)
+        if (isDue(n.due)) {
+          const late = daysBetween(n.due, today)
+          const mmdd = `${n.due.slice(5, 7)}-${n.due.slice(8, 10)}`
+          bits.push(
+            late < 0
+              ? `到期：${mmdd}（还没到）`
+              : late === 0
+                ? `到期：${mmdd}（今天）`
+                : `到期：${mmdd}，晚了${cnNum(late)}天`,
+          )
+        }
+        const mark = bits.length ? `（${bits.join('；')}）` : ''
+        lines.push(`${ref} 在等：${n.waiting}——${n.text}${mark}`)
+        continue
+      }
       const mmdd = `${n.due.slice(5, 7)}-${n.due.slice(8, 10)}`
       const tail = n.late === 0 ? '就是今天。' : `晚了${cnNum(n.late)}天。`
-      lines.push(`${mmdd} ${n.text}，${tail}`)
+      // 有进展的那张，把最近一笔缀在后面：她一眼看见的是「这十天走到哪儿」，
+      // 不是又从头读一遍这件事。只给最近一笔，不报条数（那是流水账，也是状态）。
+      const last = lastProgress(n)
+      const bits = []
+      if (last) bits.push(`最近：${last.text}`)
+      if (touched) bits.push(touched)
+      const mark = bits.length ? `（${bits.join('；')}）` : ''
+      lines.push(`${ref} ${mmdd} ${n.text}${mark}，${tail}`)
     }
-    const rest = due.length - shown.length
+    const rest = all.length - shown.length
     if (rest > 0) lines.push(`还有${cnCount(rest)}条没列出来，都在便条里。`)
   }
 
   if (nudge) {
     if (lines.length) lines.push('')
-    const mmdd = String(nudge.created ?? '').slice(5, 10)
+    // 这一行的月日也按本地日历日取：切 ISO 前 10 个字在西半球会提前一天
+    const createdDay = dayOf(nudge.created)
+    const mmdd = createdDay ? createdDay.slice(5) : String(nudge.created ?? '').slice(5, 10)
+    const age = ageLabel(lastTouched(nudge), now)
+    const touched = age ? `；最后动过：${age}` : ''
     lines.push('（便条里有一张没写日子的）')
-    lines.push(`${mmdd} 你记着：${nudge.text}（隔些天提一次）`)
+    lines.push(`${noteRef(nudge)} ${mmdd} 你记着：${nudge.text}（隔些天提一次${touched}）`)
   }
-  return lines.join('\n')
+  return { text: lines.join('\n'), nudgeId: nudge ? String(nudge.id ?? '') : '' }
+}
+
+/**
+ * 只要那一段正文的调用方（测试、观测台）用这个；唤醒那边用 `wakeNotesOf` 拿 `nudgeId`。
+ *
+ * @param {Array} notes
+ * @param {Date|number} [now]
+ * @param {{seen?: Map<string,string>}} [opts]
+ * @returns {string}
+ */
+export function renderNotes(notes, now = new Date(), opts) {
+  return wakeNotesOf(notes, now, opts).text
 }
 
 /**
@@ -272,7 +419,7 @@ const mutateNotes = (root, fn) => mutateJson(notesPath(root), fn)
  * 写一张纸条。永不抛（失败只回 note）。
  * @returns {Promise<{ok:boolean, id:string, note:string}>}
  */
-export async function addNote(root, { text, due, yearly } = {}) {
+export async function addNote(root, { text, due, yearly, waiting } = {}) {
   const body = String(text ?? '').replace(/\s+/g, ' ').trim()
   if (!body) return { ok: false, id: '', note: '空白的，没记。' }
   if (body.length > NOTE_TEXT_MAX) {
@@ -285,6 +432,10 @@ export async function addNote(root, { text, due, yearly } = {}) {
   const everyYear = yearly === true
   if (everyYear && !day) {
     return { ok: false, id: '', note: '每年都要算数的纸条得给日子（它记的是哪一天）。' }
+  }
+  const wait = String(waiting ?? '').replace(/\s+/g, ' ').trim()
+  if (wait.length > NOTE_TEXT_MAX) {
+    return { ok: false, id: '', note: `「在等什么」压到 ${NOTE_TEXT_MAX} 字以内。` }
   }
 
   try {
@@ -301,6 +452,7 @@ export async function addNote(root, { text, due, yearly } = {}) {
       text: body,
       due: day,
       yearly: everyYear,
+      waiting: wait,
       created: new Date().toISOString(),
       status: 'open',
     })
@@ -309,6 +461,7 @@ export async function addNote(root, { text, due, yearly } = {}) {
     return { ok: true, id: note.id, note: '已记。', echo: note.text }
     })
   } catch (err) {
+    logLine('warn', ['便条：记一张没成', err?.message ?? err], root)
     return { ok: false, id: '', note: '这张没记下来。' }
   }
 }
@@ -334,23 +487,28 @@ function findByText(notes, body) {
  * 她有的只是自己写过的那句话，所以按原话找；id 这条路留着，value 里还拿得到。
  * @returns {Promise<{ok:boolean, id:string, note:string}>}
  */
-export async function closeNote(root, { id, text } = {}) {
+export async function closeNote(root, { id, text, note } = {}) {
   const key = String(id ?? '').trim()
   // 和 addNote 同一个规整：落盘的字就是这么规整过的，多个空格、换行不该让她关不掉
   const body = String(text ?? '').replace(/\s+/g, ' ').trim()
+  const how = String(note ?? '').replace(/\s+/g, ' ').trim()
   if (!key && !body) return { ok: false, id: '', note: '要划掉哪一张？把当时记的那句话告诉我。' }
+  if (how.length > NOTE_TEXT_MAX) {
+    return { ok: false, id: '', note: `「怎么算完的」压到 ${NOTE_TEXT_MAX} 字以内。` }
+  }
   try {
     return await mutateNotes(root, async () => {
     const notes = await readNotes(root)
-    const hit = notes.find((n) => key && n.id === key) ?? findByText(notes, body)
+    const hit = locate(notes, { id: key, text: body })
     if (!hit) {
-      return { ok: false, id: '', note: '便条里没有这一张。要和当时记的那句话一字不差，前面的日子、后面的晚了几天都不算。' }
+      return { ok: false, id: '', note: '便条里没有这一张。可以用 #编号 指认；没有编号就把当时记的那句原话（或它开头的一段）给我。' }
     }
     if (hit.status === 'done') return { ok: true, id: hit.id, note: '已经划掉过了。' }
     // 放下了的不是「做完了」，别把「放下」改写成「划掉」（issue #82）。
     if (hit.status === 'dropped') return { ok: false, id: '', note: '这张已经放下了，不用再划。' }
     hit.status = 'done'
     hit.closedAt = new Date().toISOString()
+    if (how) hit.doneNote = how
     await writeNotes(root, notes)
     // issue #133 的 C：回执原来只有一句「已划掉。」，进回忆（lib/use.js 记的
     // `use:her_note ok …`）就是一行没有内容的账——她翻到只知道「我那天划过一张」，
@@ -358,6 +516,7 @@ export async function closeNote(root, { id, text } = {}) {
     return { ok: true, id: hit.id, note: '已划掉。', echo: `已划掉：${hit.text}` }
     })
   } catch (err) {
+    logLine('warn', ['便条：划掉没成', err?.message ?? err], root)
     return { ok: false, id: '', note: '这会儿写不进去，等一下再试。' }
   }
 }
@@ -367,22 +526,34 @@ export async function closeNote(root, { id, text } = {}) {
 // 所以对外只认原话；id 这条路留着给代码用，不进说明书。
 
 /** list 里的一行。关掉的那几种带上关掉的日期，放下的还要带上那句为什么。 */
-function listLine(n) {
+function listLine(n, now = Date.now()) {
   // closedAt 是带 Z 的 UTC 时刻，日期要按本地日历取（同 issue #19）：直接切前 10 位，
   // 东八区凌晨到早上 8 点前关掉的会写成前一天。解析不出就不写日期。
   const md = (iso) => {
     const ms = Date.parse(String(iso ?? ''))
     return Number.isFinite(ms) ? dateKey(new Date(ms)).slice(5) : ''
   }
+  const ref = noteRef(n)
+  const age = ageLabel(lastTouched(n), now)
+  const touched = age ? `最后动过：${age}` : ''
   if (n.status === 'done') {
     const at = md(n.closedAt)
-    return `✓ ${n.text}${at ? `（${at} 划掉）` : ''}`
+    const how = String(n.doneNote ?? '').trim()
+    const tail = [at ? `${at} 划掉` : '', how].filter(Boolean).join('：')
+    return `${ref} ✓ ${n.text}${tail ? `（${tail}）` : ''}`
   }
   if (n.status === 'dropped') {
     const at = md(n.closedAt)
-    return `✗ ${n.text}${at ? `（${at} 放下）` : ''}${n.reason ? `—— ${n.reason}` : ''}`
+    return `${ref} ✗ ${n.text}${at ? `（${at} 放下）` : ''}${n.reason ? `—— ${n.reason}` : ''}`
   }
-  return n.due ? `${n.due.slice(5)} ${n.text}` : `（没日子）${n.text}`
+  // 翻到一张做了一半的：把最近一笔缀在后面，才看得出「它不是又摆回来了，是往前走了」。
+  const last = lastProgress(n)
+  const bits = []
+  if (last) bits.push(`最近：${last.text}`)
+  if (touched) bits.push(touched)
+  const mark = bits.length ? `（${bits.join('；')}）` : ''
+  const head = n.waiting ? `（在等：${n.waiting}${n.due ? `；到期 ${n.due.slice(5)}` : ''}）` : n.due ? n.due.slice(5) : '（没日子）'
+  return `${ref} ${head} ${n.text}${mark}`
 }
 
 /** 还没关掉的先按到期日（没日子的排最后），关掉的按关掉的时间倒序。 */
@@ -437,12 +608,14 @@ export async function listNotes(root, { filter = 'open', offset = 0, limit = NOT
     if (!all.length) return { ok: true, text: EMPTY_LIST[f], note: '' }
     const page = all.slice(off, off + lim)
     if (!page.length) return { ok: true, text: '后面没有了。', note: '' }
-    const lines = page.map(listLine)
+    const now = Date.now()
+    const lines = page.map((n) => listLine(n, now))
     const rest = all.length - (off + page.length)
     if (off > 0) lines.unshift(`（从第${cnNum(off + 1)}张接着看）`)
     if (rest > 0) lines.push('……后面还有，没一次列完（offset 往后翻）。')
     return { ok: true, text: lines.join('\n'), note: '' }
   } catch (err) {
+    logLine('warn', ['便条：回翻没成', err?.message ?? err], root)
     return { ok: false, text: '', note: '这会儿翻不开，等一下再试。' }
   }
 }
@@ -453,8 +626,19 @@ function locate(notes, { id, text } = {}) {
   if (key) {
     const byId = notes.find((n) => n.id === key)
     if (byId) return byId
+    // `#abcd` 是她从 list / 醒来那行看到的短编号；按它指认，不用抄原话。
+    const ref = key.startsWith('#') ? key.slice(1).toLowerCase() : ''
+    if (ref) {
+      const byRef = notes.find((n) => noteRef(n).slice(1).toLowerCase() === ref)
+      if (byRef) return byRef
+    }
   }
   const body = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (body.startsWith('#')) {
+    const ref = body.slice(1).toLowerCase()
+    const byRef = notes.find((n) => noteRef(n).slice(1).toLowerCase() === ref)
+    if (byRef) return byRef
+  }
   return body ? findByText(notes, body) ?? null : null
 }
 
@@ -465,14 +649,20 @@ function locate(notes, { id, text } = {}) {
  * `due` 不给就不动日子，给空串是去掉日子，给日期是改期。
  * @returns {Promise<{ok:boolean, id:string, note:string, echo?:string}>}
  */
-export async function updateNote(root, { id, text, newText, due } = {}) {
+export async function updateNote(root, { id, text, newText, due, waiting } = {}) {
   const key = String(id ?? '').trim()
   const body = String(text ?? '').replace(/\s+/g, ' ').trim()
   const next = String(newText ?? '').replace(/\s+/g, ' ').trim()
-  if (!key && !body) return { ok: false, id: '', note: '要改哪一张？把当时记的那句话告诉我。' }
-  if (!next) return { ok: false, id: '', note: '改成什么？把新的那句话告诉我。' }
+  if (!key && !body) return { ok: false, id: '', note: '要改哪一张？可以用 #编号，或把当时记的那句话告诉我。' }
+  if (!next && waiting === undefined && due === undefined) {
+    return { ok: false, id: '', note: '改成什么？把新的那句话告诉我。' }
+  }
   if (next.length > NOTE_TEXT_MAX) {
     return { ok: false, id: '', note: `太长了，压到 ${NOTE_TEXT_MAX} 字以内。` }
+  }
+  const wait = waiting === undefined ? undefined : String(waiting ?? '').replace(/\s+/g, ' ').trim()
+  if (wait !== undefined && wait.length > NOTE_TEXT_MAX) {
+    return { ok: false, id: '', note: `「在等什么」压到 ${NOTE_TEXT_MAX} 字以内。` }
   }
   const day = due === undefined ? undefined : String(due ?? '').trim()
   if (day !== undefined && day && !isDue(day)) {
@@ -483,17 +673,59 @@ export async function updateNote(root, { id, text, newText, due } = {}) {
     const notes = await readNotes(root)
     const hit = locate(notes, { id: key, text: body })
     if (!hit) {
-      return { ok: false, id: '', note: '便条里没有这一张。要和当时记的那句话一字不差。' }
+      return { ok: false, id: '', note: '便条里没有这一张。可以用 #编号 指认，或用当时记的原话。' }
     }
     if (hit.status === 'done') return { ok: false, id: '', note: '这张已经划掉了，改不了。' }
     if (hit.status === 'dropped') return { ok: false, id: '', note: '这张已经放下了，改不了。' }
-    hit.text = next.slice(0, NOTE_TEXT_MAX)
+    if (next) hit.text = next.slice(0, NOTE_TEXT_MAX)
+    if (wait !== undefined) hit.waiting = wait
     if (day !== undefined) hit.due = day
     hit.revisedAt = new Date().toISOString()
     await writeNotes(root, notes)
     return { ok: true, id: hit.id, note: '改好了。', echo: hit.text }
     })
   } catch (err) {
+    logLine('warn', ['便条：改一句没成', err?.message ?? err], root)
+    return { ok: false, id: '', note: '这会儿写不进去，等一下再试。' }
+  }
+}
+
+/**
+ * 在一张便条上记一笔进展（2026-11-14，用户 m00209）。永不抛。
+ *
+ * 跟 update 是两件事：update 改「这件事是什么」，progress 记「做到哪儿了」。
+ * 一件事做了一半发现目标变了——先用 update 把那一句改掉，之前记的进展原样留着：
+ * 路是她自己走过来的，新写法不该把走过的脚印擦掉。
+ *
+ * 只认没关掉的那张：划掉之后就没「进展」可言了，要接着做请重新记一张。
+ * @returns {Promise<{ok:boolean, id:string, note:string, echo?:string}>}
+ */
+export async function logProgress(root, { id, text, progress } = {}) {
+  const key = String(id ?? '').trim()
+  const body = String(text ?? '').replace(/\s+/g, ' ').trim()
+  const said = String(progress ?? '').replace(/\s+/g, ' ').trim()
+  if (!key && !body) return { ok: false, id: '', note: '要往哪一张上记？把当时记的那句话告诉我。' }
+  if (!said) return { ok: false, id: '', note: '记下哪一句？做到哪儿了，一句话就行。' }
+  if (said.length > NOTE_PROGRESS_TEXT_MAX) {
+    return { ok: false, id: '', note: `一笔进展压到 ${NOTE_PROGRESS_TEXT_MAX} 字以内，说清做到哪儿就够。` }
+  }
+  try {
+    return await mutateNotes(root, async () => {
+      const notes = await readNotes(root)
+      const hit = locate(notes, { id: key, text: body })
+      if (!hit) {
+        return { ok: false, id: '', note: '便条里没有这一张。可以用 #编号 指认，或把当时记的那句原话（或开头一段）给我。' }
+      }
+      if (hit.status === 'done') return { ok: false, id: '', note: '这张已经划掉了，记不上进展。要接着做就重新记一张。' }
+      if (hit.status === 'dropped') return { ok: false, id: '', note: '这张已经放下了，记不上进展。' }
+      const at = new Date().toISOString()
+      hit.progress = normalizeProgress([...(Array.isArray(hit.progress) ? hit.progress : []), { at, text: said }])
+      hit.revisedAt = at
+      await writeNotes(root, notes)
+      return { ok: true, id: hit.id, note: '记下了。', echo: `记下一笔：${said}` }
+    })
+  } catch (err) {
+    logLine('warn', ['便条：记进展没成', err?.message ?? err], root)
     return { ok: false, id: '', note: '这会儿写不进去，等一下再试。' }
   }
 }
@@ -519,7 +751,7 @@ export async function dropNote(root, { id, text, reason } = {}) {
     const notes = await readNotes(root)
     const hit = locate(notes, { id: key, text: body })
     if (!hit) {
-      return { ok: false, id: '', note: '便条里没有这一张。要和当时记的那句话一字不差。' }
+      return { ok: false, id: '', note: '便条里没有这一张。可以用 #编号 指认，或把当时记的那句原话（或开头一段）给我。' }
     }
     if (hit.status === 'dropped') return { ok: true, id: hit.id, note: '之前就放下了。' }
     if (hit.status === 'done') return { ok: false, id: '', note: '这张已经划掉了，不用再放下。' }
@@ -530,6 +762,7 @@ export async function dropNote(root, { id, text, reason } = {}) {
     return { ok: true, id: hit.id, note: '放下了。' }
     })
   } catch (err) {
+    logLine('warn', ['便条：放下没成', err?.message ?? err], root)
     return { ok: false, id: '', note: '这会儿写不进去，等一下再试。' }
   }
 }
@@ -537,7 +770,7 @@ export async function dropNote(root, { id, text, reason } = {}) {
 /** 这一次是哪件事。没写 action 的按老路走：status=done 或只给 id 是划掉，其余是记一张。 */
 export function noteAction(args = {}) {
   const a = String(args?.action ?? '').trim()
-  if (['add', 'list', 'update', 'drop', 'done'].includes(a)) return a
+  if (['add', 'list', 'update', 'log', 'drop', 'done'].includes(a)) return a
   return isClosing(args) ? 'done' : 'add'
 }
 
@@ -553,31 +786,38 @@ export function registerNote(ctx, deps = {}) {
     defineTool({
       name: 'her_note',
       description:
-        '醒来时摆在你最前面的那叠便条：记一张还没做的事、翻一翻有哪些、划掉做完的、或者放下决定不做的。' +
-        '记的时候给 text（和日子 due，可以不给）；划掉把当时记的那句话原样放进 text，再加 status:"done"；' +
+        '醒来时摆在你最前面的那叠便条：记一张还没做的事、翻一翻有哪些、往一张上面记进展、改那一句、划掉做完的、或者放下决定不做的。' +
+        '记的时候给 text（和日子 due，可以不给）；划掉、改、放下都可以用 list 里看到的 #编号 指认，不必一字不差抄原话；' +
+        '划掉时还可以顺手写一句 note，记下「怎么算完的」；' +
         '看便条有哪些给 action:"list"（filter 可以选 open / due / done / dropped / all，列不完用 offset 往后翻）；' +
-        '改一句给 action:"update"（text 指认原来那句，newText 写新的）；' +
-        '放下给 action:"drop"（同样用 text 指认，reason 写一句为什么）。',
+        '一件事做了一半，给 action:"log"：用 #编号 或原话指认是哪一张，progress 写这一回做到哪儿了（只追一笔，不覆盖之前那些）；' +
+        '事情本身变了（目标改了、只剩最后一段），给 action:"update"：用 #编号 或原话指认，newText 写新的；只改 waiting/due 时可以不给 newText；' +
+        '放下的给 action:"drop"（同样用 #编号 或原话指认，reason 写一句为什么）。',
       parameters: toJsonSchema({
         action: {
           type: 'string',
-          enum: ['add', 'list', 'update', 'drop', 'done'],
-          description: '要做哪件事：记一张（add，不给就是这个）、翻便条（list）、改一句（update）、放下（drop）、划掉（done）。',
+          enum: ['add', 'list', 'update', 'log', 'drop', 'done'],
+          description:
+            '要做哪件事：记一张（add，不给就是这个）、翻便条（list）、记一笔进展（log）、改一句（update）、放下（drop）、划掉（done）。',
         },
         text: {
           type: 'string',
-          description: '要记下来的那件事，一句话。划掉、改、放下的时候写当时记的那句话，要一字不差。',
+          description: '要记下来的那件事，一句话。划掉、改、放下的时候用 #编号 或当时记的那句话指认。',
+        },
+        waiting: {
+          type: 'string',
+          description: '在等什么（比如「等快递」「等{T}回话」）。写了就先摆「在等」，日子 due 可以不给。',
         },
         due: {
           type: 'string',
           description:
-            '哪天该做，写成 2026-11-05。不写就不会在醒来时出现，只能自己 list 看；改一句时给空串是把日子去掉。',
+            `哪天该做，写成 2026-11-05。不写的话，记下满${cnNum(NOTE_NUDGE_DAYS)}天以后醒来时隔些天提一次（一次最多一张；写了 waiting 的不等，醒来先摆），平时自己 list 看；改一句时给空串是把日子去掉。`,
         },
         yearly: {
           type: 'boolean',
           description: '每年这一天都要算数（生日、纪念日这种）就给 true——那天它会重新上桌。给 true 的话日子必填。',
         },
-        id: { type: 'string', description: '这张纸条的编号。手里没有就不用给，给 text 就行。' },
+        id: { type: 'string', description: '这张纸条的编号，形如 #abcd。手里没有就用 text 的原话。' },
         status: { type: 'string', enum: ['done'], description: '划掉的时候给 done。' },
         filter: {
           type: 'string',
@@ -586,7 +826,15 @@ export function registerNote(ctx, deps = {}) {
         },
         offset: { type: 'integer', description: 'list 时从第几张往后翻，默认从最前面。' },
         limit: { type: 'integer', description: 'list 时一次最多列几张，默认 20。' },
-        newText: { type: 'string', description: 'update 时改成哪句话。' },
+        newText: { type: 'string', description: 'update 时改成哪句话；只改 waiting/due 时可以不给。' },
+        note: {
+          type: 'string',
+          description: 'done 时可选：顺手写一句「怎么算完的」，以后翻到才知道当时是怎么解决的。',
+        },
+        progress: {
+          type: 'string',
+          description: 'log 时这一回做到哪儿了，一句话（不超过 120 字）。只说这一步，别重述整件事。',
+        },
         reason: { type: 'string', description: 'drop 时为什么不做了，必填。' },
       }),
       output: {
@@ -612,6 +860,9 @@ export function registerNote(ctx, deps = {}) {
           if (act === 'update') {
             return [{ type: 'text', text: out.ok ? '[改好了]' : `[没改：${out.note}]` }]
           }
+          if (act === 'log') {
+            return [{ type: 'text', text: out.ok ? '[记下了]' : `[没记上：${out.note}]` }]
+          }
           if (act === 'drop') {
             return [{ type: 'text', text: out.ok ? '[放下了]' : `[没放下：${out.note}]` }]
           }
@@ -619,8 +870,11 @@ export function registerNote(ctx, deps = {}) {
             return [{ type: 'text', text: out.ok ? '[划掉了]' : `[没划掉：${out.note}]` }]
           }
           if (!out.ok) return [{ type: 'text', text: `[没记下：${out.note}]` }]
-          // 没日子的那张以后不会上桌，所以它只在这里被提这一次——这不是提醒，是入账凭证。
-          const tail = String(args?.due ?? '').trim() ? '' : '（没写日子，醒来不会出现）'
+          // 没日子的那张不按日子上桌：记下满 NOTE_NUDGE_DAYS 天以后才在醒来时轮着提（pickNudge），
+          // 回执照实说它什么时候还会出现——这不是提醒，是入账凭证。
+          // 写了日子的到那天上桌、写了 waiting 的醒来先摆（renderNotes），都不带尾巴。
+          const nudgeOnly = !String(args?.due ?? '').trim() && !String(args?.waiting ?? '').trim()
+          const tail = nudgeOnly ? `（没写日子：满${cnNum(NOTE_NUDGE_DAYS)}天以后，醒来时隔些天提一次）` : ''
           return [{ type: 'text', text: `[记下了：${out.echo ?? ''}]${tail}` }]
         },
       },
@@ -633,15 +887,18 @@ export function registerNote(ctx, deps = {}) {
           return { ok: r.ok, id: '', note: r.note, text: r.text }
         }
         if (act === 'update') {
-          return updateNote(root, { id: args?.id, text: args?.text, newText: args?.newText, due: args?.due })
+          return updateNote(root, { id: args?.id, text: args?.text, newText: args?.newText, due: args?.due, waiting: args?.waiting })
+        }
+        if (act === 'log') {
+          return logProgress(root, { id: args?.id, text: args?.text, progress: args?.progress })
         }
         if (act === 'drop') {
           return dropNote(root, { id: args?.id, text: args?.text, reason: args?.reason })
         }
         if (act === 'done') {
-          return closeNote(root, { id: args?.id, text: args?.text })
+          return closeNote(root, { id: args?.id, text: args?.text, note: args?.note })
         }
-        return addNote(root, { text: args?.text, due: args?.due, yearly: args?.yearly === true })
+        return addNote(root, { text: args?.text, due: args?.due, yearly: args?.yearly === true, waiting: args?.waiting })
       },
     }),
   )

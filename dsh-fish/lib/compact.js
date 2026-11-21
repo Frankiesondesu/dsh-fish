@@ -99,7 +99,10 @@ function stampOf(ts) {
 export function tombstoneText({ at } = {}) {
   const when = stampOf(at)
   const head = when ? `${when} 那一次` : '这一轮'
-  return `${TOMBSTONE_MARKER} ${head}是她自己醒过来看了一圈，没有开口。内容已经收起（不是没发生）——要回想那次看到过什么，用 her_recall 按这个时间翻。`
+  // 2026-11-17（用户 m03985）：原来这里写着「用 her_recall 按这个时间翻」——
+  // 真机上她几乎从不 her_recall，这句话等于给了一次她不会走的入口。
+  // 现在只说明「收起的是篇幅，不是这件事发生过」，不再替她承诺回查。
+  return `${TOMBSTONE_MARKER} ${head}她醒过来看了一圈，没有说什么（这一段收起来了）。`
 }
 
 /**
@@ -257,6 +260,9 @@ export function followWake(ctx, { rpcId = '', timeoutMs = WAKE_FOLLOW_TIMEOUT_MS
   const tools = new Set(sendTools)
   const sending = new Set() // 这一轮调了、还没等到结果的发送工具
   let toolSpoke = false
+  // 这一轮有没有动过手（任何工具，不只是发话工具）。2026-11-17（用户 m03985）：
+  // 之前只认发送工具，她默默做了件事、没说话时会被当成「什么也没干」折掉。
+  let anyTool = false
   const events = []
   let session = null
   let startSeq = -1
@@ -289,6 +295,7 @@ export function followWake(ctx, { rpcId = '', timeoutMs = WAKE_FOLLOW_TIMEOUT_MS
       spoke,
       said,
       toolSpoke,
+      anyTool,
       startSeq,
       endSeq: -1,
       events,
@@ -337,21 +344,31 @@ export function followWake(ctx, { rpcId = '', timeoutMs = WAKE_FOLLOW_TIMEOUT_MS
         }
         // 靠工具发话的渠道：发送工具成功了就是开了口，哪怕一个字的正文都没写
         const blocks = event?.data?.message?.content ?? event?.data?.content
-        if (tools.size > 0 && Array.isArray(blocks)) {
-          for (const b of blocks) if (b?.type === 'tool-call' && tools.has(String(b.name))) sending.add(String(b.id ?? ''))
+        if (Array.isArray(blocks)) {
+          for (const b of blocks) {
+            if (b?.type !== 'tool-call') continue
+            anyTool = true
+            if (tools.size > 0 && tools.has(String(b.name))) sending.add(String(b.id ?? ''))
+          }
         }
       }
       // 代码模式（run_code）里的发送走嵌套派发，模型那层的工具名是 run_code，这里按真正的工具名认
-      if (String(event?.type ?? '') === 'tool/ptc-dispatch' && tools.has(String(event?.data?.name)) && event?.data?.isError !== true) {
-        spoke = true
-        toolSpoke = true
-      }
-      if (String(event?.type ?? '') === 'tool/result' && sending.size > 0) {
-        const r = event?.data?.message ?? event?.data
-        const id = String(r?.toolCallId ?? r?.callId ?? '')
-        if (sending.delete(id) && r?.isError !== true) {
+      if (String(event?.type ?? '') === 'tool/ptc-dispatch') {
+        anyTool = true
+        if (tools.has(String(event?.data?.name)) && event?.data?.isError !== true) {
           spoke = true
           toolSpoke = true
+        }
+      }
+      if (String(event?.type ?? '') === 'tool/result') {
+        anyTool = true
+        if (sending.size > 0) {
+          const r = event?.data?.message ?? event?.data
+          const id = String(r?.toolCallId ?? r?.callId ?? '')
+          if (sending.delete(id) && r?.isError !== true) {
+            spoke = true
+            toolSpoke = true
+          }
         }
       }
     } catch (err) {
@@ -375,14 +392,40 @@ export function followWake(ctx, { rpcId = '', timeoutMs = WAKE_FOLLOW_TIMEOUT_MS
 }
 
 /**
+ * 宿主折叠校验的拒绝原文：区间里有个节点被别的折叠盖住了（宿主自己先折过一段，
+ * 或者装了万卷这类会主动折叠的插件）。
+ *
+ * 原文：`surface replace: sourceEventSeqs must include every shadowed surface node`
+ * 我们不按整句匹配——宿主改个词就认不出来了；「shadowed surface node」这一截是
+ * 这条校验独有的。
+ */
+const CONTENDED_RE = /shadowed surface node/i
+
+/**
  * 真的把一段折起来。
  *
  * @param {object} session 宿主的会话对象（`followWake` 交回来的那个）
  * @param {object} run `planWakeCompaction()` 返回的 `runs` 里的一段
+ * @param {object} [deps]
+ * @param {Function} [deps.log] 日志函数（第一参数是标题，第二参数是细节）
+ * @param {(why: 'unavailable'|'contended'|'rejected') => void} [deps.onFail]
+ *   折叠没成时报一声。'contended' = 这段已经落在别人的折叠里（宿主校验拒了）；
+ *   'unavailable' = 没有会话/程序接口；'rejected' = 宿主因为别的原因拒了。
+ *   调用方靠它把「有人先折过了」和「真出错了」分开记账。
  * @returns {Promise<boolean>} true=替换写进去了
  */
-export async function compactWake(session, plan, { log } = {}) {
-  if (!plan || !session || typeof session.append !== 'function') return false
+export async function compactWake(session, plan, { log, onFail } = {}) {
+  const failed = (why) => {
+    try {
+      onFail?.(why)
+    } catch {
+      /* 回调坏了不影响折叠本身的结果 */
+    }
+  }
+  if (!plan || !session || typeof session.append !== 'function') {
+    failed('unavailable')
+    return false
+  }
   try {
     const message = fishMessage(tombstoneText({ at: plan.at }), { rpcId: `compact-${randomUUID()}`, kind: FISH_SOURCE_KIND })
     session.append('user/message', message, {
@@ -392,7 +435,18 @@ export async function compactWake(session, plan, { log } = {}) {
     })
     return true
   } catch (err) {
-    log?.('compact · 折叠没成', String(err?.message ?? err).slice(0, 160))
+    const raw = String(err?.message ?? err)
+    // 2026-11-20（万卷/识海适配）：宿主原生压缩、或装了会主动折叠的插件时，
+    // 我们的墓碑会撞上「这段已经折过」的校验。这不是坏数据，只是这一轮没省下来；
+    // 和「宿主真拒了」分开写，不然看日志的人以为是插件坏了。
+    const contended = CONTENDED_RE.test(raw)
+    failed(contended ? 'contended' : 'rejected')
+    log?.(
+      contended
+        ? 'compact · 折叠没成：这一段已经落在别人的折叠里，跳过（历史不动，只是这段没省下来）'
+        : 'compact · 折叠没成',
+      raw.slice(0, 160),
+    )
     return false
   }
 }

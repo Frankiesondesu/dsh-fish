@@ -12,6 +12,8 @@
  */
 
 import { test } from 'node:test'
+// 固定本文件日期断言的时区，避免 CI 默认 UTC 与原始 +08:00 样本错日。
+process.env.TZ = 'Asia/Shanghai'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -113,6 +115,31 @@ test('absorb：详情/标签/热评/弹幕各取各的，一项失败不影响�
   assert.equal(p.blocked, undefined)
 })
 
+test('absorb：置顶评论单独读出来、标成置顶，顺序说明也跟着给出', async () => {
+  // 2026-11-13（issue #135）：置顶在 data.top / data.upper.top，不跟 replies 一起回来。
+  // 不读的话，她看到的评论区和网页上不是同一组。
+  const cfg = normalizeConfig({ browse: { deepRead: 2, danmaku: 0 } })
+  const c = fakeClient({
+    replies: async () => ({
+      ok: true,
+      data: [
+        { text: '普通一', like: 30 },
+        { text: '普通二', like: 55 },
+        { text: '我不同意，这里说错了', like: 4 },
+      ],
+      top: [{ text: 'UP 主把置顶写在这里', like: 400 }],
+    }),
+  })
+  const p = await absorb(c, v(), cfg)
+  assert.deepEqual(p.comments.map((x) => x.text), ['普通一', '普通二'])
+  assert.deepEqual(p.pinned.map((x) => x.text), ['UP 主把置顶写在这里'])
+  assert.equal(p.pinned[0].pinned, true)
+  const s = renderItem(p, 0)
+  assert.match(s, /\[置顶评论 400 赞\] UP 主把置顶写在这里/)
+  assert.match(s, /\[评论 30 赞\] 普通一/)
+  assert.match(s, /不是按赞数排/)
+})
+
 test('absorb：标签命中黑名单 → blocked（第二次过滤）', async () => {
   const cfg = normalizeConfig({ avoid: { keywords: ['鬼畜'] } })
   const c = fakeClient({ tags: async () => ({ ok: true, data: ['鬼畜', '音乐'] }) })
@@ -129,9 +156,28 @@ test('renderItem 只有事实，没有评价词', () => {
   assert.match(s, /〔1〕BV1xx411c7mD/)
   assert.match(s, /2分05秒/)
   assert.match(s, /标签：标签A/)
-  assert.match(s, /热评 9/)
+  assert.match(s, /评论 9 赞/)
   assert.match(s, /1:05 弹幕/)
   for (const w of ['好看', '推荐', '值得', '有意思']) assert.ok(!s.includes(w), `不该出现评价词：${w}`)
+})
+
+test('renderItem：0 赞显示 0，不显示 undefined（issue #140）', () => {
+  const p = {
+    video: v({ title: '标题', duration: 58 }), desc: '', pubdate: null, tags: [],
+    comments: [{ text: '刚发的评论', like: 0 }, { text: '有赞的评论', like: 54 }],
+    pinned: [{ text: '置顶但 0 赞', like: 0 }],
+    disputes: [{ text: '不同意见 0 赞', like: 0 }],
+    danmaku: [{ t: 3, text: '弹幕没有赞' }],
+  }
+  const s = renderItem(p, 0)
+  assert.match(s, /\[评论 0 赞\] 刚发的评论/)
+  assert.match(s, /\[评论 54 赞\] 有赞的评论/)
+  assert.match(s, /\[置顶评论 0 赞\] 置顶但 0 赞/)
+  assert.match(s, /\[不同意见 0\] 不同意见 0 赞/)
+  assert.match(s, /0:03 弹幕没有赞/)
+  assert.ok(!s.includes('undefined'), '不能把 undefined 当赞数递给她')
+  // 弹幕那行没有赞这个概念，不该被补成「0 赞」
+  assert.ok(!/0:03 弹幕没有赞.*赞/.test(s))
 })
 
 test('renderMaterial 统一套一次 debrief（素材立牌子），且超长会截断', () => {
@@ -326,6 +372,20 @@ test('阶段 1 的候选不再固定：分数并列时不会每次都是同样�
   assert.equal(list.length, 4)
   const fromOld = list.filter((x) => x.bvid.startsWith('BVold')).length
   assert.ok(fromOld < 4, `四条不该全来自入站必刷：${list.map((x) => x.bvid).join(',')}`)
+})
+
+test('候选数按 BV 去重：热门和搜索撞上同一条，只算一条（2026-11-18）', async () => {
+  const cfg = normalizeConfig({ browse: { topN: 4, keywords: ['辣'] } })
+  const same = [v({ bvid: 'BVsame' })]
+  const c = fakeClient({
+    precious: async () => ({ ok: true, data: same }),
+    popular: async () => ({ ok: true, data: same }),
+    ranking: async () => ({ ok: true, data: same }),
+    search: async () => ({ ok: true, data: same }),
+  })
+  const stats = {}
+  await candidates(c, { stage: 1 }, cfg, { rand: seededRand(), stats })
+  assert.equal(stats.total, 1, '同一条视频不该被算两次')
 })
 
 // ---------------------------------------------------------------- 她自己看（bili_look）

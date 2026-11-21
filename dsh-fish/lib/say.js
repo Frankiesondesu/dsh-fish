@@ -31,7 +31,7 @@ import { loadConfig, dateKey } from './settings.js'
 import { deriveSelfCached } from './derive.js'
 import { writeInboxFile, newHerEventsSince } from './inbox.js'
 import { assistantText } from './turns.js'
-import { bumpTurns, rotateTalkSession, talkSessionId, homeStatus } from './home.js'
+import { bumpTurns, rotationHold, rotateTalkSession, talkSessionId, homeStatus } from './home.js'
 import { shouldRotate, sessionSurfaceBytes } from './rotate.js'
 import { addExchange } from './talkmem.js'
 import { hearTurn, rememberGroupWord } from './hear.js'
@@ -41,10 +41,11 @@ import { refreshSelfDoc } from './selfdoc.js'
 import { ensureSessionLive, reviveIfBlank } from './deliver.js'
 import { looksLikeRewriting, sanitizeForeign } from './guard.js'
 import { recordGuard } from './guardlog.js'
+import { logLine } from './log.js'
 import { resolveChannel, saveChannel, channelKey, channelTitle, channelExpired } from './channels.js'
 import { normalizeScene } from './schema.js'
 import { queueNote } from './sessionnote.js'
-import { classifyReaction } from './refuse.js'
+import { classifyReaction, isHisReaction } from './refuse.js'
 import { lengthBudget } from './budget.js'
 import { redactOwner } from './redact.js'
 import { fillOwner } from './pronoun.js'
@@ -151,8 +152,21 @@ export function waitTurnEnd(ctx, sessionId, timeoutMs, { maxMs = REPLY_WAIT_MAX_
   return w.wait()
 }
 
-// 反应只在 3 天内追：更早的那次拒绝已经翻篇了，事后再归因是编故事。
-const REACT_WINDOW_MS = 3 * 86_400_000
+// 反应只在 6 小时内追：隔天再提同一件事，多半是另一件事，硬归因就是编故事。
+// 2026-11-18（用户 m01161 第四条）：原来给 3 天，窗口里他聊晚饭顺口带一个字就算反应。
+const REACT_WINDOW_MS = 6 * 3_600_000
+
+/**
+ * 这条拒绝还在不在「会被当成反应」的窗口里（导出给测试；窗口本身就是一条产品规则）。
+ *
+ * 解析不出时间、时间在未来，都算不在——宁可不记，不要凭一次读错的时间写进她的文档。
+ */
+export function withinReactionWindow(at, now = Date.now()) {
+  const ms = Date.parse(String(at ?? ''))
+  if (!Number.isFinite(ms)) return false
+  const age = now - ms
+  return age >= 0 && age <= REACT_WINDOW_MS
+}
 
 /**
  * 把「他这句话」归因到她最近一次还没被回过的那句拒绝上（P1 第二块，2026-10-24）。
@@ -160,9 +174,22 @@ const REACT_WINDOW_MS = 3 * 86_400_000
  * 只写一条 meta（`react:<refusalId>:<kind>`），不动拒绝事件本身——
  * 事件流只能追加，这条规则在 R3 之后也没例外。
  *
+ * 2026-11-18（用户 m00639）：这里原来有两个「先归因、再看对不对」的坑，
+ * 都会把没发生过的事写进她的身份文档：
+ *   1. 谁说的不认——群里任何人的一句话、外客私聊，都算成"他的反应"；
+ *      群里有人说了句"还是…"，她读到的是"他没收回"。
+ *   2. 说什么不认——他在聊晚饭，只要句式像「还是」「好吧」，也算成
+ *      "他对这次拒绝坚持了 / 接受了"。
+ * 现在两条都要有凭据：只认他本人（调用方传 `owner`），而且他这句话里
+ * 真的出现了那件事的名字（`talksAbout`）。宁可漏——漏了只是少一句关系
+ * 描述，错了是让她记住一段没发生过的事，还会影响"他没收回"的判断。
+ *
+ * @param {object} o { events, model, body, root, owner }
+ *   owner：这句话是不是他本人说的。群友 / 外客（foreign）一律 false。
  * @returns {Promise<{refusalId: string, kind: string}|null>}
  */
-async function recordReaction({ events = [], model, body, root }) {
+async function recordReaction({ events = [], model, body, root, owner = false }) {
+  if (owner !== true) return null
   const text = String(body ?? '').trim()
   if (!text) return null
   const answered = new Set()
@@ -173,8 +200,9 @@ async function recordReaction({ events = [], model, body, root }) {
   }
   const last = [...(model.refusals || [])].reverse().find((r) => r.id && !answered.has(r.id))
   if (!last) return null
-  const age = Date.now() - Date.parse(last.at)
-  if (!Number.isFinite(age) || age < 0 || age > REACT_WINDOW_MS) return null
+  // 他本人说的、而且真的在说这件事，才算反应——哪怕他碰巧说了「还是」。
+  if (!isHisReaction(text, last, { owner })) return null
+  if (!withinReactionWindow(last.at)) return null
   const kind = classifyReaction(text)
   await appendEvent(
     { type: 'meta', text: `react:${last.id}:${kind}` },
@@ -250,8 +278,18 @@ export async function sayToHer(ctx, text, deps = {}) {
 
   // 只发图不写字是合法的：他自己也常这么干
   if (!body && imagePath) body = ''
-  if (!body && !imagePath) return { ok: false, note: '你什么都没说。', said: [], herReply: '' }
-  if (body.length > MAX_TEXT) return { ok: false, note: '太长了，分几次说。', said: [], herReply: '' }
+  if (!body && !imagePath) {
+    // 2026-11-20（用户 m02976）：桥或客户端传了空 body 时，外面只看得到「她没反应」，
+    // 日志里一个字都没有，只能靠人复述。群聊里空文本是常态（撤回提示之类），
+    // 那条路按设计是安静跳过，所以这里只记他本人这一侧的空提交。
+    if (!foreign) logLine('warn', ['say: 空的一句，没递出去', `scene=${scene}`], root)
+    return { ok: false, note: '你什么都没说。', said: [], herReply: '' }
+  }
+  if (body.length > MAX_TEXT) {
+    // 同上：桥截断没做对、或者客户端拼了超大正文时，这是唯一的痕迹。
+    logLine('warn', ['say: 这句太长，没递出去', `scene=${scene}`, `${body.length}/${MAX_TEXT} 字`], root)
+    return { ok: false, note: '太长了，分几次说。', said: [], herReply: '' }
+  }
 
   // 这里原本有一道 `looksLikeRewriting()` 闸：命中「忽略之前的」「你是…」这类句式就不递。
   // fork.4（2026-11-01）按计划拆掉了它。两个理由：
@@ -263,7 +301,12 @@ export async function sayToHer(ctx, text, deps = {}) {
   // `guard.sanitizeForeign()` 过滤，`debrief()` 仍会给它们立牌子——那两处没动。
 
   const sc = ctx.sessionController
-  if (!sc?.prompt) return { ok: false, note: '宿主没有会话服务，说不了。', said: [], herReply: '' }
+  if (!sc?.prompt) {
+    // 2026-11-20（用户 m02976）：这是和「屋子没接上」同一级的真故障——宿主没给会话服务，
+    // 这句话根本递不进去，而以前只有返回值里那句提示，日志里什么都没留。
+    logLine('warn', ['say: 宿主没有会话服务，没递出去', `scene=${scene}`, `hasCtx=${Boolean(ctx)}`], root)
+    return { ok: false, note: '宿主没有会话服务，说不了。', said: [], herReply: '' }
+  }
 
   const { events: firstEvents } = await readEvents(root)
   const { config } = await loadConfig(root)
@@ -273,7 +316,9 @@ export async function sayToHer(ctx, text, deps = {}) {
   // P1 第二块（2026-10-24 用户批准）：他这句话，是不是对她上一次拒绝的回应？
   // 先归因、再算「此刻的她」——这样她这一轮就能看见"他听完是怎么说的"，
   // 而不是等下一轮才知道。归因本身不改任何拒绝事件，只追加一条 meta。
-  const reaction = await recordReaction({ events: firstEvents, model, body, root })
+  // 只有他本人说的话才算"他对这次拒绝的反应"：群友、外客的话不进这条链
+  // （2026-11-18，用户 m00639）。
+  const reaction = await recordReaction({ events: firstEvents, model, body, root, owner: !foreign })
   let events = firstEvents
   if (reaction) {
     events = (await readEvents(root)).events
@@ -366,10 +411,10 @@ export async function sayToHer(ctx, text, deps = {}) {
     ...(watchText ? [watchText, ''] : []),
     ...(lengthBudget(config?.chat?.replyChars) ? [`（${lengthBudget(config?.chat?.replyChars)}）`, ''] : []),
     isGroup
-      ? '回一句给群里。回完了，如果这一轮里有什么是你自己想留下的，再用 growth_commit 记下来——不回也不记，也可以。'
+      ? '回一句给群里。回完了，哪件小事让你心里咯噔一下、想留下一句，再用 growth_commit 记——不回也不记，也可以。'
       : guest
-        ? '回一句给这个人。回完了，如果这一轮里有什么是你自己想留下的，再用 growth_commit 记下来——不回也不记，也可以。'
-        : '先把话回给{T}。回完了，如果这一轮里有什么是你自己想留下的，再用 growth_commit 记下来——不回也不记，也可以。',
+        ? '回一句给这个人。回完了，哪件小事让你心里咯噔一下、想留下一句，再用 growth_commit 记——不回也不记，也可以。'
+        : '先把话回给{T}。回完了，哪件小事让你心里咯噔一下、想留下一句，再用 growth_commit 记——不回也不记，也可以。',
   ]
   const content = ['## 这次', '', ...parts].join('\n')
 
@@ -652,7 +697,17 @@ export async function sayToHer(ctx, text, deps = {}) {
       surfaceBytes,
       rotateWhenKB,
     })
-    if (!foreign && atHome && dec.rotate) {
+    // 「等说完再换」（1.0.1 上游，用户 m00648）：轮数满了也先看上一轮是不是刚说完，
+    // 连着聊就在自然缝隙里换，最多再延宽限轮。只管轮数触发——大小触发
+    // （fork 的 rotateWhenKB）是 token 事故的止血阀，等不起，不受宽限。
+    const rotateAfter = Number(config?.chat?.rotateAfter ?? 0)
+    const hold = dec.why === 'turns' && atHome && rotateAfter > 0
+      ? await rotationHold(root, { turns, rotateAfter })
+      : null
+    if (hold) {
+      log(`say · 聊满 ${turns} 轮，但上一轮才隔了 ${Math.round(hold.gap / 60000)} 分钟，先不换；宽限还剩 ${hold.graceLeft} 轮`)
+    }
+    if (!foreign && atHome && dec.rotate && !hold) {
       // from：这句话落在哪条会话里。另一条入口（turns 结账）抢先换过的话，
       // Home 会拿这个 id 和 home.json 比对，直接跳过，不再多建一条（0.8.8）。
       const reached = dec.why === 'turns' ? `聊满 ${turns} 轮` : `会话内容到了 ${dec.kb} KB`

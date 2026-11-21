@@ -163,7 +163,7 @@ export function registerSpace(ctx, deps = {}) {
         '把重要的东西放进你自己的文件夹里，以后还能翻出来——只属于你，重启、换会话都还在。' +
         '这是你的**资料柜**，不是你的记忆：放原文、文件、清单；你自己的看法和判断用 growth_commit 留下，才会进你的账。' +
         'put 放一段文字（同名覆盖）；append 接着写；list 翻一翻；get 读；' +
-        'save 把他发给你的文件（文本/图片/视频/音频/别的）存进来，或者存你自己 media/ 里的东西；' +
+        'save 把{T}发给你的文件（文本/图片/视频/音频/别的）存进来，或者存你自己 media/ 里的东西；' +
         'remove 删掉一个（真删，删了就没了）。' +
         '笔记一篇最多 16KB；单个文件最多 200MB、整个文件夹 2GB。' +
         '可执行文件和脚本（.exe/.bat/.ps1/.js 这些）一律不存——改了扩展名也认得出。',
@@ -177,7 +177,7 @@ export function registerSpace(ctx, deps = {}) {
           },
           name: {
             type: 'string',
-            description: '这一篇叫什么（比如「课表」「他说过的话」）。笔记会自动补 .md；保存文件时保留原扩展名。不能带路径。',
+            description: '这一篇叫什么（比如「课表」「{T}说过的话」）。笔记会自动补 .md；保存文件时保留原扩展名。不能带路径。',
           },
           text: {
             type: 'string',
@@ -185,7 +185,7 @@ export function registerSpace(ctx, deps = {}) {
           },
           path: {
             type: 'string',
-            description: 'save 的源文件完整路径——只能是他发给你的（收件箱里），或者你自己 media/ 里的。别的路径不碰。',
+            description: 'save 的源文件完整路径——只能是{T}发给你的（收件箱里），或者你自己 media/ 里的。别的路径不碰。',
           },
         },
         required: [],
@@ -215,7 +215,7 @@ export function registerSpace(ctx, deps = {}) {
               const st = await fs.stat(join(dir, ent.name))
               items.push({ name: ent.name, bytes: st.size, mtime: st.mtimeMs })
             }
-            if (!items.length) return { ok: true, text: '', note: '你的文件夹还是空的。用 put 放文字，或者 save 存他发来的文件。' }
+            if (!items.length) return { ok: true, text: '', note: '你的文件夹还是空的。用 put 放文字，或者 save 存{T}发来的文件。' }
             items.sort((a, b) => b.mtime - a.mtime)
             const show = items.slice(0, LIMITS.listMax)
             const lines = show.map((f) => `- ${f.name}（${kindOf(f.name)}，${fmtSize(f.bytes)}，${fmtTime(f.mtime)}）`)
@@ -226,7 +226,7 @@ export function registerSpace(ctx, deps = {}) {
           // ---- 存文件 ----
           if (action === 'save') {
             const src = sourceOf(root, args?.path)
-            if (!src) return { ok: false, text: '', note: '只能存他发给你的文件，或者你自己 media/ 里的东西；别的路径不碰。' }
+            if (!src) return { ok: false, text: '', note: '只能存{T}发给你的文件，或者你自己 media/ 里的东西；别的路径不碰。' }
             let st
             try { st = await fs.stat(src) } catch { return { ok: false, text: '', note: '这个路径下没有文件。' } }
             if (!st.isFile()) return { ok: false, text: '', note: '这不是一个文件。' }
