@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * index.js —— 插件入口
  *
@@ -20,6 +21,8 @@ import { registerLook } from './look.js'
 import { registerSpeak, speakOn } from './speak.js'
 import { registerRecall } from './recall.js'
 import { registerHerDiary } from './herdiary.js'
+// 1.1.0（S3-c）：翻她认识的人。形状照 herdiary——只读、参数不是路径、一次一份。
+import { registerHerPeople } from './herpeople.js'
 // 2026-11-18（用户 m01161）：立场是自动长出来的，她得能核对来源、也能整条撤掉。
 import { registerHerStance } from './stance.js'
 import { registerWatch } from './watch.js'
@@ -49,7 +52,7 @@ import { writeSelfDoc } from './selfdoc.js'
 import { claimRoot, beatRootState, releaseRoot, HEARTBEAT_MS } from './tenant.js'
 import { rootMovedAway } from './move.js'
 import { setRiskLog } from './bili.js'
-import { registerToolRestrict } from './restrict.js'
+import { registerToolRestrict, seedHerSessions, isHerSessionId } from './restrict.js'
 // `clearWakeSection` 在 dispose 里用：它挂在 system prompt 段上，是个模块级变量，
 // 停用时不清的话下次启用会带着上一次的残留（2026-10-25）。
 import { clearWakeSection, registerIdentity } from './identity.js'
@@ -66,7 +69,7 @@ export const name = 'dsh-fish'
  * 版本号，必须和 package.json 的 version 一样（test/boot.test.mjs 盯着）。
  * 不只是日志：升级自检和设置页的「检查更新」拿它当「正在跑的版本」。
  */
-export const VERSION = '1.0.7'
+export const VERSION = '1.1.2'
 
 // ⚠️ 一个数组写全，不要拆成对象
 // 2026-10-30（m02961）：`userQuestions` **不再写进 inject**。写进 inject 的东西缺一个，
@@ -94,12 +97,18 @@ export function apply(ctx, baseConfig = {}) {
   const plog = levelLog(logger)
   // 工具面收窄的结果（给自检读）。applied 是"真的挂上过几次"，
   // 不是"注册了没有"——注册了但没匹配到 agent 等于没生效，这两件事必须分开。
+  /** @type {any} */
   let restrictState = { ok: false, applied: 0, why: 'not attempted', allow: [] }
   // 多租户（2026-10-28 m01319）：这个对象是「这个实例认哪个家、它还是不是房主」的唯一真相，
   // 工具注册时按引用传下去 —— boot 之后填进来，工具执行时现读，不做拷贝。
-  const tenancy = { root, herDir: '', tenant: { ok: true, instanceId: '', why: '' } }
+  /** @type {import('./types.js').TenancyBag & { root: string, herDir: string, tenant: { ok: boolean, instanceId?: string, why?: string, owner?: any } }} */
+  const tenancy = { root, herDir: '', tenant: { ok: true, instanceId: '', why: '' }, ctx }
+  // 她是谁按会话 id 认，不按目录（2026-11-24 issue #179）：她换过工作目录之后，
+  // 写入口仍要把字写回她自己的家，而不是因为「此刻站在别处」把笔收走。
+  tenancy.isHerSession = (sessionId) => isHerSessionId(sessionId, tenancy.herDir)
   // 升级自检（2026-10-29）：`file:` 装的人常常只换了源目录，跑的还是 node_modules 里的旧副本。
   // 这里只读不写；查不到就写 skipped，不影响启动。
+  /** @type {{ upgrade: Record<string, any>, host: Record<string, any> }} */
   const install = {
     upgrade: { ok: false, skipped: true, why: '还没查', running: VERSION, source: '', sourcePath: '', profile: '', stale: false },
     // 宿主版本（2026-10-30 m03193）：package.json 的 engines.dsh 声明范围，这里运行时对一次账。
@@ -108,8 +117,12 @@ export function apply(ctx, baseConfig = {}) {
   // 宿主兼容（2026-10-30 m02961）：只在运行时探测，不写进 inject。
   // 写进 inject 的代价是「缺了就整个插件不装」——而缺的那个服务只关掉一条功能。
   const compat = { checked: false, userQuestions: false }
+  // jsconfig 的 lib 带 DOM，`setInterval` 被当成返回 number；Node 里返回的是带 unref 的
+  // Timeout 对象。这里只用到 unref，收回 any 免得类型层替 Node 做错判断。
+  /** @type {any} */
   let heartbeat = null
   let sweepTimer = null
+  /** @type {boolean} */
   let stopped = false
   // 正在认领的那次：shutdown 要等它放开，新实例才不会把旧认领读成「被占着」
   let claiming = null
@@ -154,7 +167,7 @@ export function apply(ctx, baseConfig = {}) {
       install.upgrade = await checkUpgrade({ version: VERSION })
       if (install.upgrade.stale === true) {
         const u = install.upgrade
-        logger.warn(`[dsh-fish] ${u.why}。改的是源目录，装进去的是另一份——要么 pnpm install --force，要么删掉 node_modules\\dsh-fish 再启动。`)
+        logger.warn(`[dsh-fish] ${u.why}。改的是源目录，装进去的是另一份——要么 pnpm install --force，要么删掉 node_modules\\@ssamurias\\dsh-fish 再启动（0.8.9 之前装的在 node_modules\\dsh-fish）。`)
       }
     } catch (err) {
       install.upgrade = { ...install.upgrade, skipped: true, why: String(err?.message ?? err).slice(0, 120) }
@@ -189,25 +202,26 @@ export function apply(ctx, baseConfig = {}) {
         // 那个文件、读到写了一半的）什么都不改，下一拍再看——以前这里一次 false 就永久只读，
         // 要重启 DSH 才回得来。声明文件没了或是空的（重开一局、从备份恢复都会把它带走）
         // 就用同一个 instanceId 重新占；真有别人活着占着，claimRoot 会照实拒绝。
+        const tenantStopped = () => stopped || tenancy.tenant.ok === false
         const beatOnce = async () => {
-          if (stopped || tenancy.tenant.ok === false) return
+          if (tenantStopped()) return
           const beat = await beatRootState(root, id)
-          if (stopped || tenancy.tenant.ok === false) return
+          if (tenantStopped()) return
           if (beat.state === 'lost') return lose(`声明里是 ${beat.owner}`)
           if (beat.state !== 'vacant') return
           // 声明不在了，也可能是数据目录刚被迁走（老目录改名封存，声明跟着走了）。那就不能重新占：
           // 占上以后她的写工具照样回成功，写下的东西留在老位置，重启后走指针去新位置就看不到了。
           // 和以前一样从这一拍起停写，等重启。指针这一次没读成就下一拍再看，不猜。
           const gone = await rootMovedAway(root, { since: bootAt })
-          if (stopped || tenancy.tenant.ok === false) return
+          if (tenantStopped()) return
           if (gone.state === 'unknown') return
           if (gone.state === 'moved') {
             tenancy.tenant = { ok: false, instanceId: id, why: '数据文件夹已经搬到了新位置，重启 DSH 之前这边不再写入。' }
             logger.warn('[dsh-fish] 数据目录已经迁走，停止写入，等重启')
             return
           }
-          const again = await claimRoot(root, { version: VERSION, instanceId: id, bootAt })
-          if (stopped || tenancy.tenant.ok === false) return
+          const again = await claimRoot(root, /** @type {any} */ ({ version: VERSION, instanceId: id, bootAt }))
+          if (tenantStopped()) return
           if (!again.ok) return lose(`声明没了，重新占时发现 ${again.owner?.instanceId ?? '别的实例'} 占着`)
           logger.info('[dsh-fish] 占用声明不在了，已经重新写上')
         }
@@ -322,18 +336,24 @@ export function apply(ctx, baseConfig = {}) {
     // ---- 工具面收窄：只让她看见自己的 6+1 个工具 ----
     // 必须**先于** bootstrapHome：她那条会话就是在 bootstrapHome 里被创建的，
     // agent/created 在会话开始跑第一步之前同步串行发出——晚一步就漏掉这一次。
+    // 2026-11-22：先把她已有的会话 id 读回来（home.json / channels.json）。
+    // 重启后家里那条会冷着，身份守卫要是只认「这次建出来的」，就会把她判成别人；
+    // 反过来，读回来以后 cwd 落在她屋里**但不是这些 id** 的会话（他本人的）不再被认成她。
+    try { seedHerSessions(root) } catch { /* 台账读坏了等于没读，退化成旧判据 */ }
     try {
-      const off = registerToolRestrict(ctx, {
+      const off = registerToolRestrict(ctx, /** @type {any} */ ({
+        root,
         herDir,
         extra: config?.tools?.allow ?? [],
+        bridgeDirs: config?.bridge?.dirs ?? [],
         enabled: config?.tools?.restrict !== false,
         // 0.9.0 起公开：梦默认开。issue #64：关掉「允许她记梦」时
         // 工具面也要跟着收——否则身份文档说她有、伸手却是空的。
         // her_say 不看开关，在 FISH_TOOLS 基线里（以前这里传的 proactive 早就没人读了）。
         dream: config?.dream?.enabled !== false,
         log: plog,
-        onResult: (r) => { restrictState = r },
-      })
+        onResult: (/** @type {any} */ r) => { restrictState = r },
+      }))
       if (typeof off === 'function') disposers.push(off)
     } catch (err) {
       logger.warn('[dsh-fish] 工具面收窄没挂上', err?.message ?? err)
@@ -363,7 +383,7 @@ export function apply(ctx, baseConfig = {}) {
     }
     if (stopped) return
     try {
-      const off = registerIdentity(ctx, { root, herDir, log: plog })
+      const off = registerIdentity(ctx, { root, herDir, log: plog, bridgeDirs: config?.bridge?.dirs ?? [] })
       if (typeof off === 'function') disposers.push(off)
     } catch (err) {
       logger.warn('[dsh-fish] 身份段没挂上', err?.message ?? err)
@@ -379,30 +399,31 @@ export function apply(ctx, baseConfig = {}) {
       logger.warn('[dsh-fish] 请神补挂没挂上', err?.message ?? err)
     }
 
+    /** @type {Record<string, any>} */
     let home = { ok: false, why: 'not attempted', wsId: '', sessionId: '' }
     try {
-      home = await bootstrapHome(ctx, {
+      home = await bootstrapHome(ctx, /** @type {any} */ ({
         root,
         preset: config?.tools?.preset ?? '',
         tenant: tenancy.tenant,
         log: plog,
-      })
+      }))
     } catch (err) {
-      home = { ok: false, why: String(err?.message ?? err).slice(0, 160), wsId: '', sessionId: '' }
+      home = { ok: false, why: String(/** @type {any} */ (err)?.message ?? err).slice(0, 160), wsId: '', sessionId: '' }
     }
     if (stopped) return
     // 观测台要能把「这个家在别处也开着」和普通失败分开报（2026-10-29 m02162）。
-    tenancy.home = { ok: home.ok, blocked: home.blocked === true, sessionId: home.sessionId ?? '', why: home.why ?? '' }
+    tenancy.home = /** @type {any} */ ({ ok: home.ok, blocked: home.blocked === true, sessionId: home.sessionId ?? '', why: home.why ?? '' })
     if (home.blocked === true) logger.warn(`[dsh-fish] ${home.why}`)
     else if (!home.ok) logger.warn(`[dsh-fish] 屋子没建起来：${home.why}`)
     else {
       // 屋子是空的（上一次开了但从没说过话）时，侧栏不会显示它——见 sessionVisible。
       // 启动时就叫一声，免得用户重启后以为"人不见了"。
       try {
-        const woke = await wakeIfBlank(ctx, { sessionId: home.sessionId, root, log: plog, freshOnly: !home.reused })
+        const woke = await wakeIfBlank(ctx, /** @type {any} */ ({ sessionId: home.sessionId, root, log: plog, freshOnly: !home.reused }))
         if (woke.woke) logger.info('[dsh-fish] 屋子是空的，已经叫了她一声')
       } catch (err) {
-        logger.warn(`[dsh-fish] 启动唤醒失败：${String(err?.message ?? err).slice(0, 120)}`)
+        logger.warn(`[dsh-fish] 启动唤醒失败：${String(/** @type {any} */ (err)?.message ?? err).slice(0, 120)}`)
       }
     }
 
@@ -422,7 +443,7 @@ export function apply(ctx, baseConfig = {}) {
       const found = findPocketWorkspace(ctx, config)
       const homeWs = String(home?.wsId ?? '') || String((await homeStatus(root)).wsId ?? '')
       if (found.registered && homeWs) {
-        const order = await ensurePocketOrder(ctx, { pocketWsId: found.wsId, homeWsId: homeWs })
+        const order = /** @type {any} */ (await ensurePocketOrder(ctx, { pocketWsId: found.wsId, homeWsId: homeWs }))
         if (order.retitled) logger.info('[dsh-fish] 工作园区的工作区名已统一')
         if (order.ok && order.moved) logger.info('[dsh-fish] 工作园区已排到大肥鱼的家下面')
         else if (!order.ok) logger.info(`[dsh-fish] 口袋排序跳过：${order.why}`)
@@ -476,6 +497,9 @@ export function apply(ctx, baseConfig = {}) {
           () => registerRecall(ctx, { root, reach: config?.recall }),
           // issue #7：日记不进事件流，所以她需要一个只读的窗口回头翻（her_diary）。
           () => registerHerDiary(ctx, { root }),
+          // 1.1.0（S3-c）：她认识的人也不进身份文档的全部（那一段只摆三个人一行），
+          // 想细看谁自己翻。只读，不收路径。
+          () => registerHerPeople(ctx, { root }),
           // 2026-11-18（用户 m01161）：清单上每条立场由哪几次长出来、编号是什么，
           // 只读给她看；撤销仍走她已有的 growth_commit（revise + refs 多条）。
           () => registerHerStance(ctx, { root }),
@@ -533,7 +557,7 @@ export function apply(ctx, baseConfig = {}) {
 
     // 动手回合的闸与记账（2026-11-14，用户 m01237）：只在主动回合里生效，
     // 他自己找她、定时叫醒都不经过；拿不到会话时一律放行。
-    const doingOff = registerDoingHooks(ctx, { root, log: (...a) => logger.info(...a) })
+    const doingOff = registerDoingHooks(ctx, /** @type {any} */ ({ root, log: (/** @type {any[]} */ ...a) => logger.info(...a) }))
     if (doingOff) disposers.push(doingOff)
 
     // 生物钟：把屋子信息一起传下去。她每晚醒来说话要落进**同一个**会话，
@@ -615,3 +639,4 @@ export function apply(ctx, baseConfig = {}) {
     },
   }
 }
+

@@ -16,7 +16,7 @@
 import { join } from 'node:path'
 import { deriveSelfCached, deriveSelf } from './derive.js'
 import { validateEvent, tsMs, HER_TYPES } from './schema.js'
-import { readEvents, appendEvent, rootDir, ensureHer, paths, readJson } from './store.js'
+import { readEvents, appendEvent, rootDir, ensureHer, paths, readJson, readOwner } from './store.js'
 import { loadConfig, dateKey, wakeDayKey, inWindow, pickWakeTime, updateConfig, biliOn } from './settings.js'
 import { plan } from './generator.js'
 import { findTemplate } from './events.js'
@@ -98,6 +98,26 @@ export function lastWakeAt(events = [], dk = dateKey()) {
   }
   return last
 }
+
+/**
+ * 定时刷站、安静刷用的 B 站客户端：带上登录态。
+ *
+ * 2026-11-23（用户）：匿名翻评论 B 站只回 3 条（同一条视频：匿名 data=3、登录 data=20），
+ * 所以「每条读几条热评」设成 15 也只能看到三四条，深读等于白读。
+ * `bili_look` 那条路 1.0.6 已经这么做了（`look.js` 的 `lookOnce`），这两条定时路漏了。
+ *
+ * 拿不到 `owner.json`（没扫码登录、文件坏了）就退回匿名客户端，行为和以前一样。
+ * 单测要顶掉真客户端时，调用方用 `deps.client ?? (await biliClientFor(root, log))`——
+ * 别把注入的假客户端塞进 await：一个只有 `get` 的 Proxy 会被当成 thenable，永远不 resolve。
+ * @param {string} root
+ * @param {Function} [log]
+ */
+export async function biliClientFor(root, log = () => {}) {
+  let cookie = ''
+  try { cookie = (await readOwner(root))?.cookie ?? '' } catch { cookie = '' }
+  return createClient({ cookie, log: (...a) => log?.('bili', ...a) })
+}
+
 
 const TICK_MS = 60_000
 const INITIAL_DELAY_MS = 20_000
@@ -484,6 +504,23 @@ export function startScheduler(ctx, deps = {}) {
   log.warn = deps.logWarn ?? baseLog
   log.error = deps.logError ?? (deps.logWarn ?? baseLog)
 
+  // 2026-11-21（用户 m00612）：记账用的 meta 统一走这里。以前每个调用点都
+  // `.catch(() => {})`，写盘失败一个字都不留；proactive-silent 丢了以后，
+  // 同一拍的 drive-spend 就成了孤儿（劲儿 reset 了，却看不出这一拍发生过什么）。
+  // 现在失败至少落一行 error，调用方还能拿到「到底写没写进去」。
+  const appendMeta = async (text, meta, what) => {
+    try {
+      await appendEvent({ type: 'meta', text }, meta, root)
+      return true
+    } catch (err) {
+      errorOf(log)(`${what} 没写进去`, `${err?.code ?? ''} ${String(err?.message ?? err).slice(0, 200)}`)
+      return false
+    }
+  }
+  // 测试注入点：默认还是 compact.js 的 followWake；单测可以给一个立刻返回
+  // `{ startSeq: -1 }` 的假对象，专门走「投递没落成」的记账分支。
+  const followOnce = deps.followWake ?? followWake
+
   // 每次 tick 的记忆（内存态，重启即清空；配额以 events.jsonl 为准）
   let lastTick = 0
   let running = false
@@ -634,14 +671,15 @@ export function startScheduler(ctx, deps = {}) {
     }
     // ---- 劲儿（0.9.0，用户 m02031）----
     // 用户的定案：把「什么时候开这一轮」从掷骰子换成攒劲儿。
-    //   底噪：每小时 0.08，攒到 0.8 想动一次（约 10 小时），两次至少隔两小时；
+    //   底噪：每小时 0.08，攒到 0.8 想动一次（约 10 小时）；
     //   冲动：桌上有没答的问题 +0.12、有新句子 +0.04、他回了她留的话 +0.18（封顶 +0.4）；
     //   折扣：她上一次开口没人接，底噪 ×0.7（打扰成本，Horvitz）。
-    // 骰子退役（fork.50 之前的那套 chance 掷签不再用）——劲儿决定「该不该醒」，
-    // 醒来说什么仍旧是模型的事。fork.50 的「想不想」保留，折在劲儿值上（见下）。
+    // 2026-11-22（上游 1.0.8，用户 m00851）：劲儿仍然算，但不再当硬闸——
+    // 「安静多久」才是允许开口的时间闸；否则填 30 分钟也永远到不了 0.8，
+    // 她照样十小时不醒。劲儿现在只回灌兴趣门与诊断，开不开口仍由她。
+    // fork.50 的「想不想」保留，折在劲儿值上（见下）；骰子退役。
     // 这张桌子是**判据用的摘要**，不是正文那段（正文那段在 wake() 里现算现摆）。
-    // 它决定「该不该醒」，醒来说什么仍旧是模型的事。0.9.1：pc 在函数级——
-    // proactiveSection / 结账那段都要用 sendTools / foldSilent。
+    // 0.9.1：pc 在函数级——proactiveSection / 结账那段都要用 sendTools / foldSilent。
     const gaps = curiosityOf(events, now)
     // 兴趣也算一笔冲动（2026-11-05，用户 m02031 的目标）：手上有惦记的事，
     // 更容易想开口——兴趣不只排桌面，也回灌到劲儿里。
@@ -684,6 +722,19 @@ export function startScheduler(ctx, deps = {}) {
     if (!forced) {
       // 0.9.1：seen 算不算打断安静，配置可切（桌面在函数级已算好，含上游的 wish/wall）
       drv = driveOf({ events, now, stage: model.stage, desk: driveDesk, seenCountsAsHeard: pc.idleCountsSeen, silentStreak })
+      // fork.50（2026-11-05）：「想不想」折进劲儿里——只压不抬。
+      // 劲儿自带的折扣只认「上次没人接」；刚拒绝过一件事、主动了两次没人接、
+      // 今天聊够了，这三样在这里乘进去（系数全 ≤1，地板 0.25）。
+      // 同一条立场：被冷落时她会退回一点，不是更黏。
+      // 1.0.8 合并注：上游拆掉了 `if (!drv.ready) return false` 的硬闸——它让
+      // 「安静多久」形同虚设（底噪攒到 0.8 要十小时，填 30 分钟也到不了），时间闸
+      // 只由 quietMinutes 负责。折算因此挪到 interestGateOf 之前：被冷落的她
+      // 更难为同一件事起轮（兴趣门开着时生效），只会更退、不会更黏。
+      if (st.bias && st.bias.factor < 1) {
+        const v = drv.value * st.bias.factor
+        drv = { ...drv, value: v, ready: v >= drv.threshold, why: v >= drv.threshold ? '' : `还没攒够（${v.toFixed(2)} / ${drv.threshold}）` }
+        log('drive', `想不想 ×${st.bias.factor.toFixed(2)}（${st.bias.note}）→ ${v.toFixed(2)}`)
+      }
       interestGate = interestGateOf({ events, now, config, value: drv.value })
       // 空桌不醒（0.9.0，用户 m02937）：桌上什么都没有时，劲儿再满也不起——
       // 否则她只能回一句「没什么要说的」，既占额度又在对话里留一条噪音。
@@ -701,22 +752,6 @@ export function startScheduler(ctx, deps = {}) {
         if (why !== proactiveSkip) {
           proactiveSkip = why
           log('drive', why)
-        }
-        return false
-      }
-      // fork.50（2026-11-05）：「想不想」折进劲儿里——只压不抬。
-      // 劲儿自带的折扣只认「上次没人接」；刚拒绝过一件事、主动了两次没人接、
-      // 今天聊够了，这三样在这里乘进去（系数全 ≤1，地板 0.25）。
-      // 同一条立场：被冷落时她会退回一点，不是更黏。
-      if (st.bias && st.bias.factor < 1) {
-        const v = drv.value * st.bias.factor
-        drv = { ...drv, value: v, ready: v >= drv.threshold, why: v >= drv.threshold ? '' : `还没攒够（${v.toFixed(2)} / ${drv.threshold}）` }
-        log('drive', `想不想 ×${st.bias.factor.toFixed(2)}（${st.bias.note}）→ ${v.toFixed(2)}`)
-      }
-      if (!drv.ready) {
-        if (drv.why && drv.why !== proactiveSkip) {
-          proactiveSkip = `drive ${drv.value.toFixed(2)} · ${drv.why}`
-          log('drive', proactiveSkip)
         }
         return false
       }
@@ -819,7 +854,7 @@ export function startScheduler(ctx, deps = {}) {
 
       // 投递之前先把这一轮盯起来（0.9.0 用户 m00803）。认领信号是 rpcId：
       // 每次投递一个唯一值，命中之前一律当「还没开始」，所以早挂不会认错轮。
-      const follow = followWake(ctx, { rpcId: requestId, log, sendTools: pc.sendTools })
+      const follow = followOnce(ctx, { rpcId: requestId, log, sendTools: pc.sendTools })
 
       // 2026-11-04（0.9.0 用户 m00428）：投递换成正解 —— 自建 `source.kind='fish-wake'`
       // 的消息交给 `agent.followup()`。宿主把它画成一张默认收起的折叠条，
@@ -853,12 +888,12 @@ export function startScheduler(ctx, deps = {}) {
       // 只记在 `drive-spend:` 上，不占每天几次开口的额度——额度仍按「她真的说了话」算。
       // fork.43：闹钟那一拍没花劲儿（那是她自己约的，不是攒出来的），不记。
       if (!forced) {
-        await appendEvent({ type: 'meta', text: `drive-spend:${dk}:${now}` }, { day: model.day, stage: model.stage, source: 'timer' }, root).catch(() => {})
+        await appendMeta(`drive-spend:${dk}:${now}`, { day: model.day, stage: model.stage, source: 'timer' }, 'drive-spend')
       }
       // 兴趣门也要记一笔（1.0.4 上游）：下一次从「七天没为它起过 / 今天还没起过」算。
       // 闹钟那一拍 interestGate 恒为 false（见上面 fork 的 forced 通路），自然不记。
       if (interestGate.ok) {
-        await appendEvent({ type: 'meta', text: `interest-turn:${dk}:${now}` }, { day: model.day, stage: model.stage, source: 'timer' }, root).catch(() => {})
+        await appendMeta(`interest-turn:${dk}:${now}`, { day: model.day, stage: model.stage, source: 'timer' }, 'interest-turn')
       }
       // 记在哪一条上，等这一轮**真的结束**再说（0.9.0 用户 m00803）。
       // 以前投递成功就写 `proactive-turn:`（额度+冷却），于是「醒着但没话说」也扣额度——
@@ -868,13 +903,21 @@ export function startScheduler(ctx, deps = {}) {
       void follow.done.then(async (out) => {
         clearDoingTurn(sessionId)
         try {
-          // 没认出那条 ping / 投递本身失败了：这一轮根本不存在，一个字都不该记。
+          const meta = { day: model.day, stage: model.stage, source: 'timer' }
+          // 没认出那条 ping / 投递本身失败了：这一轮根本不存在，但她已经为此
+          // 「动过」——drive-spend 在同一拍已经记了。2026-11-21（用户 m00622）：
+          // 补一条终态，让账对得上；不然劲儿 reset 了，日志里却只有一条孤零零的
+          // drive-spend。2026-11-26（用户 m00123）改记 `proactive-fail:`：
+          // 这不是她选择不说，是这一拍照没送到。
           if (!Number.isSafeInteger(out.startSeq) || out.startSeq < 0) {
-            log('proactive', `投递没有落成，这一轮不记账（${out.why ?? '没有区间'}）`)
+            const why = out.why ?? '没有区间'
+            const wrote = await appendMeta(`proactive-fail:${dk}:${now}`, meta, 'proactive fail')
+            log('proactive', wrote
+              ? `投递没有落成，这一拍记成没送到（${why}）`
+              : `投递没有落成，连「没送到」也没写进去（${why}）`)
             return
           }
-          const meta = { day: model.day, stage: model.stage, source: 'timer' }
-          // 「没什么要说的」不是开口（0.9.0 用户 m02937）：她写一句元话语
+          // 「没什么要说的」不是开口（2026-11-05，用户 m02937）：她写一句元话语
           // 交代「这轮没话说」，在文本界面上几乎不可避免；按静默记、折掉，别当一次开口。
           // 配了发送工具时正文到不了人，只认工具（0.9.1 PR #44）；没配时还是看正文。
           // 上游断流写成的那行红字也不是她开口（0.9.1：真机见过的 `❌ [ACP] stream error`）。
@@ -884,9 +927,20 @@ export function startScheduler(ctx, deps = {}) {
             : (out.spoke !== true || broken || looksLikeNothingSaid(out.said))
           // fork.43：她自己定的闹钟不占主动配额、不起冷却——turn / silent 两行都不写。
           if (!forced) {
-            // 没开口、但动过手（1.0.4 上游，用户 m03985）：这一轮不是空的，不折、也不记成
+            // 没开口、但动过手（2026-11-17，用户 m03985）：这一轮不是空的，不折、也不记成
             // 「醒着没说话」。她自己做了一件事，痕迹留在对话里；额度按「真开口」算，这里不占。
             if (quiet && out.anyTool === true) {
+              // 2026-11-26（用户 m00123）：动过手也不全是「做了件事」——配了发送工具时，
+              // 她可能正是**试着发**，而工具报错 / 到收摊都没等到结果。那既不是她选择不说，
+              // 也不是她做了别的事。单独记 `proactive-fail:`：不占开口额度、不折，
+              // 折掉她下次就忘了自己试过，会对着同一个坏接口再试一遍。
+              if (out.sendFailed === true) {
+                const wrote = await appendMeta(`proactive-fail:${dk}:${now}`, meta, 'proactive fail')
+                log('proactive', wrote
+                  ? '她想开口，没送出去（这一轮留着）'
+                  : '她想开口，没送出去，这笔也没记上')
+                return
+              }
               log('proactive', '她自己醒了一轮，做了件事，没说话（这一轮留着）')
               return
             }
@@ -897,6 +951,9 @@ export function startScheduler(ctx, deps = {}) {
             }
             await appendEvent({ type: 'meta', text: `proactive-silent:${dk}:${now}` }, meta, root).catch(() => {})
           }
+          // （1.0.8 合并注：上游在这里还有一套不带 forced 的 turn/silent 记账，与本分支
+          // 上面 fork.43 那套重复——自动合并没报冲突，这里取 fork 的（含 forced 豁免与
+          // anyTool「做了件事」分支），上游的删掉，防同一拍写两笔。）
           // 折叠只在拿到闭合区间时做：超时、或没认出那条 ping，out.endSeq 都是 -1。
           const plan = out.endSeq >= 0 && pc.foldSilent
             ? planWakeCompaction(out.events, { startSeq: out.startSeq, endSeq: out.endSeq, rpcId: requestId })
@@ -922,11 +979,7 @@ export function startScheduler(ctx, deps = {}) {
             if (contendedNoted.size > 50) contendedNoted.delete(contendedNoted.values().next().value)
             contendedNoted.add(sessionId)
             // 记账行进事件流（观测台/排查能查到），日志里另说一句（见下）
-            await appendEvent(
-              { type: 'meta', text: `compact-skipped:contended:${dk}` },
-              meta,
-              root,
-            ).catch(() => {})
+            await appendMeta(`compact-skipped:contended:${dk}`, meta, 'compact-skipped')
           }
           const tail = broken ? '，这一轮上游断流了（那行报错不算她开口）'
             : out.spoke !== true ? ''
@@ -1562,7 +1615,7 @@ export async function lookBeforeWake(root, model, config, dk, deps, log) {
       ? config
       : { ...config, browse: { ...config.browse, topN: bp.topN, deepRead: bp.deepRead } }
 
-    const client = deps.client ?? createClient({ log: (...a) => log?.('bili', ...a) })
+    const client = deps.client ?? (await biliClientFor(root, log))
     // 2026-11-17（用户）：这一趟用第几个搜索词、她最近总说到什么，都交给候选选择去用。
     const r = await gather(client, model, cfg2, {
       root,
@@ -1658,7 +1711,7 @@ export async function quietBrowse(root, model, config, dk, deps = {}, log = () =
 
   try {
     const who = typeof model === 'function' ? model() : model
-    const client = deps.client ?? createClient({ log: (...a) => log?.('bili', ...a) })
+    const client = deps.client ?? (await biliClientFor(root, log))
     // 安静刷不投递、不叫醒：翻到的东西她这一趟没看见，所以不记 `looked:`（那是
     // 「她真读过」的账，记了会把她自己去看的路挡掉），也不替她记别人的话（issue #62 第 3 条，
     // 2026-11-09 用户拍板）。自动刷自己的去重用 `browsed:`。

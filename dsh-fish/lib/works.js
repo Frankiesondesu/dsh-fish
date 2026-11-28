@@ -19,9 +19,9 @@
  *      不计分、不催下一版——「他看过了」本身就会把留下的东西变成交出去的东西。
  *   4. **不评分、不报进度**。没有好坏分数；也不写「今天做了几件」「还差多少」，
  *      只有这一版本身。她跟人说的只有「有这么一件东西」，不是进度条。
- *   5. **上限全是硬的，而且故意很松**：一天最多一件新的、一周最多三件新的、
- *      一天最多改两版、同时最多两件在手、一件 2000 字。到顶就说不行——
- *      这条线是为了不让她变成刷量的，不是催她产出。
+ *   5. **按天的上限只剩一条，而且可以调**：一天最多几版（新建、改版都算，
+ *      默认两版，设置里可改）；同时最多两件在手、一件 2000 字、一件作品 20 兆。
+ *      到顶就说不行——这条线是为了不让她变成刷量的，不是催她产出。
  *
  * 落盘形状（照 keepsake.js 的范式）：台账在根目录，正文在子目录。
  *   works.json          { version:1, items:[...] }
@@ -29,8 +29,8 @@
  *   works/<id>/v2-标题.md   ← 改过的第二版，第一版不覆盖
  */
 
-import { join, extname, isAbsolute, resolve } from 'node:path'
-import { readFile, copyFile, mkdir, stat } from 'node:fs/promises'
+import { join, extname, isAbsolute, relative, resolve, sep, basename } from 'node:path'
+import { readFile, copyFile, mkdir, rm, stat, realpath } from 'node:fs/promises'
 import { paths, readJson, writeAtomic, mutateJson } from './store.js'
 import { dateKey } from './settings.js'
 import { clipText, cleanText } from './clip.js'
@@ -41,11 +41,7 @@ export const WORK_TITLE_MAX = 40
 export const WORK_TEXT_MAX = 2000
 /** 手上最多同时两件在弄的。第三件会被挡回去。 */
 export const WORK_WIP_MAX = 2
-/** 一天最多起一件新的。 */
-export const WORK_PER_DAY = 1
-/** 一周最多起三件新的（按最近七天算）。 */
-export const WORK_NEW_PER_WEEK = 3
-/** 一件东西一天最多改两版。 */
+/** 一天最多留几版：新建与改版都算。默认两版，设置里可以调（1–20）。 */
 export const WORK_VERSIONS_PER_DAY = 2
 /** 账里最多两百件**还留着的**。放下的不算占地方——内容还在，但不挡新的。 */
 export const WORK_TOTAL_MAX = 200
@@ -81,35 +77,111 @@ export function kindOfPath(p) {
 }
 
 /**
+ * 数据目录里，算「她自己的」那几处。
+ *
+ * 这里用目录白名单，不用名字黑名单：插件以后还会往数据目录里写别的东西（日志、缓存、
+ * 备份、导出的报告），那些默认不该被当成作品收走；而「名字看着像钥匙」既拦不住起得
+ * 干净的文件（backups/owner-2026-11-20.json、keys.json），又会误伤 tokenizer.py 这种。
+ * 位置是结构，能测；名字是猜，永远慢一步。
+ */
+const OWN_DIRS = new Set(['home', 'works', 'keepsakes', 'diary'])
+
+/** 凭据类文件名：精确名单 + 扩展名。不猜词根——「名字里带 token」会连脚本一起拦。 */
+const SECRET_NAME = new Set([
+  'owner.json', 'config.json', 'instance.json', 'credentials.json',
+  'cloud-key.txt', 'cookies.txt', 'cookie.txt', '.env',
+])
+const SECRET_EXT = ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']
+
+/** 名字就是凭据的（拿的是解开链接之后的真实路径）。 */
+function looksSecret(real) {
+  const name = basename(real).toLowerCase()
+  if (!name) return true
+  if (SECRET_NAME.has(name)) return true
+  return SECRET_EXT.some((e) => name.endsWith(e))
+}
+
+/** target 落在 base 里面时，返回相对 base 的各段；不在里面（含就是 base 本身）返回 null。 */
+function partsUnder(base, target) {
+  const rel = relative(base, target)
+  if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return null
+  return rel.split(sep)
+}
+
+/** 真实路径落在数据目录的哪一处（顶层目录名）；根上、或者根本不在里面，返回 ''。 */
+function ownTop(realRoot, real) {
+  const parts = partsUnder(realRoot, real)
+  if (!parts || parts.length < 2) return ''
+  return String(parts[0]).toLowerCase()
+}
+
+/**
+ * 这份文件能不能当成作品搬进 works/。看的是**真实路径**（链接已经解开）：
+ *   - 她自己的屋子、作品、纪念品、日记（home / works / keepsakes / diary）里，什么类型都收——
+ *     她手边有什么工具，就可能留下什么：图、声音、影像、代码、脚本、表格、幻灯片都算；
+ *   - 数据目录里别处（根上的 events.jsonl、out/ 里的报告、备份……）不算她的东西，跟屋外
+ *     一个口径：只收按扩展名是图 / 声音 / 影像的；
+ *   - 凭据文件（owner.json、config.json、cookie …）不收。
+ * 返回 '' 表示能收；返回一句话表示为什么不收（这句话会拼进给她的提示里）。
+ */
+function refusal(realRoot, real) {
+  const top = ownTop(realRoot, real)
+  if (top && OWN_DIRS.has(top)) {
+    if (looksSecret(real)) return '凭据文件（owner.json、config.json、cookie 这类）不能当成作品带进来。'
+    return ''
+  }
+  if (kindOfPath(real) === 'file') return '别处的只收图、声音、影像，别的文件要在自己屋子里。'
+  return ''
+}
+
+/**
  * 把「做出来的那份文件」找出来。
  *
  * 路径可能是她所在会话的 cwd（home/）下的相对路径，也可能是工具给的绝对路径。
- * 只做两件事：确认它是文件、确认它没超过上限；真正的复制在锁里做。
+ * 做三件事：解开链接拿到真实路径、确认它能当成作品带进来（refusal）、
+ * 确认它是文件且没超过上限；真正的复制在锁里做，复制的是解开以后的那个路径。
  * 为什么允许 home 之外的绝对路径：画图/剪辑这类工具的输出目录由工具决定，
  * 不一定是她的屋子；不认就等于「放行了工具也留不下东西」。
  */
 async function resolveArtifact(root, file) {
   const raw = String(file ?? '').trim()
   if (!raw) return { ok: true, abs: '', kind: 'text', bytes: 0 }
+  // 网络共享（\\主机\共享、//主机/共享、\??\UNC\…）和设备路径（\\?\、\\.\）一律不收，
+  // 而且在碰文件系统之前就拒：对 UNC 路径 realpath / stat 会让插件进程去连那台主机的文件共享，
+  // Windows 上还可能拿当前登录用户的身份去认证。本机盘上的东西用普通的绝对路径给就行。
+  if (/^(?:[\\/]{2}|[\\/]\?\?[\\/])/.test(raw)) {
+    return { ok: false, note: '这个文件不能当成作品带进来。网络共享和设备路径不收，给本机盘上的路径。' }
+  }
   // 相对路径按两种习惯试：从她自己的屋子算（home/x.png），
   // 和从根算（home/drawings/x.png、works/<id>/v1-….md）。
   // 工具返回的路径常常是后者，她照着抄过来——只认一种会白丢一次。
   const bases = isAbsolute(raw)
     ? [raw]
     : [resolve(paths(root).herDir, raw), resolve(root, raw)]
+  const realRoot = await realpath(root).catch(() => resolve(root))
   let sawDir = false
+  let refused = ''
   for (const abs of bases) {
+    let real = ''
     try {
-      const st = await stat(abs)
+      real = await realpath(abs)
+    } catch {
+      continue // 这一种算法下没有，换下一种
+    }
+    try {
+      const st = await stat(real)
       if (!st.isFile()) { sawDir = true; continue }
+      const why = refusal(realRoot, real)
+      if (why) { refused = why; continue }
       if (st.size > WORK_FILE_MAX_BYTES) {
         return { ok: false, note: `这个文件太大了（超过 ${Math.round(WORK_FILE_MAX_BYTES / 1024 / 1024)}MB）。` }
       }
-      return { ok: true, abs, kind: kindOfPath(abs), bytes: st.size }
+      return { ok: true, abs: real, kind: kindOfPath(real), bytes: st.size }
     } catch {
       // 这一种算法下没有，换下一种
     }
   }
+  if (refused) return { ok: false, note: `这个文件不能当成作品带进来。${refused}` }
   if (sawDir) return { ok: false, note: '那个路径不是一个文件。' }
   return { ok: false, note: '翻不到那个文件。给绝对路径，或者从自己屋子算起的相对路径。' }
 }
@@ -199,7 +271,62 @@ export function findWork(items, wanted) {
 }
 
 function versionOf(item) {
-  return Array.isArray(item?.versions) ? item.versions.length : 1
+  // 版号取三处的最大值：rev（只留最后一版时 versions 只剩一行）、
+  // versions 里最后一行的版号、versions 的行数。老账没有 rev 也照样算得对。
+  // 只信 rev 会出事：开关从「只留最后一版」切回「每一版都留着」之后 rev 不再长，
+  // 下一版又会算出旧版号，把上一版的文件覆盖掉（2026-11-23 审计脚本 S2 复现）。
+  const rows = Array.isArray(item?.versions) ? item.versions : []
+  const last = rows.reduce((m, v) => Math.max(m, Number(v?.v) || 0), 0)
+  const rev = Number(item?.rev)
+  const byRev = item?.rev !== undefined && item?.rev !== null && Number.isFinite(rev) && rev >= 0 ? rev + 1 : 0
+  return Math.max(byRev, last, rows.length) || 1
+}
+
+/**
+ * 这件东西哪几天写过版。新账（只留最后一版）直接读 revDays；
+ * 老账没有这个字段就按 versions 现算——读时兼容，不迁移、不改老文件。
+ */
+function daysOn(item) {
+  const rows = Array.isArray(item?.versions) ? item.versions : []
+  const fromRows = rows.map((v) => dateKey(new Date(Number(v?.at) || 0)))
+  if (!Array.isArray(item?.revDays)) return fromRows
+  // 两边按天取较大的次数：revDays 是「每次写版都记」，versions 是「留下的那几版」。
+  // 只信 revDays 会漏掉开关切回「留每一版」之后只进 versions 的那几笔（审计 S3）。
+  const counts = new Map()
+  for (const d of item.revDays) {
+    const k = String(d)
+    counts.set(k, (counts.get(k) || 0) + 1)
+  }
+  const rowCounts = new Map()
+  for (const d of fromRows) rowCounts.set(d, (rowCounts.get(d) || 0) + 1)
+  const out = []
+  for (const [d, n] of counts) out.push(...Array(Math.max(n, rowCounts.get(d) || 0)).fill(d))
+  for (const [d, n] of rowCounts) if (!counts.has(d)) out.push(...Array(n).fill(d))
+  return out
+}
+
+/**
+ * 只留最后一版时，把被换下去的那几份文件删掉。
+ *
+ * 顺序是**先写台账、再尽力删**：删失败只当磁盘上多留一份，不能回头把账写坏。
+ * 只删 works/<id>/ 里、而且确实登记在旧 versions 行里的相对路径——台账里的 file
+ * 不是通行证，不允许借它删到别处去。
+ */
+async function dropOldFiles(root, id, files) {
+  const base = resolve(workDir(root, id))
+  const top = resolve(root)
+  for (const rel of Array.isArray(files) ? files : []) {
+    const p = String(rel ?? '')
+    if (!p) continue
+    const abs = resolve(root, p)
+    if (abs === base || abs === top) continue
+    if (!abs.startsWith(base + sep) || !abs.startsWith(top + sep)) continue
+    try {
+      await rm(abs, { force: true })
+    } catch {
+      // 删不掉就留着：账里已经不认它了，磁盘上多一份不算坏账。
+    }
+  }
 }
 
 function fileText({ title, intent, version, at, body }) {
@@ -224,6 +351,8 @@ function fileText({ title, intent, version, at, body }) {
  * @param {string} [o.basedOn] 也可以给 id
  * @param {string[]} [o.refs] 做它的时候她说的那几句话（事件 id）
  * @param {boolean} [o.newName] 改版时顺手换个名字（默认不换）
+ * @param {number} [o.versionsPerDay] 一天最多几版（含当天第一版）；不给就用老默认 2
+ * @param {boolean} [o.keepVersions] 每一版都留着（默认 true）；false = 只留最后一版
  * @param {number} [o.now]
  * @returns {Promise<{ok:boolean,id?:string,version?:number,state?:string,note:string}>}
  */
@@ -235,9 +364,17 @@ export async function makeWork(root, {
   basedOn = '',
   refs = [],
   newName = false,
+  versionsPerDay = WORK_VERSIONS_PER_DAY,
+  keepVersions = true,
   now = Date.now(),
 } = {}) {
   const t = String(title ?? '').trim()
+  // 一天几版跟设置走（2026-11-23，用户 m01320）。默认仍是 2；夹到 1–20，
+  // 让直接调 makeWork 的测试和别的调用点也不会写出界。
+  const versionsCap = Math.min(20, Math.max(1, Math.round(Number(versionsPerDay) || WORK_VERSIONS_PER_DAY)))
+  // 只留最后一版（2026-11-23，issue #176 / 用户 m01616）：只有明确 false 才生效，
+  // 老配置、坏值都还是「每一版都留着」。
+  const keepOnly = keepVersions === false
   const body = cleanText(String(text ?? '')).trim()
   const aim = oneLine(intent)
   const art = await resolveArtifact(root, file)
@@ -256,6 +393,9 @@ export async function makeWork(root, {
   // 全部校验与写盘都放在同一把锁里：她可能在同一轮里同时发两个 her_make，
   // 版本号、上限、文件名都必须按「锁里的那一份账」算，不能按锁外的快照算。
   let out = { ok: false, note: '没写成。' }
+  // 只留最后一版时，被换下去的文件先记下来，台账写完再尽力删。
+  let dropped = []
+  let droppedId = ''
   await mutateJson(worksFile(root), async () => {
     const fresh = await readWorks(root)
     const wanted = basedOn || t
@@ -273,27 +413,19 @@ export async function makeWork(root, {
       out = { ok: false, note: `家里已经留了 ${WORK_TOTAL_MAX} 件了。放下几件以前不想再弄的，它们就不占地方了。` }
       return
     }
-    // 一天一件新的、一周三件新的：按**建件**的本地日期数，改版另算。
-    if (!parent) {
-      const bornToday = fresh.items.filter((it) => dateKey(new Date(Number(it.createdAt) || 0)) === dk).length
-      if (bornToday >= WORK_PER_DAY) {
-        out = { ok: false, note: '今天已经起过一件了。想接着弄，就改手上那件；不然搁到明天。' }
-        return
-      }
-      const bornThisWeek = fresh.items.filter((it) => (
-        Math.max(Number(it.createdAt) || 0, 0) >= at - 7 * DAY
-      )).length
-      if (bornThisWeek >= WORK_NEW_PER_WEEK) {
-        out = { ok: false, note: '这七天里起的东西够多了。先把手上的弄完，或者搁一搁。' }
-        return
-      }
-    }
-    // 改版也有一天上限：一天两版，急事也一样。
+    // 按天的上限只剩「几版」：新建与改版都算，默认两版（可在设置里调）。
+    // 只留最后一版时 versions 只剩一行，不能再按行数数——改按 revDays 数，
+    // 老账没有 revDays 就按 versions 现算（daysOn 两样都认）。
     const versionsToday = fresh.items.reduce((n, it) => (
-      n + (Array.isArray(it.versions) ? it.versions.filter((v) => dateKey(new Date(Number(v?.at) || 0)) === dk).length : 0)
+      n + daysOn(it).filter((d) => d === dk).length
     ), 0)
-    if (parent && versionsToday >= WORK_VERSIONS_PER_DAY) {
-      out = { ok: false, note: `今天已经改过 ${WORK_VERSIONS_PER_DAY} 版了。剩下的明天再动。` }
+    if (versionsToday >= versionsCap) {
+      out = {
+        ok: false,
+        note: parent
+          ? `今天已经改过 ${versionsCap} 版了。剩下的明天再动。`
+          : `今天已经留下 ${versionsCap} 版了。剩下的明天再来。`,
+      }
       return
     }
     if (!parent) {
@@ -330,27 +462,40 @@ export async function makeWork(root, {
       ? { v: version, at, kind, file: rel, title: finalTitle, chars: body.length, caption: body, bytes: art.bytes }
       : { v: version, at, kind: 'text', file: rel, title: finalTitle, chars: body.length }
 
-    const patch = (item) => ({
-      ...item,
-      title: finalTitle,
-      intent: aim || item?.intent || '',
-      kind,
-      state: 'wip',
-      updatedAt: at,
-      day: item?.day || dk,
-      line: oneLine(body) || `（${KIND_TEXT[kind] || KIND_TEXT.file}）`,
-      refs: Array.isArray(refs) && refs.length ? refs.slice(0, 6) : item?.refs || [],
-      versions: [
-        ...(Array.isArray(item?.versions) ? item.versions : []),
-        versionRow,
-      ],
-    })
+    const patch = (item) => {
+      const oldRows = Array.isArray(item?.versions) ? item.versions : []
+      const next = {
+        ...item,
+        title: finalTitle,
+        intent: aim || item?.intent || '',
+        kind,
+        state: 'wip',
+        updatedAt: at,
+        day: item?.day || dk,
+        line: oneLine(body) || `（${KIND_TEXT[kind] || KIND_TEXT.file}）`,
+        refs: Array.isArray(refs) && refs.length ? refs.slice(0, 6) : item?.refs || [],
+        versions: keepOnly ? [versionRow] : [...oldRows, versionRow],
+      }
+      // rev = 改过几次（第一版是 0，所以版号 = rev + 1）；
+      // revDays = 每次写版的本地日期键，用来数一天几版。
+      // 两头都**每次都记**，不只在「只留最后一版」时：开关可能来回切，切回「留每一版」
+      // 之后若停记，versionOf 会算错版号（撞号覆盖）、daysOn 会少算当天版数（上限放水）。
+      // 老账第一次记时，原来那几版按 versions 现算补进 revDays，不迁移文件。
+      next.rev = version - 1
+      next.revDays = [...daysOn(item), dk]
+      return next
+    }
 
     if (parent) {
       const idx = fresh.items.findIndex((it) => it.id === parent.id)
       // 两次写撞在一起时，parent 可能已经被删了：退化成新的一件，不丢内容。
       if (idx >= 0) {
-        fresh.items[idx] = patch(fresh.items[idx])
+        const before = fresh.items[idx]
+        fresh.items[idx] = patch(before)
+        if (keepOnly) {
+          dropped = (Array.isArray(before.versions) ? before.versions : []).map((v) => String(v?.file ?? '')).filter(Boolean)
+          droppedId = workId
+        }
         await writeAtomic(worksFile(root), JSON.stringify({ version: 1, items: fresh.items }))
         out = {
           ok: true,
@@ -386,6 +531,8 @@ export async function makeWork(root, {
       note: `留下了《${finalTitle}》。`,
     }
   })
+  // 台账已经落好；旧文件删不掉也不回头改账。
+  if (dropped.length) await dropOldFiles(root, droppedId, dropped)
   return out
 }
 
@@ -435,6 +582,10 @@ export async function readWorkText(root, { title = '', id = '', version = 0 } = 
   const one = versions.find((v) => Number(v?.v) === want)
   if (asked && !one) {
     // 要第 9 版却只有两版：明说，不要拿最后一版冒充——她会以为自己在改那一版。
+    // 只留最后一版的账（有 revDays）：旧版是真的删掉了，别再说「一共 M 版」。
+    if (Array.isArray(item.revDays)) {
+      return { ok: false, note: `《${item.title}》只留现在这一版（第 ${versionOf(item)} 版），旧版不再保留。` }
+    }
     return { ok: false, note: `《${item.title}》没有第 ${want} 版，一共 ${versions.length || 1} 版。` }
   }
   const use = one ?? versions[versions.length - 1]

@@ -347,7 +347,7 @@ async function buildStatus() {
   const ts = ms => ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : ''
   return {
     at: Date.now(),
-    plugin: { version: pkg.version || '?', processVersion: inst.version || '', upstream: 'v1.0.7（47 提交，11-21 合入）' },
+    plugin: { version: pkg.version || '?', processVersion: inst.version || '', upstream: 'v1.1.2（94 提交，11-28 合入）' },
     dsh: { bootAt: ts(bootAt), running: !!bootAt },
     restartNeeded,
     restartWhy: restartNeeded

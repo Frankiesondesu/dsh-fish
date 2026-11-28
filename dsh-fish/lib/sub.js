@@ -20,6 +20,7 @@ import { defineTool } from './tool.js'
 import { guardWrite } from './tenant.js'
 import { logLine } from './log.js'
 import { toJsonSchema } from './toolschema.js'
+import { materialFlash } from './cue.js'
 
 /** 一次最多给几句。多了就变成"看全片"了。 */
 export const SUB_MAX = 3
@@ -461,7 +462,12 @@ export function registerSub(ctx, deps = {}) {
           root,
           model: deps.model,
         })
-        return { ok: r.ok, text: r.text, note: r.note }
+        // 她正在读的这一段，若碰上了还悬着的事，就附一行在字幕后面——
+        // 当轮就能看到，不用等下一次醒来（1.0.8，用户 m02704）。
+        const flash = r.ok && r.text
+          ? await materialFlash({ root, text: r.text, materialId: `bili_sub:${String(args?.bvid ?? '')}:${String(args?.from ?? '')}` }).catch(() => '')
+          : ''
+        return { ok: r.ok, text: r.text + flash, note: r.note }
       },
     }),
   )
@@ -470,7 +476,7 @@ export function registerSub(ctx, deps = {}) {
 /** 没有 tenancy（单测、老调用）时自己拼一个，理由同 look.js 的 tenancyOf。 */
 function tenancyOf(root, tenancy) {
   if (tenancy && typeof tenancy === 'object') {
-    return { root, herDir: String(tenancy.herDir ?? ''), tenant: tenancy.tenant ?? { ok: true } }
+    return { root, herDir: String(tenancy.herDir ?? ''), tenant: tenancy.tenant ?? { ok: true }, ctx: tenancy.ctx }
   }
   return { root, herDir: '', tenant: { ok: true } }
 }

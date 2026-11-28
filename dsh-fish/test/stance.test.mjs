@@ -15,6 +15,7 @@ import {
   STANCE_PROMPT_MAX,
 } from '../lib/stance.js'
 import { buildSections, personaLine } from '../lib/persona.js'
+import { deriveSelf, DAY_MS } from '../lib/derive.js'
 
 // 2026-10-25 用户拍板「方案二」：四道门不再加门，走完之后长一张立场清单。
 // 这些用例锁的是三件事——什么算立场、什么才算「站住」、清单怎么摆进身份文档。
@@ -138,7 +139,7 @@ test('立场段是核心段：预算只有 1 也还在', () => {
   assert.ok(text.includes('我不想再看那些评论了'))
 })
 
-test('观测台字段：/memory 与 /state 都从 stance.js 取数', () => {
+test('观测台字段：/memory 与 /state 都从 stance.js 取数', async () => {
   const sum = stanceSummary([{ kind: 'never', text: 'x', backed: true }, { kind: 'like', text: 'y', backed: false }])
   assert.equal(sum.stanceCount, 2)
   assert.equal(sum.stanceNevers, 1)
@@ -146,7 +147,8 @@ test('观测台字段：/memory 与 /state 都从 stance.js 取数', () => {
   assert.equal(sum.stanceBacked, 1)
   assert.deepEqual(sum.stanceFirst, { kind: 'never', text: 'x' })
 
-  const observe = read('lib/observe.js')
+  const { readObserveSource } = await import('../test-support/observe-source.mjs')
+  const observe = await readObserveSource()
   assert.ok(observe.includes("from './stance.js'"))
   assert.ok(/stanceCount:\s*buildStances\(m\)\.length/.test(observe), '/state 要有 stanceCount')
   assert.ok(observe.includes('...stanceSummary(buildStances(model))'), '/memory 要把摘要并进 sections')
@@ -165,8 +167,9 @@ test('立场三种写法：还没开始 / 走完 0 条 / 已有条数', () => {
   assert.ok(!c.includes('回应采纳'), '「回应采纳」这一行已经删掉')
 })
 
-test('/state 给出 stanceReady，且不再有 capabilityOf', () => {
-  const o = read('lib/observe.js')
+test('/state 给出 stanceReady，且不再有 capabilityOf', async () => {
+  const { readObserveSource } = await import('../test-support/observe-source.mjs')
+  const o = await readObserveSource()
   assert.ok(/stanceReady:\s*gatesDone\(m\)/.test(o), '/state 要给 stanceReady')
   assert.ok(!o.includes('capabilityOf'))
   assert.equal(fs.existsSync(new URL('../lib/capability.js', import.meta.url)), false)
@@ -197,7 +200,7 @@ test('原理页给「立场」单独一张卡，且不再有「从计次到能�
   assert.ok(!c.includes("'从计次到能力'"))
 })
 
-test('立场之间会打架：后来的算数，判不出先后就两条都不要', () => {
+test('立场之间会打架：后来的算数；判不出先后就两条都留着，交给冲突块', () => {
   const basis = (text, since) => ({ id: `b_${Math.random().toString(36).slice(2)}`, text, since, status: 'active', mentions: 3, verified: 0 })
   const model = (bs) => ({ stage: 4, stageForced: false, beliefs: bs, scars: [] })
   // 同话题：早期「我绝不吃辣」+ 后来「我喜欢吃辣」→ 只留新的，并标 changedFrom
@@ -206,12 +209,44 @@ test('立场之间会打架：后来的算数，判不出先后就两条都不�
   assert.equal(r[0].kind, 'like')
   assert.equal(r[0].changedFrom, '我绝不吃辣。')
   assert.ok(stanceLine(r[0]).includes('这件事我改过口'))
-  // 时间相同：判不出先后 → 两条都不在
+  // 时间相同：判不出先后 → 两条都留，互指，不挂 changedFrom
   const same = buildStances(model([basis('我绝不吃辣。', '2026-10-01T00:00:00Z'), basis('我喜欢吃辣。', '2026-10-01T00:00:00Z')]))
-  assert.equal(same.length, 0)
-  // 时间缺失：同样不替她选
+  assert.equal(same.length, 2)
+  assert.ok(same.every((s) => s.conflictWith), '两条互相指认')
+  assert.ok(same.every((s) => s.changedFrom === undefined), '没改过口，不许标改口')
+  const fresh = stanceSection(same, { now: Date.parse('2026-10-02T00:00:00Z') })
+  assert.ok(fresh.includes('这两句对不上'))
+  assert.ok(fresh.includes('你还没定'))
+  assert.ok(fresh.includes('growth_commit'), '教她怎么收掉一边')
+  // 时间缺失：同样不替她选，两条都留
   const noTime = buildStances(model([basis('我绝不吃辣。'), basis('我喜欢吃辣。', '2026-10-20T00:00:00Z')]))
-  assert.equal(noTime.length, 0)
+  assert.equal(noTime.length, 2)
+  assert.ok(noTime.every((s) => s.conflictWith))
+})
+
+test('冲突的一方被后来的判断挤掉后，另一方不留悬空的 conflictWith', () => {
+  const basis = (text, since) => ({ id: `b_${Math.random().toString(36).slice(2)}`, text, since, status: 'active', mentions: 3, verified: 0 })
+  // A/B 判不出先后 → 互相指认；C 后来居上挤掉 A，B 的标记必须跟着清掉。
+  const r = buildStances({ stage: 4, stageForced: false, scars: [], beliefs: [
+    basis('我绝不吃辣。', '2026-10-01T00:00:00Z'),
+    basis('我喜欢吃辣。', '2026-10-01T00:00:00Z'),
+    basis('我宁愿吃辣。', '2026-10-20T00:00:00Z'),
+  ] })
+  assert.equal(r.length, 2)
+  assert.ok(r.every((s) => s.kind === 'like'))
+  assert.ok(r.every((s) => s.conflictWith === undefined), '旧冲突伙伴已不在清单里，不能再挂着')
+  assert.ok(!stanceSection(r).includes('这两句对不上'), '没有成对的冲突，就不摆冲突块')
+})
+
+test('组里挑代表：按时间取最新，不按传入顺序取最后一条', () => {
+  const b = (id, since) => ({ id, text: '我喜欢吃辣。', since, status: 'active', mentions: 5, verified: 0 })
+  // 故意把最旧的放在最后：代表句与 since 都不能跟着传入顺序退回旧日期。
+  const r = buildStances({ stage: 4, stageForced: false, beliefs: [
+    b('b1', '2026-10-20T00:00:00Z'),
+    b('b2', '2026-10-01T00:00:00Z'),
+  ], scars: [] })
+  assert.equal(r.length, 1)
+  assert.equal(r[0].since, '2026-10-20T00:00:00Z')
 })
 
 test('上限：内部 12 条、写进提示词 8 条', () => {
@@ -221,6 +256,7 @@ test('上限：内部 12 条、写进提示词 8 条', () => {
   for (let i = 0; i < 10; i++) many.push({ kind: 'never', text: `我不做第${i}种事。`, scars: 9 - i, mentions: 0, verified: 0 })
   const bullets = stanceSection(many).split(String.fromCharCode(10)).filter((x) => x.startsWith('- '))
   assert.equal(bullets.length, 8)
+  assert.ok(stanceSection(many).includes('还有 2 条没摆出来'), '排到 9 条以后的要留一句，不许静默消失')
 })
 
 // ---- 0.9.7 U2/U3：拒绝升格成立场（用户 m01175 担心"拒绝无限叠加"）----
@@ -364,12 +400,13 @@ test('「我喜欢…」和同一件事的拒绝才是反向：照旧后来的�
   }))
   assert.deepEqual(earlier.map((s) => s.kind), ['like'])
   assert.ok(stanceLine(earlier[0]).includes('这件事我改过口'))
-  // 比不出先后 → 两条都不进，不替她选
+  // 比不出先后 → 两条都留，交给冲突块，不替她选
   const tie = buildStances(model({
     beliefs: likes(['2026-10-02T10:00:00Z', '2026-10-05T10:00:00Z']),
     refusals: refusals(['2026-10-01T10:00:00Z', '2026-10-03T10:00:00Z', '2026-10-05T10:00:00Z']),
   }))
-  assert.equal(tie.length, 0)
+  assert.deepEqual(tie.map((s) => s.kind).sort(), ['like', 'refused'])
+  assert.ok(tie.every((s) => s.conflictWith))
 })
 
 test('升格之后「你拒绝过」不再重复摆同一件事', () => {
@@ -716,3 +753,157 @@ test('同一件事拒绝了两次、第二次把话说长了：头一句认得�
   assert.equal(r[0].kind, 'refused')
   assert.equal(r[0].object, '看你推给我的那些视频，一看就到半夜，眼睛疼', '代表句取组里第一条的那件事')
 })
+
+// ---- 2026-11-23（外部报告：revise 让立场静默消失，修 A+B） ----
+// 报告里的形状：为压字数把五条立场各 revise 一次（verdict=refined，同一句话压短），
+// her_stance 从 6 条掉到 1 条，身份文档「我站哪边」898 字掉到 203 字，中间不报错。
+// 根因是三条叠加：mention 池不收 revise 句、refined 的旧句立刻退出在用名单、
+// 疤只跟代表句比。修法是把 refined 的旧句当影子带回来（不算第二条判断，只供背书），
+// 疤改成跟整组比。下面四条锁住这几种形状。
+
+test('改写只换措辞：旧句上的 mentions 继续算数（修 B）', () => {
+  const r = buildStances(model({
+    beliefs: [
+      belief('我不想把我的判断交给他拿去当测试题。', {
+        id: 'old', status: 'refined', mentions: 4, since: '2026-10-01T10:00:00Z',
+      }),
+      belief('我不做别人的测试题。', {
+        id: 'new', mentions: 1, verified: 1, refs: ['old'], since: '2026-10-20T10:00:00Z',
+      }),
+    ],
+  }))
+  assert.equal(r.length, 1, '压短之后措辞差得远，但旧句的背书还在，不该掉')
+  assert.equal(r[0].mentions, 5, '旧句 4 次 + 新句 1 次')
+  assert.deepEqual(r[0].members, ['new', 'old'], 'her_stance 明细要能追到旧说法')
+  assert.equal(r[0].text, '我不做别人的测试题。', '代表句仍是现在这一句')
+})
+
+test('改写只换措辞：旧句上的疤继续算数（修 A+B）', () => {
+  const r = buildStances(model({
+    beliefs: [
+      belief('我不想把我的判断交给他拿去当测试题。', {
+        id: 'old', status: 'refined', mentions: 1, since: '2026-10-01T10:00:00Z',
+      }),
+      belief('我不做别人的测试题。', {
+        id: 'new', mentions: 1, verified: 1, refs: ['old'], since: '2026-10-20T10:00:00Z',
+      }),
+    ],
+    // 疤的 quote 挂的是旧句原文；新句跟它只有 0.308，不修就背不上。
+    scars: [{ quote: '我不想把我的判断交给他拿去当测试题。', reaction: 'insist' }],
+  }))
+  assert.equal(r.length, 1)
+  assert.equal(r[0].scars, 1, '疤是「这件事上栽过一次」，不是「这一句话被顶回来过」')
+})
+
+test('refuted 的旧句不会借 refs 链回到清单', () => {
+  const r = buildStances(model({
+    beliefs: [
+      belief('我不想把我的判断交给他拿去当测试题。', {
+        id: 'old', status: 'refuted', mentions: 4, verified: 2, since: '2026-10-01T10:00:00Z',
+      }),
+      belief('我不做别人的测试题。', {
+        id: 'new', mentions: 1, refs: ['old'], since: '2026-10-20T10:00:00Z',
+      }),
+    ],
+  }))
+  assert.deepEqual(r, [], '真撤掉的那条不许回来')
+})
+
+test('改写两次：整条链的背书都算数，不只看上一句', () => {
+  const r = buildStances(model({
+    beliefs: [
+      belief('我不想把我的判断交给他拿去当测试题。', {
+        id: 'a', status: 'refined', mentions: 3, since: '2026-10-01T10:00:00Z',
+      }),
+      belief('我不想把判断给他当测试题。', {
+        id: 'b', status: 'refined', mentions: 1, refs: ['a'], since: '2026-10-10T10:00:00Z',
+      }),
+      belief('我不做别人的测试题。', {
+        id: 'c', mentions: 1, refs: ['b'], since: '2026-10-20T10:00:00Z',
+      }),
+    ],
+  }))
+  assert.equal(r.length, 1)
+  assert.equal(r[0].mentions, 5)
+  assert.deepEqual(r[0].members, ['c', 'b', 'a'])
+})
+
+// 2026-11-24（外部报告续）：修 B 之前只在堆出来的 beliefs 上测过——`deriveSelf()` 交给
+// `buildStances()` 的 `beliefs` 只含还在用的判断，被 revise 改成 refined 的旧句压根没传进去，
+// 影子链在真实路径上永远没有起点。阿留那五条"升级了也没回来"就是这个原因。
+test('真实链路：deriveSelf 之后 revise 改短，立场靠旧句的疤站住', () => {
+  const T0 = Date.parse('2026-10-01T00:00:00Z')
+  const at = (day) => new Date(T0 + (day - 1) * DAY_MS).toISOString()
+  const ev = (id, type, day, text, extra = {}) => ({
+    id,
+    ts: at(day),
+    day,
+    stage: 4,
+    type,
+    source: 'tool',
+    text,
+    refs: [],
+    verdict: null,
+    confidence: 0.6,
+    flags: [],
+    ...extra,
+  })
+  const OLD = '我不想把我的判断交给他拿去当测试题。'
+  const NEW = '我不想拿自己的判断去给他当测试题。'
+  const m = deriveSelf([
+    ev('seed', 'seed', 1, '你是一条会自己长起来的鱼。', { source: 'system' }),
+    ev('old', 'utterance', 1, OLD),
+    ev('rev', 'revise', 20, NEW, { refs: ['old'], verdict: 'refined' }),
+  ], { now: T0 + 40 * DAY_MS })
+  m.stageGate = { passed: ['trust', 'autonomy', 'competence'] }
+  assert.equal(m.beliefs.some((b) => b.id === 'old'), false, '在用名单里本来就没有旧句')
+  assert.equal(
+    m.beliefsHistory.some((b) => b.id === 'old' && b.status === 'refined'),
+    true,
+    '全量里必须有那条 refined 旧句，影子才找得到起点',
+  )
+  m.scars = [{ quote: OLD, reaction: 'insist' }]
+  const r = buildStances(m)
+  assert.equal(r.length, 1)
+  assert.equal(r[0].scars, 1)
+  assert.equal(r[0].text, NEW)
+})
+
+// 外部那五条的真实形态：没有疤，靠「这件事我提过很多次」站着。改短之后，
+// 那些次数原先只算在还在用的判断上，旧句一条都带不过来——影子有了、背书没跟来。
+test('真实链路：旧句带着被提起的次数进影子，没有疤也照样站住', () => {
+  const T0 = Date.parse('2026-10-01T00:00:00Z')
+  const at = (day) => new Date(T0 + (day - 1) * DAY_MS).toISOString()
+  const ev = (id, type, day, text, extra = {}) => ({
+    id,
+    ts: at(day),
+    day,
+    stage: 4,
+    type,
+    source: 'tool',
+    text,
+    refs: [],
+    verdict: null,
+    confidence: 0.6,
+    flags: [],
+    ...extra,
+  })
+  const OLD = '我不想把我的判断交给他拿去当测试题。'
+  const NEW = '我不想拿自己的判断去给他当测试题。'
+  const m = deriveSelf([
+    ev('seed', 'seed', 1, '你是一条会自己长起来的鱼。', { source: 'system' }),
+    ev('say1', 'utterance', 2, OLD),
+    ev('say2', 'utterance', 5, OLD),
+    ev('say3', 'utterance', 9, OLD),
+    ev('rev', 'revise', 20, NEW, { refs: ['say1'], verdict: 'refined' }),
+  ], { now: T0 + 40 * DAY_MS })
+  m.stageGate = { passed: ['trust', 'autonomy', 'competence'] }
+  const old = m.beliefsHistory.find((b) => b.id === 'say1')
+  assert.equal(old.status, 'refined')
+  assert.ok(old.mentions >= 3, `旧句要带着提起次数，实际 ${old.mentions}`)
+  const r = buildStances(m)
+  assert.equal(r.length, 1)
+  assert.equal(r[0].text, NEW)
+  assert.ok(r[0].members.includes('say1'), '旧句要在明细里')
+})
+

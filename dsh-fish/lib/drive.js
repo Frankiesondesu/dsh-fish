@@ -26,7 +26,6 @@ export const DRIVE = Object.freeze({
   growthPerHour: 0.08,
   threshold: 0.8,
   cost: 0.8,
-  minGapMs: 2 * 60 * 60_000,
   /** 桌上每一样没合上的事 / 每一行旧句子各加多少（各最多算两份 / 三份）。 */
   // 2026-11-17（用户 m03985）：外部反馈说「想说话不该是进度条」——先把「话头未接」
   // 这一类冲动抬上去，让有真东西时更早开、没东西时更晚开；同一天用户 m04229 又批准
@@ -90,7 +89,7 @@ function lastActionAt(events) {
   for (const e of events) {
     if (e?.type !== 'meta') continue
     const text = String(e.text ?? '')
-    if (!text.startsWith('drive-spend:') && !text.startsWith('proactive-turn:') && !text.startsWith('proactive-silent:')) continue
+    if (!text.startsWith('drive-spend:') && !text.startsWith('proactive-turn:') && !text.startsWith('proactive-silent:') && !text.startsWith('proactive-fail:')) continue
     const ts = tsOf(e)
     if (ts > last) last = ts
   }
@@ -161,8 +160,11 @@ function lastRejectedAt(events) {
 }
 
 /**
- * 从最近一次真开口往回数，连着几次只是醒来、什么也没说 / 什么也没做。
- * `proactive-silent:` 是这类回合；`proactive-turn:` 一出现就清零。
+ * 从最近一次真开口往回数，连着几次醒来、什么都没落地。
+ * 两种都算：静默（她选择不说）与没送出去（工具/投递失败）。原因不同，
+ * 但「这一拍什么都没发生」是一样的；连续几次就该降频，别按同一个节奏
+ * 反复起——发送工具坏掉时尤其不该每半小时撞一次。
+ * `proactive-turn:` 一出现就清零。
  */
 export function silentStreakOf(events = []) {
   let n = 0
@@ -171,7 +173,7 @@ export function silentStreakOf(events = []) {
     if (e?.type !== 'meta') continue
     const text = String(e.text ?? '')
     if (text.startsWith('proactive-turn:')) break
-    if (text.startsWith('proactive-silent:')) n += 1
+    if (text.startsWith('proactive-silent:') || text.startsWith('proactive-fail:')) n += 1
   }
   return n
 }
@@ -199,10 +201,9 @@ export function driveOf({ events = [], now = Date.now(), desk = null, stage = 1,
   if (!last) return { ...base, why: '还没有任何记录，不急着动' }
 
   const hoursSince = Math.max(0, (now - last) / HOUR)
-  // 刚动过：哪怕攒得快，也得隔开一点——两次冲动贴在一起就不像冲动了。
-  if (now - last < DRIVE.minGapMs) {
-    return { ...base, hoursSince, why: '刚动过，还没到两小时' }
-  }
+  // 2026-11-22（用户 m00851）：原来这里有一道写死的「两小时」硬闸。
+  // 它只拦得住「刚动过」这一种情况，却和设置里的「安静多久」打架；
+  // 现在时间闸统一交给 proactiveState 的 quietMinutes，这里只算劲儿，不再拦。
 
   // 上次开口没人接：底噪打折（不是惩罚，只是「说了也没人接」这件事本身的重量）。
   const spoke = lastSpokeAt(events)

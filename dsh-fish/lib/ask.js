@@ -56,7 +56,8 @@ export const ASK_PER_WEEK = 3
  *
  * 为什么不占上面那 1/3：那是她「替自己争一件事」的额度，被约定挤掉就变成
  * 他答应一个早安、她就少一次为自己说话的机会。这类只是把两个人已经说过的
- * 事记成两个人都点过头，上限和同时能挂的约定数对齐（APPOINT_OPEN_MAX = 2）。
+ * 事记成两个人都点过头，上限和预约簿一天的配额对齐（2026-11-23 起
+ * 按天算：带时刻 8 条、只写日子 5 条，`APPOINT_DAY_TIMED_MAX` / `APPOINT_DAY_DAY_MAX`）。
  */
 export const APPOINT_ASK_PER_DAY = 2
 
@@ -295,9 +296,18 @@ async function settleAskNow(root, { askId, verdict, reason = '', via = 'ui', now
   } catch (err) {
     return { ok: false, why: `这次没落地：${String(err?.code ?? err?.message ?? err).slice(0, 80)}` }
   }
+  // 2026-11-21（用户 m03644）：答复要把这条请求指向的旧判断一起带上。
+  // 以前 answer 从不带 refs，`derive.js` 里 `for (const r of ev.refs || []) bump(r, at)`
+  // 永远空转——「被检验」那一路等于不存在（外部报告 issue-dsh-fish-verified）。
+  // 现在请求卡本来就是为了核对某条旧判断才问的，refs 是那一问自带的东西，不是新记分。
+  const refs = (Array.isArray(askEv.refs) ? askEv.refs : [])
+    .filter((x) => typeof x === 'string' && x.trim())
+    .map((x) => x.trim())
+    .slice(0, 6)
   const answer = await appendEvent({
     type: 'answer',
     text,
+    ...(refs.length ? { refs } : {}),
     ask: { askId: id, verdict: v, reason: clipText(reason, 200, ''), via },
   }, { day: model.day, stage: model.stage, source: 'system' }, root)
 
@@ -474,6 +484,11 @@ export function registerAsk(ctx, deps = {}) {
           items: { type: 'string' },
           description: '只在 kind=time 时用：你想改的时段，两个 HH:MM。',
         },
+        about: {
+          type: 'string',
+          description:
+            '可选：如果你这一问是在核对某条旧判断（检验卡上那种），把那句的编号填在这里。{T}答了之后，这条答复会记到那条判断上，算一次检验；答完还能从账上看出它是站住了还是被改了。',
+        },
       }),
       output: {
         schema: {
@@ -499,7 +514,7 @@ export function registerAsk(ctx, deps = {}) {
                   : out.said === 'later'
                     ? '[以后再说]'
                     : out.said === 'relayed'
-                      ? `[已问，送到了${out.via}，还没答]`
+                      ? (out.via ? `[已问，送到了${out.via}，还没答]` : '[已问，那边收下了，还没答]')
                       : '[已问]',
           },
         ],
@@ -558,9 +573,23 @@ export function registerAsk(ctx, deps = {}) {
 
         const { config } = await loadConfig(root)
         const model = deriveSelfCached(events, { growthDays: config.growthDays })
+
+        // 2026-11-21（用户 m03644）：这一问如果是在核对某条旧判断，把那条编号一起记上。
+        // 他答了之后 answer 继承这条 refs，`derive.js` 的「被检验」才真的记了一次；
+        // 不然这条答复在账上只是一句话，跟哪条判断都没关系。
+        // 编号认不出就不问：宁可少记一次，也不要猜错——猜错等于拿别的事给她记分。
+        let about = ''
+        const wantAbout = String(args?.about ?? '').trim()
+        if (wantAbout) {
+          const hit = model.beliefs.find((b) => String(b?.id ?? '').toUpperCase() === wantAbout.toUpperCase())
+          if (!hit) return { ok: false, note: '没找到这个编号的判断。要的是 her_recall 里那种完整编号。' }
+          about = String(hit.id)
+        }
+
         const ev = await appendEvent({
           type: 'ask',
           text: question,
+          ...(about ? { refs: [about] } : {}),
           ask: {
             kind,
             subject: String(args?.subject ?? '').trim(),
@@ -588,7 +617,11 @@ export function registerAsk(ctx, deps = {}) {
         const rawTexts = [args?.question, args?.why, ...(Array.isArray(args?.options) ? args.options : [])]
         const r = await askInCard(ctx, { sessionId, ev, options, signal: exec?.signal, rawTexts, root })
         // 别的插件接走了：不是没人理，只是还没答。答了走 lib/cardanswer.js 结算，这里不等。
-        if (r.code === 'RELAYED') return { ok: true, note: `问了，送到了${r.via}，还没答。`, said: 'relayed', askId: ev.id, via: r.via }
+        if (r.code === 'RELAYED') {
+          // 接走的插件不一定报得出口：via 空着就只说「那边收下了」，不写「送到了undefined」。
+          const via = String(r.via ?? '').trim()
+          return { ok: true, note: via ? `问了，送到了${via}，还没答。` : '问了，那边收下了，还没答。', said: 'relayed', askId: ev.id, via }
+        }
         if (r.state === 'unanswered') {
           // 2026-10-30 真机（用户 m01756）：卡片消失了，事件流里却没有 answer 行，
           // 回执只写「已问」——事后完全看不出是「没答」还是「认不出选择」。

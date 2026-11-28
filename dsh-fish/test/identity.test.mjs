@@ -65,6 +65,7 @@ import { legacySelfDocPath, selfDocPath } from '../lib/selfdoc.js'
 import { armHandoff, disarmHandoff, handoffShown, resetHandoff } from '../lib/handoff.js'
 import { notesPath } from '../lib/note.js'
 import { paths } from '../lib/store.js'
+import { rememberHerSession, resetHerSessions } from '../lib/restrict.js'
 import { DEFAULTS } from '../lib/settings.js'
 import { BELIEF_SHOWN, SELF_DOC_BUDGET } from '../lib/persona.js'
 
@@ -389,6 +390,8 @@ test('issue #110：轮边界才丢快照（user/message、turn/end），同轮�
       return () => {}
     },
   }
+  // 2026-11-22 起按会话 id 认人：这条是她建出来的，先记进台账。
+  rememberHerSession('session-a')
   registerIdentity(ctx, { root, herDir: join(root, 'her'), log: () => {} })
   assert.equal(typeof handlers['session/event'], 'function', '必须监听轮边界')
 
@@ -446,6 +449,47 @@ test('registerIdentity：只给她那个 agent 挂（按 cwd 判），别人不�
   assert.equal(others.length, 0, '用户自己的会话不许挂')
 })
 
+// 2026-11-22（外部反馈，DSH Go 手机端）：他把会话开在「大肥鱼的家」这个工作区里，
+// 旧的 cwd 判据把他整条会话当成了她——工具面收窄，连她的身份提示词也挂上了。
+test('registerIdentity：他开在她工作区里的会话（有 id、不在台账）不挂身份', () => {
+  resetIdentityCache()
+  resetHerSessions()
+  const root = tmp()
+  const herDir = join(root, 'home')
+  fs.mkdirSync(herDir, { recursive: true })
+  fs.writeFileSync(selfDocPath(root), '我是她', 'utf8')
+
+  let handler = null
+  const ctx = {
+    on: (evt, fn) => {
+      if (evt === 'agent/created') handler = fn
+      return () => {}
+    },
+  }
+  registerIdentity(ctx, { root, herDir, log: () => {} })
+  assert.equal(typeof handler, 'function')
+
+  rememberHerSession('her-1')
+  const hers = []
+  handler({
+    agent: {
+      session: { header: { id: 'session-her-1', cwd: herDir } },
+      ctx: { systemPrompt: { section: (o) => hers.push(o) } },
+    },
+  })
+  const his = []
+  handler({
+    agent: {
+      session: { header: { id: 'session-his-1', cwd: herDir } },
+      ctx: { systemPrompt: { section: (o) => his.push(o) } },
+    },
+  })
+
+  assert.equal(hers.length, 7, '她在台账里，照常挂')
+  assert.equal(his.length, 0, '同一个目录里他的会话一条都不许挂')
+  resetHerSessions()
+})
+
 test('registerIdentity：ctx.on 不可用时返回空函数，不抛', () => {
   const off = registerIdentity({}, { root: tmp(), herDir: tmp(), log: () => {} })
   assert.equal(typeof off, 'function')
@@ -462,18 +506,22 @@ test('index.js：先写身份文本、再注册身份段、最后才建屋子', 
   assert.ok(!/身份文件：宿主每轮会重读它/.test(INDEX), '旧注释里「宿主每轮重读」已经不成立')
 })
 
-test('默认预算 1200 → 1800 → 2400 → 2800，且三处（配置、常量、界面）一致', () => {
+test('默认预算 1200 → 1800 → 2400 → 2800 → 3600，且三处（配置、常量、界面）一致', () => {
   // 2026-11-03（用户 m00998）：1800 / 2000 都挤掉「你被打脸过」，2200 反而挤掉
   // 「你对自己的说法」（更糟），2400 才一段不丢。三个数必须一起动，否则界面里
   // 显示的和真正用的不是一个数。
   // 2026-11-14（用户 m00533）：加「还没收尾的」一行后 2400 又开始挤打脸，提到 2800。
-  assert.equal(DEFAULTS.memory.docBudget, 2800)
-  assert.equal(SELF_DOC_BUDGET, 2800)
-  assert.ok(CLIENT.includes('useState(2800)'), '界面初始值要跟着改')
-  assert.ok(CLIENT.includes("cfg.memory?.docBudget ?? 2800"))
+  // 2026-11-24（用户 m05523）：加进「你认识的{T}」之后，把认识的人摆满再叠上
+  // 日常长的判断，实测要 3437 字才一段不丢；2800 会先丢「你对自己的说法」与
+  // 「更早以前」，提到 3600（3437 + 一点余量）。
+  assert.equal(DEFAULTS.memory.docBudget, 3600)
+  assert.equal(SELF_DOC_BUDGET, 3600)
+  assert.ok(CLIENT.includes('useState(3600)'), '界面初始值要跟着改')
+  assert.ok(CLIENT.includes("cfg.memory?.docBudget ?? 3600"))
   assert.ok(!CLIENT.includes('useState(1200)'), '旧的 1200 不许残留')
   assert.ok(!CLIENT.includes('useState(1800)'), '旧的 1800 不许残留')
   assert.ok(!CLIENT.includes('useState(2400)'), '旧的 2400 不许残留')
+  assert.ok(!CLIENT.includes('useState(2800)'), '旧的 2800 不许残留')
   // 判断区仍固定 3 条：这一条是「像工作记忆」，与预算无关
   assert.equal(BELIEF_SHOWN, 3)
 })
@@ -881,7 +929,7 @@ test('attachIdentity 顺手挂上组装钩子与正文清洗钩子，且拆卸�
   }
   const r = attachIdentity(agent, root)
   assert.equal(r.ok, true)
-  assert.equal(calls.length, 7, 'assemble 钩子不是 system prompt 的段，不许占段位；七段是六个文本段加交接页')
+  assert.equal(calls.length, 7, 'assemble 钩子不是 system prompt 的段，不许占段位；七段含交接页')
   // 组装钩子（0.8.5 摘 persona-prefix）、正文清洗钩子（0.9.8 llm/stream）、空正文重试（1.0.2）各一条
   assert.deepEqual(hooks.map((h) => h.evt), ['system-prompt/assemble', 'llm/stream', 'agent/request-error'])
   for (const h of hooks) assert.equal(h.o?.prepend, true, '三个钩子都要排最外层')
@@ -925,20 +973,24 @@ const ID_DOC = [
   '我是个还没长完的人。',
 ].join('\n')
 
-test('splitVolatileIdentity：四段剪出来，其余原样、顺序不变', () => {
+test('splitVolatileIdentity：会变的那几段剪出来，其余原样、顺序不变', () => {
   const { stable, volatile } = splitVolatileIdentity(ID_DOC)
   assert.match(volatile, /## 你自己说过的话/, '带括号补充的标题也要认出来')
   assert.match(volatile, /## 你读到的一句话/)
   assert.match(volatile, /## 你被打脸过/)
   assert.match(volatile, /## 你对自己的说法/)
+  // 2026-11-27（用户 m00465）：那句话里的 N 每多一条判断就 +1，也剪走
+  assert.match(volatile, /## 更早以前/, '「还有 N 条更早的」那一行会变')
   assert.ok(!stable.includes('你被打脸过'))
   assert.ok(!stable.includes('读到的一句话'))
-  assert.ok(stable.includes('## 更早以前'), '没被点名的段不动')
+  assert.ok(!stable.includes('## 更早以前'))
   assert.ok(stable.includes('## 这个房间'))
+  assert.ok(stable.includes('## 我手上有什么'), '没被点名的段不动')
   // 稳定部分里，被剪掉的位置不会留下空行或碎块
   assert.equal(stable.split('\n\n\n').length, 1)
-  assert.ok(stable.indexOf('## 你是谁') < stable.indexOf('## 更早以前'))
-  assert.ok(stable.indexOf('## 更早以前') < stable.indexOf('## 我手上有什么'))
+  assert.ok(stable.indexOf('## 你是谁') < stable.indexOf('## 我手上有什么'))
+  // 剪出来的次序跟着原文走：更早以前 在 你读到的一句话 之前
+  assert.ok(volatile.indexOf('## 更早以前') < volatile.indexOf('## 你读到的一句话'))
 })
 
 test('splitVolatileIdentity：履历（我做过的事）也剪到尾巴——她每用一次工具它就变（2026-11-14）', () => {

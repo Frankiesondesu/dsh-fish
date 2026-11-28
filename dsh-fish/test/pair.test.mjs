@@ -34,8 +34,8 @@ test('异极性不进「两面」——那是矛盾卡的事', () => {
   ]
   assert.equal(detectDifferentiations(pair, { now: NOW }).length, 0)
   // 同一对在矛盾卡里是候选：两边的分工是机制，不是阈值巧合。
-  // fork.40 给 detectTensions 加了 minWeight 门槛（稀有度之和），这一对权重不够，
-  // 在 fork 下会「正确地沉默」；这里只验相似度/极性那一层，把门槛显式放掉。
+  // （1.1.2 合并注：fork.40 的 minWeight 门槛已随上游 1.0.9 的配对重做退役——
+  //  这一对在现在的判据下按相似度直接过线；多余的 minWeight 键被解构忽略，留着无害。）
   assert.ok(detectTensions(pair, { minSim: 0.5, minWeight: 0 }).length >= 1)
 })
 

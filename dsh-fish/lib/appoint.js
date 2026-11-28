@@ -24,7 +24,8 @@
  * 三条硬约束（和 note.js 同一条线）：
  *   1. **不审批**。约一件事不是改自己，不设关卡。
  *   2. **不吃状态**。返回值不带「你还有几条约定」这类数字。
- *   3. **有上限**。同时最多两条未完成的；日子只能排在 1–60 天后。
+ *   3. **有上限**。按天算：同一天带时刻的最多 8 条、只写日子的最多 5 条；
+ *      日子只能排在今天到 60 天后，带时刻的今天要留半小时准备。
  *
  * 为什么不进 events.jsonl：
  *   事件流是成长记录，derive.js 拿它算三道门。约定是操作层的东西（和 notes.json
@@ -45,12 +46,16 @@ import { fillOwner } from './pronoun.js'
 export const APPOINT_FILE = 'appointments.json'
 /** 文件里最多留多少条（含已关掉的）。满了拒绝新写，不自动清历史。 */
 export const APPOINT_MAX = 200
-/** 同时最多几条还没关掉的。多了就不是「记着一件事」，是排课表。 */
-export const APPOINT_OPEN_MAX = 2
+/** 同一天最多几条带时刻的。2026-11-23 起按天算，不再卡「手上总共几条」。 */
+export const APPOINT_DAY_TIMED_MAX = 8
+/** 同一天最多几条只写日子的。 */
+export const APPOINT_DAY_DAY_MAX = 5
+/** 当天约带时刻的，至少留这么多准备时间。 */
+export const APPOINT_SAME_DAY_PREP_MS = 30 * 60_000
 /** 一件事最多多少字。 */
 export const APPOINT_TEXT_MAX = 120
-/** 最早只能约到明天：今天已经过了一半，不接「今天三点」。 */
-export const APPOINT_MIN_DAYS = 1
+/** 最早可以约今天；只有已经过去的日子才拒。 */
+export const APPOINT_MIN_DAYS = 0
 /** 最远 60 天。再远就不是约定，是一句空话。 */
 export const APPOINT_MAX_DAYS = 60
 /** list 一次最多列几条。 */
@@ -236,6 +241,46 @@ export async function markNotified(root, id, now = Date.now(), { lateMinutes = n
   })
 }
 
+/** 这一天已经占了几条（只数还没关的）；`exceptId` 用于改期时不算自己。 */
+function dayLoad(open, day, { exceptId = '' } = {}) {
+  const rows = (Array.isArray(open) ? open : []).filter((a) => a.due === day && a.id !== exceptId)
+  return {
+    timed: rows.filter((a) => a.time).length,
+    plain: rows.filter((a) => !a.time).length,
+  }
+}
+
+/** 同一天里，离这个时刻不到十分钟的另一条约定。 */
+function clashOf(open, day, at, { exceptId = '' } = {}) {
+  const atMs = momentOf({ due: day, time: at })
+  if (atMs == null) return null
+  for (const a of Array.isArray(open) ? open : []) {
+    if (a.due !== day || !a.time || a.id === exceptId) continue
+    const t = momentOf(a)
+    if (t != null && Math.abs(t - atMs) < APPT_MIN_GAP_MS) return a
+  }
+  return null
+}
+
+/**
+ * 今天带时刻的为什么排不了：`past` 是那个点儿已经过去了，`soon` 是还没到但
+ * 离得太近、留不出准备时间。两种都说清，别把「已经过了」说成「太近了」。
+ */
+function todayProblem(day, at, now, today) {
+  if (!at || day !== today) return ''
+  const t = momentOf({ due: day, time: at })
+  if (t == null) return 'soon'
+  if (t <= Number(now)) return 'past'
+  return t - Number(now) < APPOINT_SAME_DAY_PREP_MS ? 'soon' : ''
+}
+
+/** 今天这个点儿排不了时，回她的话。 */
+function todayProblemNote(why) {
+  if (why === 'past') return '今天这个点儿已经过去了，换一个还没到的点儿吧。'
+  if (why === 'soon') return '今天这个点儿太近了：带时刻的约定至少留半小时准备。'
+  return ''
+}
+
 /**
  * 定一条约定。返回 { ok, id, note, echo }。
  * `due` 只收 YYYY-MM-DD；`time` 可给可不给（给了就是「到点」而不是「到日子」）；
@@ -256,9 +301,10 @@ export async function makeAppointment(root = rootDir(), { what, due, time, askId
   }
   if (!isDay(day)) return { ok: false, id: '', note: '日子要写成 2026-11-11 这样。' }
   if (at != null && !isTime(at)) return { ok: false, id: '', note: '时刻要写成 08:00 这样，24 小时制。' }
-  if (at != null && day === today) return { ok: false, id: '', note: '带时刻的约定最早只能约到明天。' }
   const gap = daysBetween(today, day)
-  if (gap < APPOINT_MIN_DAYS) return { ok: false, id: '', note: '最早只能约到明天。' }
+  if (gap < 0) return { ok: false, id: '', note: '这个日子已经过去了。' }
+  const todayWhy = todayProblem(day, at, now, today)
+  if (todayWhy) return { ok: false, id: '', note: todayProblemNote(todayWhy) }
   if (gap > APPOINT_MAX_DAYS) return { ok: false, id: '', note: `最远只能约到 ${APPOINT_MAX_DAYS} 天后。` }
   try {
     return await mutateAppointments(root, async () => {
@@ -267,8 +313,16 @@ export async function makeAppointment(root = rootDir(), { what, due, time, askId
     const open = openAppointments(rows, { now })
     const same = open.find((a) => a.due === day && (a.time ?? null) === at && a.what === text)
     if (same) return { ok: true, id: same.id, note: '这件事之前就约好了。', echo: same.what }
-    if (open.length >= APPOINT_OPEN_MAX) {
-      return { ok: false, id: '', note: `手上已经有两件没做完的约定了，先把它们收掉。` }
+    const load = dayLoad(open, day)
+    if (at != null) {
+      if (load.timed >= APPOINT_DAY_TIMED_MAX) {
+        return { ok: false, id: '', note: '这一天带时刻的约定排满了，换一天吧。' }
+      }
+      if (clashOf(open, day, at)) {
+        return { ok: false, id: '', note: '这个点太挤了：前后十分钟里已经有一条约定，错开一点。' }
+      }
+    } else if (load.plain >= APPOINT_DAY_DAY_MAX) {
+      return { ok: false, id: '', note: '这一天只写日子的约定排满了，换一天吧。' }
     }
     const row = normalizeAppoint({
       id: newAppointId(now),
@@ -326,13 +380,27 @@ export async function moveAppointment(root = rootDir(), { id, what, newDue, now 
   const today = dateKey(new Date(now))
   if (!isDay(day)) return { ok: false, id: '', note: '新日子要写成 2026-11-11 这样。' }
   const gap = daysBetween(today, day)
-  if (gap < APPOINT_MIN_DAYS) return { ok: false, id: '', note: '最早只能改到明天。' }
+  if (gap < 0) return { ok: false, id: '', note: '改到过去的日子没有意义。' }
   if (gap > APPOINT_MAX_DAYS) return { ok: false, id: '', note: `最远只能改到 ${APPOINT_MAX_DAYS} 天后。` }
   try {
     return await mutateAppointments(root, async () => {
     const rows = await readAppointments(root)
     const hit = locateOpen(rows, { id, what })
     if (!hit) return { ok: false, id: '', note: '预约簿里没有这一条还没关掉的。' }
+    const todayWhy = todayProblem(day, hit.time, now, today)
+    if (todayWhy) return { ok: false, id: '', note: todayProblemNote(todayWhy) }
+    const open = openAppointments(rows, { now })
+    const load = dayLoad(open, day, { exceptId: hit.id })
+    if (hit.time) {
+      if (load.timed >= APPOINT_DAY_TIMED_MAX) {
+        return { ok: false, id: '', note: '这一天带时刻的约定排满了，换一天吧。' }
+      }
+      if (clashOf(open, day, hit.time, { exceptId: hit.id })) {
+        return { ok: false, id: '', note: '这个点太挤了：前后十分钟里已经有一条约定，错开一点。' }
+      }
+    } else if (load.plain >= APPOINT_DAY_DAY_MAX) {
+      return { ok: false, id: '', note: '这一天只写日子的约定排满了，换一天吧。' }
+    }
     hit.due = day
     hit.notifiedAt = null
     await writeAppointments(root, rows)
@@ -343,17 +411,28 @@ export async function moveAppointment(root = rootDir(), { id, what, newDue, now 
   }
 }
 
-/** 列出来：只列未关掉的，按日子排。返回纯文本（工具 list 用）。 */
-export async function listAppointments(root = rootDir(), { limit = APPOINT_SHOW_MAX, now = Date.now() } = {}) {
+/**
+ * 列出来：只列未关掉的，按日子排。返回纯文本（工具 list 用）。
+ *
+ * `due` 是给她按天找用的（2026-11-23）：一天最多 13 条，问哪一天就全列那天；
+ * 不带 due 时照旧只给最近的几条。截断了会补一句「还有没列完的」，但不报条数——
+ * note.js / appoint.js 的「不吃状态」只管「你还有 N 条未完成」这种统计，
+ * 不管她自己问出来的内容。
+ */
+export async function listAppointments(root = rootDir(), { limit = APPOINT_SHOW_MAX, due = '', now = Date.now() } = {}) {
   try {
-    const rows = openAppointments(await readAppointments(root), { now }).slice(0, Math.max(1, Math.min(20, Number(limit) || APPOINT_SHOW_MAX)))
-    if (!rows.length) return { ok: true, note: '这会儿没有约好的事。', text: '' }
+    const day = String(due ?? '').trim()
+    if (day && !isDay(day)) return { ok: false, note: '日子要写成 2026-11-11 这样。', text: '' }
+    const all = openAppointments(await readAppointments(root), { now }).filter((a) => !day || a.due === day)
+    const rows = all.slice(0, Math.max(1, Math.min(20, Number(limit) || APPOINT_SHOW_MAX)))
+    if (!rows.length) return { ok: true, note: day ? '那一天没有约好的事。' : '这会儿没有约好的事。', text: '' }
     const lines = rows.map((a) => {
       const when = a.days === 0 ? '今天' : a.days > 0 ? `还有 ${a.days} 天` : `已经过了 ${-a.days} 天`
       const at = a.time ? ` ${a.time}` : ''
       const late = a.notifiedAt && a.lateMinutes ? `（晚 ${a.lateMinutes} 分钟叫的）` : ''
       return `- ${a.due}${at}（${when}）：「${a.what}」${late}`
     })
+    if (all.length > rows.length) lines.push('（还有没列出来的；想看某一天，带 due 再问。）')
     return { ok: true, note: '预约簿', text: lines.join('\n') }
   } catch {
     return { ok: false, note: '这会儿翻不开预约簿。', text: '' }
@@ -379,9 +458,11 @@ export function appointPrompt(appt, now = Date.now(), { answer = null } = {}) {
   const time = isTime(appt?.time) ? String(appt.time) : ''
   const late = lateMinutesOf(appt, now)
   const hhmm = clockOf(now)
+  const since = daysBetween(due, dateKey(new Date(now)))
+  const dayLine = since <= 0 ? '今天' : `已经过了 ${since} 天`
   const head = time
-    ? `你和{T}约好的事在今天 ${time}（${due}）：「${appt?.what}」。`
-    : `你跟{T}约好的日子${daysBetween(due, dateKey(new Date(now))) <= 0 ? '就是今天' : `已经过了 ${daysBetween(due, dateKey(new Date(now)))} 天`}（${due}），约的是：「${appt?.what}」。`
+    ? `你和{T}约好的事${since <= 0 ? '在今天' : `原定在 ${due}`} ${time}${since <= 0 ? `（${due}）` : `（${dayLine}）`}：「${appt?.what}」。`
+    : `你跟{T}约好的日子${since <= 0 ? '就是今天' : dayLine}（${due}），约的是：「${appt?.what}」。`
 
   let whenLine = ''
   if (time && late != null) {
@@ -420,11 +501,14 @@ export function registerAppoint(ctx, deps = {}) {
       name: 'her_appoint',
       description:
         '跟{T}约一件具体的事：写清哪一天、要做什么。到那天你醒来会先想起它。' +
-        '约的时候给 what 和 due（日子写成 2026-11-11）；想定到几点就给 time（写成 08:00）——' +
-        '带时刻的约定不看作息时间，到点一定让你看见，晚几分钟也会写清晚了多久。' +
+        '约的时候给 what 和 due（日子写成 2026-11-11，最早可以约今天）；想定到几点就给 time（写成 08:00）——' +
+        '带时刻的约定不看作息时间，到点一定让你看见，晚几分钟也会写清晚了多久；今天的点儿要留出半小时准备。' +
+        '同一天带时刻的最多 8 条、只写日子的最多 5 条，排满了会明说；两个点儿挨得太近也会挡。' +
         '想让这件事变成两个人都点过头的事，约好之后再用 ask_owner 问一句（kind 填 appoint，subject 写这条的编号）；' +
         '不问也会叫，只是到点会写「这条还没对过口」。' +
-        '看预约簿给 action:"list"；改日子给 action:"move" 和 newDue；做到了给 action:"done"；' +
+        '看预约簿给 action:"list"（默认只列最近的 5 条；想看多一点就给 limit，最多 20 条；' +
+        '想找某一天就给 due，那天的会全列出来；列不完时会告诉你还有，但不报条数）；' +
+        '改日子给 action:"move" 和 newDue；做到了给 action:"done"；' +
         '不做了给 action:"cancel"，并说一句 reason。',
       parameters: toJsonSchema({
         action: {
@@ -438,7 +522,7 @@ export function registerAppoint(ctx, deps = {}) {
         },
         due: {
           type: 'string',
-          description: '哪一天，写成 2026-11-11。最早明天，最远 60 天后。',
+          description: '哪一天，写成 2026-11-11。最早今天，最远 60 天后；list 时带上它，就只看那一天。',
         },
         time: {
           type: 'string',
@@ -447,7 +531,7 @@ export function registerAppoint(ctx, deps = {}) {
         id: { type: 'string', description: '预约的编号。手里没有就不用给，给 what 也行。' },
         newDue: { type: 'string', description: '改期时改成哪一天。' },
         reason: { type: 'string', description: '取消时为什么，必填。' },
-        limit: { type: 'integer', description: 'list 时最多列几条，默认 5。' },
+        limit: { type: 'integer', description: 'list 时最多列几条，默认 5，最多 20。' },
       }),
       output: {
         schema: {
@@ -478,7 +562,7 @@ export function registerAppoint(ctx, deps = {}) {
         if (!who.ok) return { ok: false, id: '', note: who.note }
         const act = appointAction(args)
         if (act === 'list') {
-          const r = await listAppointments(root, { limit: args?.limit })
+          const r = await listAppointments(root, { limit: args?.limit, due: args?.due })
           return { ok: r.ok, id: '', note: r.note, text: r.text }
         }
         if (act === 'move') {

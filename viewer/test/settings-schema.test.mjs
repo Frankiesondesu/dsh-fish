@@ -21,7 +21,8 @@ const { SETTINGS, CATEGORY_GROUPS, TTS_VOICES } = await import('../settings-sche
 const { DEFAULTS } = await import('file:///' + join(HERE, 'dsh-fish', 'lib', 'settings.js').replace(/\\/g, '/'))
 
 test('SETTINGS 的顶层组全部在 /config 白名单里', async () => {
-  const src = await readFile(join(HERE, 'dsh-fish', 'lib', 'observe.js'), 'utf8')
+  // 1.1.2 合并注：/config 路由随上游拆分搬进 observe-config.js，测试跟着挪。
+  const src = await readFile(join(HERE, 'dsh-fish', 'lib', 'observe-config.js'), 'utf8')
   const m = /const allowed = \[([^\]]+)\]/.exec(src)
   assert.ok(m, 'observe.js 里要能解析出 allowed 数组（它挪位置了就改这条）')
   const allowed = m[1].split(',').map((s) => s.trim().replaceAll("'", ''))
@@ -101,6 +102,21 @@ test('DEFAULTS 里用户可调的叶子键都在 SETTINGS 里（防上游加了�
     // allowed 白名单里没有 prompt 组，宿主设置页也不画它们——纯 config.json 层的
     // 行为开关，不进查看器设置页（进了整表提交会被 400 挡回来）。
     'prompt.quietForeignMemory', 'prompt.orderVolatileSections',
+    // 1.0.8 上游：match.cooldownDays 是「同一件事 × 同一份材料隔几天才再摆」的
+    // 比对器冷却（lib/match.js 文件头 + settings.js 的 match 注释都写明**故意不做设置项**：
+    // 放上去会被当成「她多久想一次」的开关）。它只有 0–14 天这一层含义，
+    // 属于代码级配置，跟 dayMax 一样留在 config.json。
+    'match.cooldownDays',
+    // 1.1.x 合并注：认识人的量闸六项——上游客户端只画两颗总开关（S2-a/S2-b），
+    // 每天几条/每条几字/同人一天一条的量闸是代码层配额，文案里写明默认值，不做成旋钮。
+    'people.others.perDayMax', 'people.others.charMax', 'people.others.perPersonPerDay',
+    'people.others.othersPerDayMax', 'people.others.othersCharMax', 'people.others.othersPerPersonPerDay',
+    // works 的两项与桥接认领三样：上游客户端同样不画。works 版本数是代码层配额；
+    // bridge.dirs 是「哪些目录里的会话可能是桥建的」登记表（settings.js：只作登记
+    // 条件不当身份）；bridge.claim/token 是新桥协议的认领口——fork 桥走 /local/*
+    // 不用认领口，要配就写 config.json，不进查看器设置页。
+    'works.versionsPerDay', 'works.keepVersions',
+    'bridge.dirs', 'bridge.claim', 'bridge.token',
   ])
   const keys = new Set(SETTINGS.map((s) => s.key))
   const missing = []

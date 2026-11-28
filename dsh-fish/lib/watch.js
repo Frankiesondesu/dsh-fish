@@ -171,7 +171,7 @@ function hasKeywords(avoid) {
  */
 export function tenancyOf(root, tenancy) {
   if (tenancy && typeof tenancy === 'object') {
-    return { root, herDir: String(tenancy.herDir ?? ''), tenant: tenancy.tenant ?? { ok: true } }
+    return { root, herDir: String(tenancy.herDir ?? ''), tenant: tenancy.tenant ?? { ok: true }, ctx: tenancy.ctx }
   }
   return { root, herDir: '', tenant: { ok: true } }
 }

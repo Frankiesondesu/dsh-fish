@@ -51,11 +51,13 @@
  * 打了 uncommitted 的句子只留证，不算信念（derive.js 里与 selfmod 同一处理）。
  */
 
-import { rootDir, readEvents, readState, appendEvent } from './store.js'
+import { rootDir, readEvents, readState, appendEvent, paths } from './store.js'
 import { loadConfig, dateKey } from './settings.js'
 import { parseWatchIntent, handText, extractBvids } from './intent.js'
 import { recordHandFromLink } from './hand.js'
-import { rememberHuman, clearHuman } from './cue.js'
+import { rememberHuman, clearHuman, flushFlash } from './cue.js'
+import { seedMatch } from './match.js'
+import { primeLoops } from './loops.js'
 import {
   homeStatus,
   bumpTurns,
@@ -72,13 +74,15 @@ import { newHerEventsSince } from './inbox.js'
 import { HER_TYPES, normalizeScene } from './schema.js'
 import { refreshSelfDoc } from './selfdoc.js'
 import { growthDay, stageOf, gatedStage, gateStageOf } from './derive.js'
-import { hearTurn, rememberGroupWord } from './hear.js'
+import { hearTurn, rememberGroupWord, rememberGroupMemberWord } from './hear.js'
 import { stripToolMarkup, hasToolMarkup } from './markup.js'
-import { stripTranscriptTail } from './transcript.js'
+import { stripTranscriptTail, stripTwoVoiceTail, stripPromptEcho, promptEchoHint } from './transcript.js'
 import { stripEchoedStep } from './echo.js'
 import { clearWakeSectionFor, getWakeSection } from './identity.js'
 import { isChannelSession } from './channels.js'
-import { disarmHandoff, handoffShown } from './handoff.js'
+import { disarmHandoff, handoffArmed, handoffShown } from './handoff.js'
+import { bridgeAllowsKind, claimSession, isBridgeMessage, seedBridgeSessions } from './claim.js'
+import { bridgeSessions, recordBridgeClaim } from './bridgeclaim.js'
 
 /**
  * 我们自己 prompt 进去的消息，rpcId 会带这些前缀。
@@ -124,6 +128,10 @@ export function declareSource(o = {}) {
       owner: o?.owner === true,
       guest: o?.guest === true,
       machine: o?.machine === true,
+      // 谁打的这句话（1.0.8，认识人 S1，2026-11-22）：桥那边本来就知道，只是没人收。
+      // 只存两个字符串，归一见 lib/schema.js 的 normalizeWho；空着就是「不知道」。
+      speakerId: String(o?.speakerId ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120),
+      speakerName: String(o?.speakerName ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 40),
       at: now,
     })
     if (declaredSources.size > SOURCE_MAX) {
@@ -143,6 +151,22 @@ function declaredFor(rpcId) {
     return null
   }
   return hit
+}
+
+/**
+ * 这条消息是谁打的（1.0.8，认识人 S1，2026-11-22）。
+ *
+ * 桥在 `dsh-fish/source` 里报的 `speakerId` / `speakerName`，按 rpcId 查回来。
+ * 桥没报就按 `owner` 兜——能走到「进记忆」这一步的本来只有他自己那句话。
+ * 查不到、又没人认领，返回 null：**宁可说不知道，也不编一个人出来**。
+ */
+export function declaredSpeaker(data, { owner = false } = {}) {
+  const rid = String(data?.source?.rpcId ?? '')
+  const decl = rid ? declaredFor(rid) : null
+  const id = String(decl?.speakerId ?? '').trim()
+  const name = String(decl?.speakerName ?? '').trim()
+  if (id || name) return { id, name }
+  return owner ? { id: 'owner', name: '' } : null
 }
 
 /** 只给测试用：清空登记表。 */
@@ -169,6 +193,11 @@ const MACHINE_KINDS = new Set([
   'tool', // 工具结果回灌
   'plugin', // 插件自己发的（v4 校验禁用它当消息来源，这里再兜一层）
   'assistant', // 她自己说的话，不该反过来算他来过
+  // 2026-11-21（用户 m00612）：dsh-mnemon 的 runtime memory 注入。
+  // 它带 `form:'memory-snapshot'`，两个表都没收它，于是掉到末尾的 human：
+  // 写 seen、turns +1，还经 hearTurn 把注入原文记成「他说的」。外部复核里
+  // 60 条 heard 有 20 条是这类机器文本。kind 是固定的，先钉死。
+  'dsh-mnemon',
   // 2026-11-04（用户 m00428）：我们自己叫醒她用的来源（lib/deliver.js）。
   // 宿主的 sc.prompt() 会把这个 kind 写死成 'user'，那条只能落成用户气泡；
   // 改走 agent.followup() 之后来源由自己填，前端画成收起的折叠条。
@@ -211,6 +240,19 @@ const MACHINE_KINDS = new Set([
 const MACHINE_FORMS = new Set(['snapshot', 'notice', 'catalog', 'instructions', 'recall'])
 
 /**
+ * 2026-11-21（用户 m00612）：只列精确 form 又漏了 `memory-snapshot`。
+ * 宿主/插件的上下文 form 会成家族地长（memory-*、time-*…），精确表追不上；
+ * 按前缀兜住同一家族，`relay` 不在前缀里，外渠道转述的人话仍算人。
+ */
+const MACHINE_FORM_PREFIXES = ['memory-', 'time-']
+
+function isMachineForm(form) {
+  const f = String(form ?? '')
+  if (!f) return false
+  return MACHINE_FORMS.has(f) || MACHINE_FORM_PREFIXES.some((p) => f.startsWith(p))
+}
+
+/**
  * 宿主客户端里他亲手点出来、但 kind 不是 'user' 的两种消息（0.2.2-rc.2）：
  *   - 'retry'：一轮失败后点「继续」。sessionController.prompt() 收到空 content 时
  *     把来源写成 retry（正文是空的，rpcId 照带，clientTimeZone 可有可无）。
@@ -227,6 +269,67 @@ const HOST_CLIENT_KINDS = new Set(['retry', 'user-question-reply'])
 export const TURN_TEXT_MAX = 2000
 /** 一轮里连着打好几句时，最多合并这么多条 */
 const TURN_MSGS_MAX = 5
+
+/**
+ * 检验卡（`test_first`）的回话算不算一次检验 —— 2026-11-21（用户 m03644，
+ * 外部报告 issue-dsh-fish-verified 的后续）。
+ *
+ * 背景：`derive.js` 的「被检验」计分本来留了三条路（`test` / `answer` / `revise`），
+ * 但 `test` 从来没有写入方、`answer` 又从不带 refs，于是 `verified` 在真机上恒为 0，
+ * 「固化」那条门永远差一项。改口（revise）那一路已经接上；`test` 这一路按用户的
+ * 定法**由系统替她记**——她是真做了检验动作，只是不该由她给自己记分。
+ *
+ * 判据（先严，用户 m03644 明确要求）：
+ *   ① 回复里带上了卡片给的那个判断编号；
+ *   ② 正文指到了这一轮真拿来的材料（引号里的一句、日期/时间、视频/评论/日志/便条…）；
+ *   ③ 她自己没说「还没碰上」（那张卡特意留了这个口子，说了就不该硬记）。
+ * 三条都成立才写一条 `type:'test'`、`refs:[那条判断]`。
+ *
+ * 为什么不要求她「说清判断变没变」：卡片本身允许她只确认「还站得住」，
+ * 所以不变也算一次检验——`verdict` 只用来写进事件正文，不参与门槛。
+ *
+ * 为什么判据不放进 derive：derive 是纯函数、只读事件；「这一轮她指的是哪条」要靠
+ * 卡片落下的 `testask:` 记号，而那要等这一轮结束才结成一条 utterance。
+ * 放这里是为了让「账上的 test 事件」和「她真说了什么」在同一处记账。
+ */
+export const TEST_ANSWER_TTL_MS = 48 * 3_600_000
+
+/** 她说「没碰上」的几种说法：这张卡特意允许没有结论，说了就不记。 */
+const TEST_NO_HIT_RE = /没碰上|没什么新东西|没有新材料|今天什么也没有/
+
+/** 「这一轮真拿了材料」的迹象：引号里的一句、日期/数字、或指名道姓的出处。 */
+const TEST_MATERIAL_RE = new RegExp(
+  [
+    '「[^」]{2,}」',
+    '『[^』]{2,}』',
+    '“[^”]{2,}”',
+    '"[^"]{2,}"',
+    '\\d+\\s*(?:月|日|号|点|分钟|小时|页|条|次|个字|天)',
+    '(?:今天|昨天|前天|刚才|这几天|这一轮|这周|上周|视频里|评论里|日志里|事件流|便条|日记|聊天记录|回复里|搜到|翻到|读到|看到|听到)[^。！？\\n]{0,24}',
+  ].join('|'),
+)
+
+/** 她认下「改了」的说法（只影响事件正文，不影响计分）。 */
+const TEST_CHANGE_RE = /我改|改口|收回|撤回|我错了|我记错|记混|说反|改成|更正|推翻|不成立/
+
+/**
+ * 判断这一轮她说了什么，够不够记一条 `test`。
+ *
+ * @param {string} text  她这一轮说出口的话（含 growth_commit 认领的部分）
+ * @param {string} askId 卡片落下 `testask:` 的那个判断编号
+ * @returns {{ok: boolean, verdict?: 'changed'|'held', why?: string}}
+ */
+export function testAnswerCredit(text = '', askId = '') {
+  const id = String(askId ?? '').trim()
+  const body = String(text ?? '')
+  if (!id) return { ok: false, why: '没有在问哪一条' }
+  if (!body) return { ok: false, why: '这一轮没有正文' }
+  // 编号可能被复制成小写，或前后带标点；按不区分大小写找一次。
+  if (!body.toUpperCase().includes(id.toUpperCase())) return { ok: false, why: '没带编号' }
+  if (TEST_NO_HIT_RE.test(body)) return { ok: false, why: '她自己说还没碰上' }
+  if (!TEST_MATERIAL_RE.test(body)) return { ok: false, why: '没看出来引了哪一句材料' }
+  return { ok: true, verdict: TEST_CHANGE_RE.test(body) ? 'changed' : 'held' }
+}
 
 /**
  * 轮换之后「屋子认回旧会话」的时间窗（2026-11-10，用户反馈：满 40 轮换会话，
@@ -278,7 +381,7 @@ const ADOPT_WINDOW_MS = 10 * 60_000
  * state 是派生品，读它不会造成真相源分叉（读不到就用 0/1，和系统侧写别的
  * 事件时的兜底一致）。
  */
-async function rememberOwnerGroupLine(root, sessionId, text) {
+async function rememberOwnerGroupLine(root, sessionId, text, who = null) {
   const body = String(text ?? '').trim()
   if (!body) return { written: false, why: 'empty' }
   try {
@@ -286,6 +389,35 @@ async function rememberOwnerGroupLine(root, sessionId, text) {
     return await rememberGroupWord(root, {
       text: body,
       sessionId,
+      // 群里这句话是谁说的（1.0.8，认识人 S1）。桥报了就用桥报的，
+      // 没报就是「他自己」——能走到这里的本来就只有 group-owner 的分类。
+      who: who ?? { id: 'owner', name: '' },
+      day: Number(st?.day ?? 0),
+      stage: Number(st?.stage ?? 1),
+    })
+  } catch {
+    return { written: false, why: 'failed' }
+  }
+}
+
+/**
+ * 群聊里**别人**说的那句（认识人 S2-b，2026-11-23，用户 m03903）。永不抛。
+ *
+ * 先看开关再读 state：关着的时候（绝大多数人）每条群消息只多一次配置读，
+ * 不碰磁盘上的事件流——一天几百条群消息，不能因为一个默认关的功能变慢。
+ * 不知道是谁说的就整条不记（`declaredSpeaker` 已经按这个口径返回 null）。
+ */
+async function rememberGroupMemberLine(root, sessionId, text, who) {
+  if (!who || (!who.id && !who.name)) return { written: false, why: 'unknown-speaker' }
+  try {
+    const { config } = await loadConfig(root).catch(() => ({ config: null }))
+    if (config?.people?.others?.rememberOthers !== true) return { written: false, why: 'off' }
+    const st = await readState(root).catch(() => null)
+    return await rememberGroupMemberWord(root, {
+      text,
+      sessionId,
+      who,
+      config,
       day: Number(st?.day ?? 0),
       stage: Number(st?.stage ?? 1),
     })
@@ -309,9 +441,15 @@ export function classifyMessage(data) {
   // 外客不必非得写在群聊里：桥能写 source 时，{ scene:'private', guest:true }
   // 也是群友私聊（2026-11-09，issue #96）。/say 一直认这个字段，这里对齐。
   if (src.guest === true) return 'group'
+  // 2026-11-26（issue #180）：桥显式写了 `source.bridge: true`——这是「有人代他
+  // 把话递进来」的契约，不是插件自说自话。它同时解决两件事：认领（isBridgeMessage）
+  // 与记账（这里）。`retry` 仍排除：宿主在正文为空时拿它当占位，不能算人。
+  // 2026-11-26（issue #180）：桥显式声明 bridge:true 的，就是外面转进来的话。
+  // 但 `retry` 是宿主自己在空正文时写的机器 kind（和认领侧同一条排除）。
+  if (src.bridge === true) return kind === 'retry' ? 'context' : 'human'
   // 宿主拼的上下文 / 定时消息 / 工具回灌 / 她自己说的话：都不是他
   if (MACHINE_KINDS.has(kind) || kind.startsWith('plugin:')) return 'context'
-  if (MACHINE_FORMS.has(src.form)) return 'context'
+  if (isMachineForm(src.form)) return 'context'
   // 2026-11-14（issue #136）：便条卡片保留 kind:'user'——前端只有它画成用户气泡，
   // 换成别的 kind 会折叠成回合触发条，@ 正文默认看不见。所以另用插件自己的标记
   // 认来源。便条是插件投进去的话术，不是他来找过她：归 'plugin'，不涨轮数、
@@ -332,6 +470,17 @@ export function classifyMessage(data) {
     if (decl.machine) return 'plugin'
     if (decl.guest) return 'group'
     if (decl.scene === 'group') return decl.owner ? 'group-owner' : 'group'
+    // 2026-11-26（外部报告 m06323）：桥报了「这句话是谁说的」，却没报 scene。
+    //
+    // 现场是「群聊记下来全是{T}说的」：桥把群消息都 prompt 进来，只带了
+    // speakerName，没带 scene，于是每条都落到末尾的 'human'，经 hearTurn 记成
+    // `heard`——那是「他说过的话」的类型，她会把群里几十个人说的话都当成他说的。
+    //
+    // 判据不是猜：桥自己写下来的 speaker 就是证据。报了别人、又不是 `owner:true`，
+    // 就和声明了 `scene:'group'` 同义（那条路本来也是这么分的）。
+    // 桥要是给**他自己**的消息也报 speaker，必须同时报 `owner:true`——这条契约
+    // 写进 AGENTS.md §7.1，不报就仍按他本人算，行为和以前一字不差。
+    if (decl.owner !== true && (decl.speakerId || decl.speakerName)) return 'group'
     return 'human'
   }
   if (rid && PLUGIN_RPC.test(rid)) return 'plugin'
@@ -406,19 +555,20 @@ export function stripChannelNote(text) {
  * 只收 `type === 'text'` 的块——reasoning 是她脑子里的嘀咕，不是她跟他说的话，
  * 搬进「上次我们说到这」等于把她没开口的心事当原话贴过去。
  */
-export function assistantText(data) {
+export function assistantText(data, opts = {}) {
+  const say = (text) => cleanSay(text, opts?.log)
   if (!data || typeof data !== 'object') return ''
   const blocks = data.message?.content ?? data.content
-  if (typeof blocks === 'string') return cleanSay(blocks)
+  if (typeof blocks === 'string') return say(blocks)
   if (!Array.isArray(blocks)) {
-    return typeof data.text === 'string' ? cleanSay(data.text) : ''
+    return typeof data.text === 'string' ? say(data.text) : ''
   }
   const parts = []
   for (const b of blocks) {
     if (!b || typeof b !== 'object') continue
     if (b.type !== 'text') continue
     if (typeof b.text === 'string') {
-      const t = cleanSay(b.text)
+      const t = say(b.text)
       if (t) parts.push(t)
     }
   }
@@ -426,16 +576,41 @@ export function assistantText(data) {
 }
 
 /**
- * 一份正文过两道清洗，顺序不能倒。
+ * 一份正文过四道清洗，顺序不能倒。
  *
  * 先 `stripToolMarkup`（issue #25）：工具标记可能夹在中间，先把它拿掉，
  * 后面的判据才不会把一行 `｜｜DSML｜｜` 当成真话。
  * 再 `stripTranscriptTail`（W49，2026-11-11）：从第一条行首 `user`/`assistant`
  * 标记起切到结尾。**要整份拼好之后再切**，不是逐块切——她那串自续写
  * 可能一整块都在，也可能和真话挤在同一块里。
+ * 然后 `stripTwoVoiceTail`（2026-11-21，外部报告）：没有标记的那种，末尾
+ * 是「一个人的告别 + 另一个人的应答」。判据很窄，见 transcript.js 那一段。
+ * 最后 `stripPromptEcho`（2026-11-21 晚，另一份外部报告）：她接着往下写
+ * 「下一轮的时间头」，再把上下文里整份提示词默写出来。只切行首那行结构。
+ *
+ * @param {string} text
+ * @param {(msg: string) => void} [log] 有就说明哪一步切掉了几字
  */
-function cleanSay(text) {
-  return stripTranscriptTail(stripToolMarkup(text))
+function cleanSay(text, log) {
+  const marked = stripToolMarkup(text)
+  const clean = stripTranscriptTail(marked)
+  if (clean !== marked && typeof log === 'function') {
+    log(`turns · 正文末尾续写了对话记录，记她的话时从那儿切掉了 ${marked.length - clean.length} 字`)
+  }
+  const pair = stripTwoVoiceTail(clean)
+  if (pair !== clean && typeof log === 'function') {
+    log(`turns · 正文末尾像两个人的告别对白，记她的话时切掉了 ${clean.length - pair.length} 字`)
+  }
+  const out = stripPromptEcho(pair)
+  if (out !== pair && typeof log === 'function') {
+    log(`turns · 正文里带回了宿主的时间头，记她的话时从那儿切掉了 ${pair.length - out.length} 字`)
+  }
+  // 软信号：她抄回自己设定里的几个小节标题。只留痕、不切——身份文档里本来
+  // 就有这些标题，她引用自己时也会中。
+  if (out === pair && typeof log === 'function' && promptEchoHint(pair) >= 2) {
+    log(`turns · 正文里出现了 ${promptEchoHint(pair)} 个身份小节标题，留意`)
+  }
+  return out
 }
 
 /**
@@ -494,6 +669,14 @@ export function registerTurns(ctx, deps = {}) {
   const root = deps.root ?? rootDir()
   const log = deps.log ?? (() => {})
   if (typeof ctx?.on !== 'function') return () => {}
+
+  // 2026-11-26（issue #180）：把 bridge.json 里「这条会话是桥的」灌回内存。
+  // 认领只发生一次，之后重启就从这里恢复——不然每重启一次，桥的话又变回
+  // 「不是他来过」，冷落钟只涨不清。
+  try {
+    const n = seedBridgeSessions(bridgeSessions(root))
+    if (n) log(`turns · 从 bridge.json 认回 ${n} 条桥的会话`, 'debug')
+  } catch { /* 读不到就当没有：认领与记账本身不受影响 */ }
 
   /**
    * 2026-11-06（外部日志：被占用的实例照样往共享事件流里写 `seen:`）。
@@ -864,6 +1047,48 @@ export function registerTurns(ctx, deps = {}) {
   }
 
   /** turn/end：结账 */
+  /**
+   * 检验卡的回话：够格就替她记一条 `test`（判据见文件里 testAnswerCredit）。
+   *
+   * 只认最近一张还没被结算的 `testask:`；48 小时以前的当作过期——
+   * 隔了两天才回，说不清那句话是对着哪件事说的，宁可不记。
+   * 记不下就写一行日志：用户要观察一两周，看有多少次「她答得挺好但没记上」，
+   * 那是判据要不要放宽的唯一依据。
+   */
+  async function creditTestAnswer({ events = [], her = '', day, stage } = {}) {
+    const marked = events.filter((e) => e?.type === 'meta' && String(e?.text ?? '').startsWith('testask:'))
+    const last = marked[marked.length - 1]
+    if (!last) return
+    const askedAt = Date.parse(last.ts ?? '') || 0
+    if (!askedAt || Date.now() - askedAt > TEST_ANSWER_TTL_MS) return
+    const id = String(last.text).slice('testask:'.length).trim()
+    if (!id) return
+    const credited = events.some(
+      (e) =>
+        e?.type === 'test' &&
+        Array.isArray(e.refs) &&
+        e.refs.includes(id) &&
+        (Date.parse(e.ts ?? '') || 0) >= askedAt,
+    )
+    if (credited) return
+    const r = testAnswerCredit(her, id)
+    if (!r.ok) {
+      // 这句是给「放宽判据」留的证据，不是故障：正常情况下一周就是该有几次。
+      log(`turns · 检验没记（${r.why}），那条是 ${id}`)
+      return
+    }
+    await appendEvent(
+      {
+        type: 'test',
+        text: `检验：${r.verdict === 'changed' ? '她拿这一轮的材料把这条改了' : '她拿这一轮的材料对过，还站得住'}`,
+        refs: [id],
+      },
+      { day, stage, source: 'system' },
+      root,
+    )
+    log(`turns · 检验记了一次（${id}，${r.verdict}）`)
+  }
+
   async function settle(p) {
     if (stopped || !writable()) return
     if (busy) {
@@ -955,10 +1180,22 @@ export function registerTurns(ctx, deps = {}) {
       const fresh = said && !committedTexts.some((t) => t === said) ? chunkText(said) : []
       for (const text of fresh) {
         await appendEvent(
-          { type: 'utterance', text: cut(text), flags: ['uncommitted'] },
+          // S0（2026-11-22，用户 m00729）：书房里她说的话，就是对他说的。
+          // 带上 who 之后，「你对他有过一句准话」才有材料；不带的话，
+          // 那些话永远只是一句没有对象的独白。id 用 'owner' 而不是昵称：
+          // 昵称他随时能改，id 不会——改一次名字就把一个人拆成两个人，是更贵的错。
+          { type: 'utterance', text: cut(text), flags: ['uncommitted'], who: { id: 'owner', name: '' } },
           { day, stage, source: 'system' },
           root,
         ).catch((err) => log('turns · 她的话没记上', err?.message ?? err))
+      }
+      // 2026-11-21（用户 m03644）：这一轮是不是在回检验卡——够格就替她记一条 test。
+      // 放在「继续」分支之前：她答完检验卡、宿主再要一次「继续」时，那句话仍在 her 里。
+      // 放后面会让「继续」那一轮永远记不上，而真机上工具轮拆两步很常见。
+      if (her) {
+        await creditTestAnswer({ events: after.events, her, day, stage }).catch((err) =>
+          log('turns · 检验没记上', err?.message ?? err),
+        )
       }
       if (p.continuation) {
         // 「继续」那一轮：他没有再说话，不涨轮数、不旁听、不换会话。
@@ -984,11 +1221,22 @@ export function registerTurns(ctx, deps = {}) {
       // 下一轮他再开口时重新认领、重新摆——宁可在两轮里各出现一次，也不让她错过。
       // 清 carry 必须排在换房判断之前——换房会写一份新的给下一个窗口。
       if (p.human) {
+        // 只有这一轮真的摆过交接页，才谈得上「没进上下文」。
+        // 没有 carry、或家不在这一条会话时，armHandoffFor 根本不会 arm；
+        // 原来无条件记「没进」，于是外部桥长期驱动一条不换的会话时，
+        // 每一轮都刷一条假故障（issue #171）。
+        const armedBefore = handoffArmed(p.sessionId)
         const seen = handoffShown(p.sessionId)
         disarmHandoff(p.sessionId)
         if (seen) await clearHandoffCarry(root).catch(() => {})
-        else log('turns · 交接页没进这一轮的上下文，carry 留着下一轮再摆')
+        else if (armedBefore) log('turns · 交接页没进这一轮的上下文，carry 留着下一轮再摆')
       }
+      // 这一轮的「灵光」已经摆在轮里了（1.0.8，用户 m02704）：
+      // 把真摆出去的那条落成 `cmatch:`（冷却与日上限靠它），再刷新一份清单给下一轮；
+      // 不再另开一轮自言自语，也不再在这里比一遍新材料。
+      await flushFlash(p.sessionId, root).catch(() => {})
+      seedMatch({ root, events: after.events })
+      await primeLoops({ root, events: after.events }).catch(() => {})
       lastSettled = { sessionId: p.sessionId, me }
       await hearTurn(root, {
         text: me,
@@ -1091,18 +1339,54 @@ export function registerTurns(ctx, deps = {}) {
       if (!sessionId) return
       const type = String(event?.type ?? '')
       if (type === 'user/message') {
-        const cls = classifyMessage(event?.data)
+        let cls = classifyMessage(event?.data)
+        // 2026-11-23（桥自建的会话）：桥用自己起的那条会话把 QQ/Telegram 的话
+        // prompt 进来，id 不在我们的台账里。cwd 一样但先不认——他本人也会在那个
+        // 工作区里开会话（1.0.7 就误伤过）。等第一封「外面来的信」才认：
+        // 群聊 / 群里的他 / 没有 clientTimeZone 的 human（客户端打的字一定带时区）。
+        const src = event?.data?.source ?? {}
+        const viaKind = String(src.kind ?? '')
+        if (isBridgeMessage(cls, src)) {
+          const claimed = claimSession(sessionId, paths(root).herDir, viaKind)
+          // 记一笔「这条会话是桥的」：认领只发生一次，重启后靠 bridge.json 认回。
+          // 2026-11-26（issue #180）：不记这一笔，重启后桥的话又变回「不是他来过」。
+          if (claimed) recordBridgeClaim({ root, sessionId, via: viaKind })
+        }
+        // 2026-11-26（issue #180，外部报告）：1.1.1 让桥用 `plugin:<名字>` 也能认领，
+        // 但 classifyMessage 仍把 `plugin:` 一律当 context（别的插件也这么投，不能
+        // 一概算人）。这里把它**收窄到「桥自己的会话 + 认领它的那个 kind」**：
+        // 同一条会话里别的插件（叫醒、补丁、别的工具）投的消息照旧不算人。
+        if (cls === 'context' && bridgeAllowsKind(sessionId, viaKind)) {
+          if (viaKind.startsWith('plugin:') && !viaKind.startsWith('plugin:dsh-fish') && !src.fish) {
+            cls = 'human'
+          }
+        }
         if (cls === 'group') {
           // 2026-11-03（一条鱼多间房）：群聊里的话不进轮数、不写 seen。
           // 一条日志都不打——群聊一天几百条，每条打一行会把日志冲掉。
-          // 群友的话也**一条都不进记忆**（2026-11-08，用户 m00394 的边界）。
+          // 群友的话默认**一条都不进记忆**（2026-11-08，用户 m00394 的边界）。
+          //
+          // 2026-11-23（用户 m03903）：这条边界改成一个**默认关的开关**——
+          // 想给「认识别人」攒材料的人可以自己打开，谁开谁自己测；
+          // 关着时和以前一模一样，一条都不留。平台功能的人不会去碰它。
+          void rememberGroupMemberLine(
+            root,
+            sessionId,
+            messageText(event?.data),
+            declaredSpeaker(event?.data),
+          )
           return
         }
         if (cls === 'group-owner') {
           // 2026-11-08（用户 m00394）：群里他自己说的那句进记忆——只留一句原话，
           // 带 scene:group；不写 seen、不涨轮数、不进书房桶、不触发轮换。
           // 走 setImmediate 之外不额外排队：只是多读一次 state.json，失败全吞。
-          void rememberOwnerGroupLine(root, sessionId, messageText(event?.data))
+          void rememberOwnerGroupLine(
+            root,
+            sessionId,
+            messageText(event?.data),
+            declaredSpeaker(event?.data, { owner: true }),
+          )
           return
         }
         if (cls !== 'human') {
@@ -1150,7 +1434,7 @@ export function registerTurns(ctx, deps = {}) {
         pending.steps = Number(pending.steps ?? 0) + 1
         pending.out = Number(event?.data?.usage?.outputTokens ?? pending.out ?? 0) || 0
         if (pending.says.length >= TURN_MSGS_MAX) return
-        const said = cut(assistantText(event?.data))
+        const said = cut(assistantText(event?.data, { log }))
         if (said) pending.says.push(said)
         else if (Date.now() - markupDroppedAt > 60_000) {
           // 2026-11-04（issue #25）：这一步的正文只剩工具调用标记
@@ -1192,3 +1476,4 @@ export function registerTurns(ctx, deps = {}) {
     }
   }
 }
+

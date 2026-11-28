@@ -10,8 +10,9 @@
  *      不写「你应该找他」——那会变成系统在演她。
  *   2. **她说的必须是真的**：`her_say` 要求 refs 指向事件流里真实存在的事件
  *      （1–6 条）。理由同梦：不指认材料，就等于编一句好听的话。
- *   3. **频率是上限，不是行为要求**。每天最多 maxPerDay 次、两次之间至少隔
- *      cooldownHours；到点也不一定开口（只剩功能闸门，概率那套已按 issue #67 删掉）。
+ *   3. **频率是上限，不是行为要求**。每天最多 maxPerDay 次；她真开口之后，
+ *      「安静多久」重新计时；空醒只隔一小会儿。到点也不一定开口
+ *      （只剩功能闸门，概率那套已按 issue #67 删掉）。
  *
  * 可见性：0.9.0 起公开（工具注册、提示词段、设置页卡片三处同时打开）。
  * 公开版既没有这个工具，也不会有这个回合。这是 0.6.10 的教训——不要用
@@ -35,8 +36,9 @@ import { fillOwner } from './pronoun.js'
 export const PROACTIVE_DEFAULTS = Object.freeze({
   enabled: false,
   maxPerDay: 2,
-  minIdleHours: 6,
-  cooldownHours: 4,
+  // 2026-11-22（用户 m00851）：安静时长改按分钟填，默认仍是 6 小时。
+  // 老配置只有 minIdleHours（小时），proactiveConfig 会把它换算过来。
+  quietMinutes: 360,
 })
 
 /** 一句主动的话最长多少字。 */
@@ -77,7 +79,7 @@ export const PROACTIVE_PING = ' '
 /**
  * 读配置并夹紧。老配置没有 proactive 这一组，用默认值。
  * @param {object} config
- * @returns {{enabled:boolean,maxPerDay:number,minIdleHours:number,cooldownHours:number,sendTools:string[],foldSilent:boolean,idleCountsSeen:boolean}}
+ * @returns {{enabled:boolean,maxPerDay:number,quietMinutes:number,sendTools:string[],foldSilent:boolean,idleCountsSeen:boolean}}
  */
 export function proactiveConfig(config = {}) {
   const raw = config?.proactive ?? {}
@@ -86,18 +88,28 @@ export function proactiveConfig(config = {}) {
     if (!Number.isFinite(n)) return d
     return Math.min(hi, Math.max(lo, n))
   }
+  // 老配置只有 minIdleHours；新配置优先读 quietMinutes。两个都不在时回到 6 小时。
+  const legacyMinutes = Number(raw.minIdleHours) * 60
+  const quietMinutes = Math.round(num(
+    raw.quietMinutes,
+    Number.isFinite(legacyMinutes) && raw.minIdleHours !== undefined
+      ? legacyMinutes
+      : PROACTIVE_DEFAULTS.quietMinutes,
+    QUIET_MIN_MINUTES,
+    QUIET_MAX_MINUTES,
+  ))
   return {
     enabled: raw.enabled === true,
     maxPerDay: Math.round(num(raw.maxPerDay, PROACTIVE_DEFAULTS.maxPerDay, 0, 12)),
-    // issue #69 / PR #76：与设置页卡面一致，1–24 小时；0 会把「安静多久」变成永远不满足
-    minIdleHours: num(raw.minIdleHours, PROACTIVE_DEFAULTS.minIdleHours, 1, 24),
-    cooldownHours: num(raw.cooldownHours, PROACTIVE_DEFAULTS.cooldownHours, 0, 240),
+    quietMinutes,
     // fork.54：免打扰时段（他不想被打扰的时间，跟"她醒着"的 window 是两回事）。
     dnd: normalizeDnd(raw.dnd),
     // 0.9.1（PR #44 / issue #32）：工具说话、静默折叠、seen 计入安静
     sendTools: Array.isArray(raw.sendTools) ? raw.sendTools.map((x) => String(x ?? '').trim()).filter(Boolean) : [],
     foldSilent: raw.foldSilent !== false,
-    idleCountsSeen: raw.idleCountsSeen === true,
+    // 2026-11-22：默认算「他来过」——一条「嗯」也要能把安静钟按下去。
+    // 老配置写了 false 的仍然尊重，但这个开关已经不是主判据（见 proactiveState）。
+    idleCountsSeen: raw.idleCountsSeen !== false,
     // 兴趣门（2026-11-17，用户 m04366）：默认关；判定在 lib/interest.js 的 interestGateOf。
     interestGate: raw.interestGate === true,
   }
@@ -145,6 +157,8 @@ export function dndActive(dnd, now = new Date()) {
  *   - `proactive-silent:` = 她醒过来、看了一圈、没有开口——不占额度、不起冷却，
  *     但要单独限个次数（见 `SILENT_MAX_PER_DAY`），否则「一直醒、一直不说」
  *     会变成另一种刷屏：每一轮都往她的上下文里塞一段 reasoning。
+ *   - `proactive-fail:`（2026-11-26，用户 m00123）= 她想发 / 这一拍根本没落成——
+ *     话没到她那里。这不是她的选择，见 `FAIL_MARK`。
  *
  * 0.8.8 及以前只有一个 `proactive-turn:`，投递成功就写（哪怕她一个字没说），
  * 于是「醒着但没话说」也吃掉当天的额度与冷却。市场插件 `dsh-speak-up` 0.2.9
@@ -153,11 +167,28 @@ export function dndActive(dnd, now = new Date()) {
  */
 export const SILENT_MARK = 'proactive-silent:'
 
+/**
+ * 没送出去的回合（2026-11-26，用户 m00123）。
+ *
+ * 三种结局分开记：`proactive-turn:` 开了口 / `proactive-silent:` 选择不说 /
+ * `proactive-fail:` 想发但没到她那里（发送工具报错、没等到结果、或投递没落成）。
+ * 前两种是她的选择，第三种不是。但它同样花掉了一次「醒来」，所以和静默共用
+ * 每日封顶与 30 分钟间隔——发送工具坏掉时，不该每半小时醒一次撞同一堵墙，
+ * 更不该把失败记成「她懒得说话」。
+ */
+export const FAIL_MARK = 'proactive-fail:'
+
 /** 一天最多允许几次静默醒来。不占 `maxPerDay`，单独封顶。 */
 export const SILENT_MAX_PER_DAY = 4
 
-/** 一次静默之后至少隔这么久才再让她醒——不然她会连着醒、连着不说。 */
-export const SILENT_QUIET_HOURS = 2
+/** 安静时长的最小/最大分钟数（设置页与后端共用）。 */
+export const QUIET_MIN_MINUTES = 10
+export const QUIET_MAX_MINUTES = 24 * 60
+
+/** 一次空醒之后至少隔这么久才再让她醒——不然她会连着醒、连着不说。 */
+export const SILENT_QUIET_MINUTES = 30
+/** 兼容旧导出：小时数。 */
+export const SILENT_QUIET_HOURS = SILENT_QUIET_MINUTES / 60
 
 /** 今天已经开过几次空手回合（meta `proactive-turn:<dk>:<ts>`）。 */
 export function turnsToday(events = [], dk = '') {
@@ -225,6 +256,29 @@ export function lastSilentAt(events = []) {
   return at
 }
 
+/** 今天已经试过发、但没送出去几次（meta `proactive-fail:<dk>:<ts>`）。 */
+export function failsToday(events = [], dk = '') {
+  if (!dk) return 0
+  let n = 0
+  for (const e of events) {
+    if (e?.type !== 'meta') continue
+    if (String(e.text ?? '').startsWith(`${FAIL_MARK}${dk}:`)) n += 1
+  }
+  return n
+}
+
+/** 上一次没送出去是什么时候（毫秒）。 */
+export function lastFailAt(events = []) {
+  let at = 0
+  for (const e of events) {
+    if (e?.type !== 'meta') continue
+    if (!String(e.text ?? '').startsWith(FAIL_MARK)) continue
+    const ts = tsMs(e)
+    if (Number.isFinite(ts) && ts > at) at = ts
+  }
+  return at
+}
+
 /**
  * 哪些事件算「真的发生过一次对话」——idle 时钟只认这些（2026-11-01，用户 m02507）。
  *
@@ -237,10 +291,10 @@ export function lastSilentAt(events = []) {
  *       + 请求与回答（ask/answer）。
  *
  * 2026-11-05 真机（用户 m02797）：`seen:` 曾经也算，结果它被**别的会话**的用户活动
- * 误写——他在这台机器上跟别的 agent 说话，她的「安静了多久」就被清零，
- * 于是 `minIdleHours` 永远不满足，主动搭话一次都开不出来
- * （日志里 `proactive skip 刚说过话，还不到时候`，而 `idleHours` 只有 0.02）。
- * 现在 `seen:` 不进 idle：只有真的有话落进她的房间（`heard`）才算「他来过」。
+ * 误写——他在这台机器上跟别的 agent 说话，她的「安静了多久」就被清零。
+ * 1.0.8 起 seen 只认她自己的房间/登记过的桥房，误写面已经收窄；2026-11-22
+ * 主动搭话的安静钟又把它打开（只通过 `idleHoursOf` 的 `countSeen` 选项，不改这里的语义）：
+ * 他回一个「嗯」也要重新等，不能算“安静”。
  * 不算：quiet / sched / wake / fired / sleep / diary / looked / browse / watched / proactive-turn 等记账行。
  */
 export const SPOKE_TYPES = Object.freeze([...HER_TYPES, 'heard', 'voice', 'ask', 'answer'])
@@ -253,7 +307,8 @@ export function countsForIdle(e) {
 
 /**
  * 距离上一次**真的有人说话**，过了多少小时。没有记录时返回 Infinity。
- * countSeen：连 `seen:` 也算（`proactive.idleCountsSeen`），给对话不进事件流的部署用。
+ * countSeen：连 `seen:` 也算。2026-11-22 起主动搭话的安静钟默认打开它：
+ * 他哪怕只回一个「嗯」，也算这一轮对话还在继续，不能算“安静”。
  */
 export function idleHoursOf(events = [], now = Date.now(), { countSeen = false } = {}) {
   let last = 0
@@ -268,30 +323,6 @@ export function idleHoursOf(events = [], now = Date.now(), { countSeen = false }
 }
 
 /**
- * 她自己的冷却随处境变（2026-11-08，issue #67）。
- *
- * 2026-11-04 曾在这里用三个配置键（baseChance / gainPerHour / maxChance）算「这次开口的概率」，
- * 但那股劲儿后来由 `lib/drive.js` 的 `driveOf` 统一管，`chance` 全仓没人读——用户裁定
- * 直接删掉，不留下永不生效的数字。这里只剩冷却：刚有人跟她说过话，余温还在，不必等满。
- *
- * @returns {{cooldownHours:number}}
- */
-function growthLevers(model, events = [], now = Date.now(), cfg = {}) {
-  let cooldownHours = cfg.cooldownHours
-  let lastHeard = 0
-  for (const e of events) {
-    const type = String(e?.type ?? '')
-    if (type !== 'heard' && type !== 'answer') continue
-    const ts = tsMs(e)
-    if (!Number.isFinite(ts)) continue
-    if (ts > lastHeard) lastHeard = ts
-  }
-  // 刚有人跟她说过话：余温还在，冷却不必等满 4 小时。
-  if (lastHeard && now - lastHeard <= 86_400_000) cooldownHours = Math.min(cooldownHours, 2)
-  return { cooldownHours }
-}
-
-/**
  * 主动的「想不想」：只往下压，不往上抬（fork.50，2026-11-05）
  *
  * 为什么只压：现在的公式是 chance 随 idle 单调上升——越久没人说话越容易开口。
@@ -303,6 +334,10 @@ function growthLevers(model, events = [], now = Date.now(), cfg = {}) {
  *
  * 每个系数都 <= 1：系统只能让机会变少，不能逼她更频繁。
  * 这也是一条立场：被冷落时她会退回一点，不是更黏。
+ *
+ * 1.0.8 合并注（2026-11-22）：上游把 chance/冷却整个退役了（开口由劲儿决定），
+ * 但这个系数没退役——调度器把它折进劲儿里（scheduler.js 的 st.bias）。
+ * 「被冷落时她会退回一点，不是更黏」这条立场是用户批过的。
  *
  * @returns {{factor:number, factors:Array<{key:string,factor:number,why:string}>, note:string}}
  */
@@ -357,6 +392,9 @@ export function proactiveState({ config = {}, events = [], now = Date.now(), awa
   const cfg = proactiveConfig(config)
   // 跨零点的尾段（00:00–结束）归前一天，和定时醒来用同一个「醒来日」。
   const dk = wakeDayKey(config, new Date(now))
+  // 2026-11-22（用户 m00851）：`seen:` 默认也算安静钟——他发一个「嗯」，
+  // 她就该重新等，而不是 30 分钟后照常开口。别的会话的 seen 在 1.0.8
+  // 已经只认她自己的房间；这个开关默认开，想回到「只认听见的话」仍然可以关。
   const idleHours = idleHoursOf(events, now, { countSeen: cfg.idleCountsSeen })
   const base = { idleHours, dk }
   if (!cfg.enabled) return { ...base, ok: false, why: '主动说话是关着的' }
@@ -371,15 +409,40 @@ export function proactiveState({ config = {}, events = [], now = Date.now(), awa
   if (turnsToday(events, dk) >= cfg.maxPerDay) return { ...base, ok: false, why: '今天已经到上限' }
   // 静默醒来单独计数（2026-11-05，用户 m00803）：它们不占 maxPerDay，
   // 但也不能无限——一直在后台醒、一直不说话，等于把她的上下文当草稿纸。
-  if (silentToday(events, dk) >= SILENT_MAX_PER_DAY) return { ...base, ok: false, why: '今天已经安静地醒过太多次了' }
-  // 上一次醒来她没开口：隔开一点，别让「醒来」本身变成一种机械动作。
+  // 2026-11-26（用户 m00123）：没送出去的那几次也算「醒过但没落地」，
+  // 一起进这个封顶；理由分开说，别把「发送失败」讲成「她懒得说话」。
+  const fails = failsToday(events, dk)
+  if (silentToday(events, dk) + fails >= SILENT_MAX_PER_DAY) {
+    return { ...base, ok: false, why: fails > 0 ? '今天醒过太多次、都没落地' : '今天已经安静地醒过太多次了' }
+  }
+  // 上一次醒来她没开口：只隔一小会儿，别让「醒来」本身变成一种机械动作。
+  // 2026-11-22：从 2 小时改成 30 分钟；空醒和真开口不再共用同一条冷却。
+  const lastFail = lastFailAt(events)
+  if (lastFail && now - lastFail < SILENT_QUIET_MINUTES * 60_000) {
+    return { ...base, ok: false, why: '上次想说的没送出去，隔一会儿再试' }
+  }
   const lastSilent = lastSilentAt(events)
-  if (lastSilent && (now - lastSilent) / 3_600_000 < SILENT_QUIET_HOURS) return { ...base, ok: false, why: '上次醒来她没开口，隔一会儿再说' }
-  // 冷却随处境变（见 growthLevers）；不传 model 时就是配置原值（老调用方行为不漂）。
-  const lv = model ? growthLevers(model, events, now, cfg) : { cooldownHours: cfg.cooldownHours }
-  const last = lastTurnAt(events)
-  if (last && (now - last) / 3_600_000 < lv.cooldownHours) return { ...base, ok: false, why: '还在冷却里' }
-  if (idleHours < cfg.minIdleHours) return { ...base, ok: false, why: '刚说过话，还不到时候' }
+  if (lastSilent && now - lastSilent < SILENT_QUIET_MINUTES * 60_000) {
+    return { ...base, ok: false, why: '上次醒来她没开口，隔一会儿再说' }
+  }
+  // 2026-11-25（外部报告「主动回合每 30 分钟一次」）：她自己开过口，也要把
+  // 「安静多久」重新计时。`idleHoursOf` 只量事件流里的话（她自己的回合里用正文
+  // 说的话不落事件，只有 her_say 才写）。于是 `idle` 一旦越过 quietMinutes 就
+  // 永远越过——开了动手回合后，scheduler 的两道节奏门（空桌、新料）同时被
+  // `doing.enabled` 短路，剩下的只有 30 分钟那一拍节流，她就每半小时开一次口，
+  // 直到 maxPerDay 用完。`proactive-turn:` 只在**真的说了话**时写（见 scheduler），
+  // 正合「开口了就该重新等」；静默与「做了件事没说话」不写它，不受这条限制。
+  const lastMine = lastTurnAt(events)
+  if (lastMine && now - lastMine < cfg.quietMinutes * 60_000) {
+    return { ...base, ok: false, why: '她自己刚开过口，还不到时候' }
+  }
+  // 2026-11-22（上游 1.0.8）：不再有独立的 cooldownHours。她真开口之后，就是「安静多久」
+  // 重新计时；空醒只受上面的 30 分钟限制。`lastTurnAt` 仍导出给旧测试/诊断看。
+  // （fork 旧有的 issue-#67 余温——刚有人说话冷却减半——被这个模型取代：
+  //   他来过就把安静钟按下去（idleCountsSeen 默认开），余温不再需要单独算。）
+  if (idleHours * 60 < cfg.quietMinutes) {
+    return { ...base, ok: false, why: '刚说过话，还不到时候' }
+  }
   // fork.50：算一次「想不想」只压不抬的系数，调度器把它折进劲儿里（scheduler.js 的 st.bias）。
   // 上游 #67 把 chance 从这里拿掉了（骰子退役，开口由劲儿决定）；系数本身还在，别丢——
   // 「被冷落时她会退回一点，不是更黏」这条立场是用户批过的。

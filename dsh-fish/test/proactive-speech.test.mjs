@@ -35,6 +35,15 @@ let offset = 0
 before(() => { Date.now = () => realNow() + offset })
 after(() => { Date.now = realNow; rmSync(tmp, { recursive: true, force: true }) })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+/** 等到条件成立；并行负载下比固定 sleep 稳（上限 3 秒，超时照旧往下走，把失败交给断言）。 */
+async function until(cond, ms = 8000) {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    if (await cond()) return true
+    await sleep(10)
+  }
+  return false
+}
 
 function host({ bail, append } = {}) {
   const listeners = []
@@ -92,12 +101,38 @@ async function run(proactive, turn) {
   await s.tick()
   assert.equal(h.followups.length, 1, '这一拍应该投递一次')
   playTurn(h, turn)
-  await sleep(60)
+  await until(() => logs.length > 0)
+  // 日志先落、记账后写：留一点余量，别在账本还没落盘时就读（并行时机器一忙就偶发）
+  await sleep(200)
   const out = { meta: await metas(root), folded: h.appended.length, section: h.followups[0].section, logs }
   s.dispose()
   clearWakeSection()
   return out
 }
+
+test('投递没落成：同一拍记一条「没送到」，drive-spend 不再是孤儿（2026-11-26 改口径）', async () => {
+  const root = await setup({})
+  const h = host()
+  const logs = []
+  const s = startScheduler(h.ctx, {
+    root,
+    sessionId: 's-main',
+    log: (...a) => logs.push(a.join(' ')),
+    // 真实 followWake 要等 10 分钟超时才会给 startSeq=-1；这里直接给结果，
+    // 专测「投递没落成」这一拍的记账。
+    followWake: () => ({ done: Promise.resolve({ startSeq: -1, why: 'no-start' }), off() {} }),
+  })
+  await s.tick()
+  await sleep(80)
+  const m = await metas(root)
+  assert.ok(m.includes('drive-spend'), '这一拍已经花了劲儿')
+  assert.ok(m.includes('proactive-fail'), '这一拍没落成，记成没送到，不当成她选择不说')
+  assert.ok(!m.includes('proactive-silent'), '「她选择不说」和「没送到」不能混成一笔')
+  assert.ok(logs.some((l) => l.includes('没送到')), '日志要说清这一拍记成没送到')
+  assert.ok(!logs.some((l) => l.includes('这一轮不记账')), '不能再留旧口径')
+  s.dispose()
+  clearWakeSection()
+})
 
 test('只调工具没写正文：这一轮留着，不折、不记开口', async () => {
   const r = await run({}, { tool: 'send_chat' })
@@ -116,11 +151,75 @@ test('配了 sendTools：发送工具成功就算开口，不折', async () => {
   assert.equal(r.folded, 0)
 })
 
-test('发送失败：不算开口，也不折掉这次尝试', async () => {
+test('发送失败：不算开口，记成没送到（2026-11-26），也不折掉这次尝试', async () => {
   const r = await run({ sendTools: ['send_chat'] }, { tool: 'send_chat', isError: true })
   assert.ok(!r.meta.includes('proactive-turn'))
-  assert.ok(!r.meta.includes('proactive-silent'))
+  assert.ok(!r.meta.includes('proactive-silent'), '「她选择不说」和「没送到」要分开')
+  assert.ok(r.meta.includes('proactive-fail'))
   assert.equal(r.folded, 0)
+  assert.ok(r.logs.some((l) => l.includes('没送出去')))
+})
+
+test('调了发送工具、到这一轮结束都没等到结果：也算没送到，不当成「做了件事」', async () => {
+  const root = await setup({ sendTools: ['send_chat'] })
+  const h = host()
+  const logs = []
+  const s = startScheduler(h.ctx, { root, sessionId: 's-main', log: (...a) => logs.push(a.join(' ')) })
+  await s.tick()
+  const ping = h.followups.at(-1).message
+  h.emit({ type: 'turn/start', seq: 9 })
+  h.emit({ type: 'user/message', seq: 10, surfaceOp: 'append', data: ping })
+  h.emit({
+    type: 'assistant/message',
+    seq: 11,
+    surfaceOp: 'append',
+    data: { message: { id: 'a', role: 'assistant', content: [{ type: 'reasoning', text: REASON }, { type: 'tool-call', id: 'c1', name: 'send_chat', arguments: { text: '你好' } }] } },
+  })
+  h.emit({ type: 'turn/end', seq: 12 })
+  await until(async () => (await metas(root)).includes('proactive-fail'))
+  const m = await metas(root)
+  assert.ok(m.includes('proactive-fail'), '没有结果就是没有送达的证据')
+  assert.ok(!m.includes('proactive-turn'))
+  assert.ok(!m.includes('proactive-silent'))
+  assert.equal(h.appended.length, 0, '她试过，不能折掉')
+  assert.ok(logs.some((l) => l.includes('没送出去')))
+  s.dispose()
+  clearWakeSection()
+})
+
+test('发送工具一败一成：送出去了就是开口，不记没送到', async () => {
+  const root = await setup({ sendTools: ['send_chat'] })
+  const h = host()
+  const s = startScheduler(h.ctx, { root, sessionId: 's-main', log: () => {} })
+  await s.tick()
+  const ping = h.followups.at(-1).message
+  h.emit({ type: 'turn/start', seq: 9 })
+  h.emit({ type: 'user/message', seq: 10, surfaceOp: 'append', data: ping })
+  h.emit({
+    type: 'assistant/message',
+    seq: 11,
+    surfaceOp: 'append',
+    data: {
+      message: {
+        id: 'a',
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: REASON },
+          { type: 'tool-call', id: 'c1', name: 'send_chat', arguments: { text: '你好' } },
+          { type: 'tool-call', id: 'c2', name: 'send_chat', arguments: { text: '你好' } },
+        ],
+      },
+    },
+  })
+  h.emit({ type: 'tool/result', seq: 12, surfaceOp: 'append', data: { message: { role: 'tool', toolCallId: 'c1', isError: true, content: [{ type: 'text', text: 'x' }] } } })
+  h.emit({ type: 'tool/result', seq: 13, surfaceOp: 'append', data: { message: { role: 'tool', toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'x' }] } } })
+  h.emit({ type: 'turn/end', seq: 14 })
+  await until(async () => (await metas(root)).includes('proactive-turn'))
+  const m = await metas(root)
+  assert.ok(m.includes('proactive-turn'))
+  assert.ok(!m.includes('proactive-fail'), '话已经送到，失败的那一次不该盖掉结果')
+  s.dispose()
+  clearWakeSection()
 })
 
 test('配了 sendTools：只写正文不算开口，正文到不了人', async () => {
@@ -134,9 +233,10 @@ test('配了 sendTools：只写正文不算开口，正文到不了人', async (
   assert.doesNotMatch(line, /没什么要说的/)
 })
 
-test('配了 sendTools：发送失败再写一句正文，也不算开口', async () => {
+test('配了 sendTools：发送失败再写一句正文，也不算开口，仍记没送到', async () => {
   const r = await run({ sendTools: ['send_chat'] }, { tool: 'send_chat', isError: true, text: '发不出去，算了，等会儿再说吧。' })
   assert.ok(!r.meta.includes('proactive-turn'))
+  assert.ok(r.meta.includes('proactive-fail'), '正文到不了人，失败还是失败')
   assert.equal(r.folded, 0)
 })
 
@@ -158,7 +258,7 @@ test('代码模式里的发送：嵌套派发按真正的工具名认', async ()
   h.emit({ type: 'tool/ptc-dispatch', seq: 12, data: { rootCallId: 'c1', subCallId: 'c2', name: 'send_chat', isError: false, content: [] } })
   h.emit({ type: 'tool/result', seq: 13, surfaceOp: 'append', data: { message: { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'x' }] } } })
   h.emit({ type: 'turn/end', seq: 14 })
-  await sleep(60)
+  await until(async () => (await metas(root)).includes('proactive-turn'))
   assert.ok((await metas(root)).includes('proactive-turn'))
   assert.equal(h.appended.length, 0)
   s.dispose()
@@ -169,6 +269,7 @@ test('调了别的工具不算开口，但这一轮留着', async () => {
   const r = await run({ sendTools: ['send_chat'] }, { tool: 'read' })
   assert.ok(!r.meta.includes('proactive-turn'))
   assert.ok(!r.meta.includes('proactive-silent'))
+  assert.ok(!r.meta.includes('proactive-fail'), '发的不是发送工具，不能记成没送到')
   assert.equal(r.folded, 0)
 })
 
@@ -206,13 +307,17 @@ test('折叠让位给别人（宿主校验拒了）：记一笔账，日志说�
   await s.tick()
   assert.equal(h.followups.length, 1)
   playTurn(h, { tool: null })
-  await sleep(60)
+  await until(() => logs.some((l) => l.includes('落在别人的折叠里')))
   try {
     // fork 把这行日志写成「没有开口」（上游写「没说什么」——同一件事的两种措辞，
-    // fork 保留自己的行文；与本文件 126 行那个测试同一口径）。找行词跟着 fork 走。
-    const line = logs.find((l) => l.includes('没有开口')) ?? ''
-    assert.match(line, /落在别人的折叠里/)
-    assert.doesNotMatch(line, /没有可收的/)
+    // fork 保留自己的行文；与本文件 126 行那个测试同一口径）。
+    // 断言整摞日志（上游 1.1.2 的并行加固）：并行跑时「落笔」与「结果」两行谁先到不固定，
+    // 只挑第一条提到「没有开口」的行会偶发挑到落笔那行。
+    const all = logs.join('\n')
+    assert.match(all, /落在别人的折叠里/)
+    assert.doesNotMatch(all, /没有可收的/)
+    // 日志先落、`compact-skipped` 后写，读得太早会读到 0 条（并行时机器一忙就偶发）
+    await until(async () => (await metas(root)).filter((x) => x === 'compact-skipped').length === 1)
     const m = await metas(root)
     assert.equal(m.filter((x) => x === 'compact-skipped').length, 1, '事件流里留一笔，观测台查得到')
   } finally {
@@ -289,7 +394,7 @@ test('别的插件说忙：日志写清是谁说的', async () => {
   clearWakeSection()
 })
 
-test('idleCountsSeen：「他来过」打断安静；默认不算', () => {
+test('idleCountsSeen：「他来过」打断安静；默认也算', () => {
   const now = Date.now()
   const events = [
     { type: 'utterance', text: 'x', ts: new Date(now - 30 * HOUR).toISOString() },
@@ -345,7 +450,7 @@ test('her_say 回执：配了 sendTools 照实说没发给任何人', async () =
 test('配置：夹紧、默认值，设置页只改一项时别的不丢', async () => {
   assert.deepEqual(proactiveConfig({}).sendTools, [])
   assert.equal(proactiveConfig({}).foldSilent, true)
-  assert.equal(proactiveConfig({}).idleCountsSeen, false)
+  assert.equal(proactiveConfig({}).idleCountsSeen, true)
   assert.deepEqual(proactiveConfig({ proactive: { sendTools: [' a ', '', null, 'b'] } }).sendTools, ['a', 'b'])
   assert.deepEqual(proactiveConfig({ proactive: { sendTools: 'a' } }).sendTools, [])
   const root = await setup({ sendTools: ['send_chat'], foldSilent: false, idleCountsSeen: true })

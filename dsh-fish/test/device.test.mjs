@@ -9,7 +9,9 @@
  *   4. 前台解析——topResumedActivity 优先，mCurrentFocus 兜底，取不到回空；
  *   5. input text——ASCII 闸与空格转义；
  *   6. 注册面——工具名、处境句（toolmap 对账认它）、FISH_TOOLS；
- *   7. execute——没开就拒（连 adb 都不起）、动作名不存在、adb 缺席报真话。
+ *   7. execute——没开就拒（连 adb 都不起）、动作名不存在、adb 缺席报真话；
+ *   8. 平台闸——onPhone 判据（电脑全否、Android 痕迹任一即真）+ execute 最前面
+ *      一道：住在电脑上连 status 都拒，与 enabled 无关（2026-11-22 用户定案）。
  */
 
 import { test } from 'node:test'
@@ -20,7 +22,7 @@ import { join } from 'node:path'
 
 import {
   registerDevice, isSafePackageName, isHardDenied, decideAction,
-  foregroundOf, escapeInputText, intIn,
+  foregroundOf, escapeInputText, intIn, onPhone,
 } from '../lib/device.js'
 import { FISH_TOOLS } from '../lib/restrict.js'
 import { updateConfig } from '../lib/settings.js'
@@ -112,6 +114,33 @@ test('intIn：整数且在界内才收（坐标与时长都过这道）', () => 
   assert.equal(intIn(11, 0, 10), null)
 })
 
+test('平台闸判据：电脑全否，宿主是 Android 的痕迹任一即真', () => {
+  assert.equal(onPhone({ platform: 'win32' }), false, 'Windows 是电脑')
+  assert.equal(onPhone({ platform: 'darwin' }), false, 'mac 也是电脑')
+  assert.equal(onPhone({ platform: 'android' }), true, 'Termux 原生 node 的 platform 就是 android')
+  assert.equal(onPhone({ platform: 'linux', release: '5.15.94-android13' }), true, '内核串带 android')
+  assert.equal(
+    onPhone({ platform: 'linux', release: '4.19.288-custom', env: {}, paths: [], exists: () => false }),
+    false,
+    '有的 ROM 内核串不带 android 这个词——没有其他痕迹就得否',
+  )
+  assert.equal(
+    onPhone({ platform: 'linux', release: '4.19.288-custom', env: { TERMUX_VERSION: '0.118.0' }, paths: [], exists: () => false }),
+    true,
+    'Termux 环境变量漏进容器算痕迹',
+  )
+  assert.equal(
+    onPhone({ platform: 'linux', release: '6.1.0-generic', env: {}, paths: ['/sdcard'], exists: (p) => p === '/sdcard' }),
+    true,
+    '共享存储绑进容器算痕迹',
+  )
+  assert.equal(
+    onPhone({ platform: 'linux', release: '6.1.0-generic', env: {}, paths: [], exists: () => false }),
+    false,
+    'Linux PC：什么痕迹都没有，否',
+  )
+})
+
 test('注册面：名字、处境句、FISH_TOOLS', () => {
   const regs = new Map()
   registerDevice({ tools: { register: (t) => regs.set(t.name, t) } }, { root: join(tmpdir(), 'fish-device-reg') })
@@ -126,7 +155,9 @@ async function withDevice(cfg, fn) {
   try {
     await updateConfig({ device: cfg }, root)
     const regs = new Map()
-    registerDevice({ tools: { register: (t) => regs.set(t.name, t) } }, { root })
+    // 测试机多半是电脑（平台闸会拒一切）：这里注入「住在手机上」，
+    // 让既有用例照旧走到各自的闸；平台闸本身有专属用例在下面。
+    registerDevice({ tools: { register: (t) => regs.set(t.name, t) } }, { root, onPhone: () => true })
     return await fn({ root, tool: regs.get('her_screen') })
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
@@ -141,6 +172,22 @@ test('没开就拒，且一个 adb 进程都不会起', async () =>
     assert.equal(r.ok, false)
     assert.match(r.note, /device\.enabled/, '回执说清差在哪')
   }))
+
+test('平台闸在最前面：住在电脑上连 status 都拒，与 enabled 无关', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'fish-device-pf-'))
+  try {
+    await updateConfig({ device: { ...CFG, enabled: true } }, root)
+    const regs = new Map()
+    registerDevice({ tools: { register: (t) => regs.set(t.name, t) } }, { root, onPhone: () => false })
+    const r = await regs.get('her_screen').execute({ action: 'status' }, { session: {} })
+    assert.equal(r.ok, false)
+    assert.match(r.note, /住在电脑上/, '说清现在的处境')
+    assert.match(r.note, /住在手机上/, '回执说清什么时候才通（fork.13）')
+    assert.doesNotMatch(r.note, /adb 那边报了/, '一个 adb 进程都没起')
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
 
 test('动作名不存在：老实说没有', async () =>
   withDevice(CFG, async ({ tool }) => {

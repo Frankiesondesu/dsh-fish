@@ -25,6 +25,7 @@ import {
   registerTurns,
   declareSource,
   clearDeclaredSources,
+  testAnswerCredit,
   TURN_TEXT_MAX,
 } from '../lib/turns.js'
 import { homeStatus } from '../lib/home.js'
@@ -34,6 +35,7 @@ import { saveChannel } from '../lib/channels.js'
 import { setWakeSection, getWakeSection, clearWakeSection } from '../lib/identity.js'
 import { armHandoff, handoffArmed, markHandoffShown, resetHandoff } from '../lib/handoff.js'
 import { deriveSelf } from '../lib/derive.js'
+import { markBridgeSession } from '../lib/claim.js'
 
 const HER_SESSION = 's-her'
 
@@ -203,6 +205,13 @@ test('来源判据：真人 / 插件 / 上下文 / 外渠道 分得清', () => {
   assert.equal(classifyMessage({ source: { kind: 'system-prompt' } }), 'context')
   assert.equal(classifyMessage({ source: { kind: 'tool' } }), 'context')
   assert.equal(classifyMessage({ source: { kind: 'plugin:whatever' } }), 'context')
+  // 2026-11-26（issue #180）：桥显式声明 bridge:true 的就是他的话，不必再靠 kind 猜。
+  // 这条是「认领」与「记账」共用的契约：桥自己说这是转进来的，就算他来过。
+  assert.equal(classifyMessage({ source: { kind: 'plugin:dsh-onebot', bridge: true } }), 'human')
+  assert.equal(classifyMessage({ source: { kind: 'qq', bridge: true } }), 'human')
+  // 但机器 kind 不从这道门回来：retry 与空 kind 都不算（同认领侧）。
+  assert.equal(classifyMessage({ source: { kind: 'retry', bridge: true } }), 'context')
+  assert.equal(classifyMessage({ source: { kind: '', bridge: true } }), 'context')
 
   // 2026-11-03（多间房）：群聊里的字不是"他来找过你"。
   // 桥注入时把场次写在 source.scene 上，判据在 kind 之后立刻认它——
@@ -240,6 +249,18 @@ test('来源判据：桥先登记过的那一轮，按登记走（issue #96）',
     declareSource({ rpcId: 'bridge-p1', scene: 'private' })
     assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'bridge-p1' } }), 'human')
     // 桥自己发起的轮次（定时提醒、转发）：不是人说的话
+    // 2026-11-26（外部报告 m06323）：桥报了「谁说的」，却没报 scene。
+    // 现场是「群聊记下来全是{T}说的」——只带 speakerName 的群消息落到 human，
+    // 经 hearTurn 记成 heard（他说过的话）。报了别人、又不是 owner:true，就是别人在说话。
+    declareSource({ rpcId: 'bridge-s1', speakerId: 'qq:7', speakerName: '张三' })
+    assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'bridge-s1' } }), 'group')
+    // 桥要是给他自己的消息也报 speaker，必须同时报 owner:true，否则会被当成别人。
+    declareSource({ rpcId: 'bridge-s2', speakerId: 'qq:7', speakerName: '张三', owner: true })
+    assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'bridge-s2' } }), 'human')
+    // 什么都没报：还按他本人算，行为和以前一字不差。
+    declareSource({ rpcId: 'bridge-s3' })
+    assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'bridge-s3' } }), 'human')
+
     declareSource({ rpcId: 'bridge-t1', machine: true })
     assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'bridge-t1' } }), 'plugin')
     // 没登记的桥保持 0.9.5 的判法：带 rpcId 就是有人代他递话
@@ -293,6 +314,12 @@ test('来源判据：宿主拼的上下文和通知都不算人（2026-11-05）'
     { kind: 'repeat-tool-reminder', form: 'notice' },
     { kind: 'tool-goal', form: 'notice' },
     { kind: 'webhook', form: 'notice' },
+    // 2026-11-21（用户 m00612）：dsh-mnemon 的 runtime memory 注入漏网。
+    // kind 固定，form 是 memory-snapshot；两个都要挡住。
+    { kind: 'dsh-mnemon' },
+    { kind: 'dsh-mnemon', form: 'memory-snapshot' },
+    { kind: 'future-m', form: 'memory-snapshot' },
+    { kind: 'future-t', form: 'time-context' },
     // 宿主以后加的新上下文：kind 没见过，但 form 认得
     { kind: 'future-a', form: 'snapshot' },
     { kind: 'future-b', form: 'notice' },
@@ -434,6 +461,52 @@ test('桥接消息带 rpcId 就算他来过，渠道提示不进记忆（2026-11
   }
 })
 
+test('桥用 plugin: 前缀 followup 的话：只认「认领它的那个 kind」（issue #180）', async () => {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, { memory: { hearEvery: 1 } })
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      const bridgeMsg = (text, id) => ({
+        type: 'user/message',
+        data: { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'plugin:dsh-onebot' } },
+      })
+      // 没认领过：同一条来信只是 context，不算他来过（别的插件也这么投）。
+      ctx.emit('session/event', session(), bridgeMsg('还没认领的一句', 'm-180-a'))
+      await settled()
+      assert.equal((await homeStatus(root)).turns, 0)
+      assert.equal((await readEvents(root)).events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:')).length, 0)
+
+      // 认领之后，认领它的那个 kind 才算他的话：涨轮、写 seen、进 heard。
+      markBridgeSession(HER_SESSION, 'plugin:dsh-onebot')
+      ctx.emit('session/event', session(), bridgeMsg('今天下班路上看见一家新开的面馆，晚上想去试试', 'm-180-b'))
+      await settled()
+      ctx.emit('session/event', session(), herMsg([{ type: 'text', text: '面条吧。' }]))
+      ctx.emit('session/event', session(), TURN_END)
+      await waitFor(async () => (await homeStatus(root)).turns === 1)
+      await settled()
+      const after = await readEvents(root)
+      assert.equal(after.events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:')).length, 1, '他来过一次')
+      assert.equal(after.events.filter((e) => e.type === 'heard').length, 1, '原话进 heard')
+
+      // 同一条会话里别的插件投的消息仍不算人：只放行认领它的那个 kind。
+      ctx.emit('session/event', session(), {
+        type: 'user/message',
+        data: { id: 'm-180-c', role: 'user', content: [{ type: 'text', text: '别的插件的一句话' }], source: { kind: 'plugin:hindsight' } },
+      })
+      await settled()
+      assert.equal((await homeStatus(root)).turns, 1, '别的 plugin kind 不涨轮')
+      const last = await readEvents(root)
+      assert.equal(last.events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:')).length, 1, '也不写 seen')
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
 test('不带时区的 user 轮和叫醒轮不结账：她说的话不写成聊天行（2026-11-05）', async () => {
   const root = await tmpRoot()
   try {
@@ -518,6 +591,64 @@ test('她说出口的话：只收 text 块，reasoning 不算她说的话', () =
   assert.equal(assistantText({ message: { content: '字符串兜底' } }), '字符串兜底')
   assert.equal(assistantText({}), '')
   assert.equal(assistantText(null), '')
+})
+
+test('她说出口的话：末尾那对「告别 + 应答」不算她说的（记录层清掉，打日志）', () => {
+  const body = '这次没有一个人扛得住，只能全部一起重来。'
+  const logs = []
+  const said = assistantText(
+    {
+      message: {
+        content: [
+          {
+            type: 'text',
+            text: `${body}\n\n明天再和你玩吧，我得出门了\n\n好，那你先忙。回来再接着聊。`,
+          },
+        ],
+      },
+    },
+    { log: (...args) => logs.push(args.join(' ')) },
+  )
+  assert.equal(said, body)
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /两个人的告别对白/)
+
+  // 正常的两段收尾照旧一个字不动
+  const normal = `${body}\n\n好了，你该走了。`
+  assert.equal(
+    assistantText({ message: { content: [{ type: 'text', text: normal }] } }, { log: () => {} }),
+    normal,
+  )
+})
+
+test('她自己接下去写「下一轮的时间头 + 整份提示词」，只留前面那句真话（记录层切掉，打日志）', () => {
+  const say = '不是我懂。评论区最上面两条就在那儿。'
+  const logs = []
+  const raw = [
+    say,
+    '',
+    'Time sampled while preparing turn 51, step 1: 2026-11-21T23:29:09+08:00[Asia/Shanghai]',
+    'Browser time zone for this call: unavailable. Ask the user to clarify.',
+    'Elapsed since the preceding model-visible message: 25m 20s.',
+    '',
+    '## 你是谁',
+    '你是一个……',
+    '## 现在',
+  ].join('\n')
+  const said = assistantText(
+    { message: { content: [{ type: 'text', text: raw }] } },
+    { log: (...args) => logs.push(args.join(' ')) },
+  )
+  assert.equal(said, say)
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /带回了宿主的时间头/)
+
+  // 正常提到这几个词（不是行首结构）不许切
+  const quoted = `${say}\n宿主注入的那行叫 Time sampled while preparing turn，我照着写就行。`
+  assert.equal(
+    assistantText({ message: { content: [{ type: 'text', text: quoted }] } }, { log: () => {} }),
+    quoted,
+  )
 })
 
 test('她屋里真人说一句 → turn/end 结账：turns +1、原话进 talkmem', async () => {
@@ -1447,10 +1578,12 @@ test('换会话之后人还在旧的那条里说话 → 屋子认回它，轮数
       })
       assert.equal(h.sessionId, HER_SESSION, '屋子该认回他实际在说话的那条')
       assert.equal(h.turns, 1, '轮数接着数，不该停')
-      // 认回来之后这条会话不再是"换下来的"，carry 也不该再粘一遍
+      // 认回来之后这条会话不再是"换下来的"，但 carry 留着——他随后可能才搬进
+      // rotatedTo 那间，那时还要把交接页摆一次（2026-11-22，issue #171）。
       const raw = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
       assert.equal(raw.rotatedFrom, undefined)
-      assert.equal(raw.carry, undefined)
+      assert.deepEqual(raw.carry, [{ me: '上次说到这', her: '嗯' }], 'carry 留着给新房')
+      assert.equal(handoffArmed(HER_SESSION), false, '旧窗口不摆交接页')
     } finally {
       off()
     }
@@ -1662,7 +1795,8 @@ test('轮换后他先回旧窗口、随后搬进新会话 → 屋子跟到新会
       let raw = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
       assert.equal(raw.rotatedFrom, undefined, '认回旧窗口后不再记着它')
       assert.equal(raw.rotatedTo, 's-new-1', 'rotatedTo 要留着——他可能还会搬过去')
-      assert.equal(raw.carry, undefined)
+      assert.equal(raw.carry, '## 上次我们说到这\n- 旧话', 'carry 留着给新房（issue #171）')
+      assert.equal(handoffArmed(HER_SESSION), false, '旧窗口不摆交接页')
 
       // 第二步：他换到轮换建出来的新房间里说话（真机上这段聊了一整夜）
       ctx.emit('session/event', session('s-new-1'), humanMsg('我换到新房间了'))
@@ -1679,6 +1813,63 @@ test('轮换后他先回旧窗口、随后搬进新会话 → 屋子跟到新会
       off()
     }
   } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 2026-11-22（issue #171）：上一条守的是「家跟过去」；这一条守交接页——
+// 他先回旧房说话时 carry 不能被认回时丢掉，等真搬进 rotatedTo 那间，
+// 第一轮要把「上次说到这」摆一次，看到之后才撤。
+test('先回旧房、隔一阵再进新房 → 交接页补摆一次（issue #171）', async () => {
+  resetHandoff()
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, { chat: { rotateAfter: 40 } })
+    await writeAtomic(
+      join(paths(root).root, 'home.json'),
+      JSON.stringify(
+        {
+          wsId: 'ws-1',
+          sessionId: 's-new-1',
+          createdAt: new Date(Date.now() - 60_000).toISOString(),
+          turns: 0,
+          rotatedFrom: HER_SESSION,
+          rotatedTo: 's-new-1',
+          rotatedAt: new Date(Date.now() - 60_000).toISOString(),
+          carry: '## 上次我们说到这\n- 还没说完的话',
+        },
+        null,
+        2,
+      ),
+    )
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      // 第一步：换房后他先回旧窗口说了一句——认回旧会话，页不在这里摆。
+      ctx.emit('session/event', session(HER_SESSION), humanMsg('我先在旧的这里说一句'))
+      ctx.emit('session/event', session(HER_SESSION), TURN_END)
+      await waitFor(async () => {
+        const st = await homeStatus(root)
+        return st.sessionId === HER_SESSION && st.turns > 0 ? st : null
+      })
+      await settled()
+      assert.equal(handoffArmed(HER_SESSION), false, '旧窗口不摆交接页')
+
+      // 第二步：隔了一阵他才搬进新房——第一轮把交接页摆出来，看到之后撤。
+      ctx.emit('session/event', session('s-new-1'), humanMsg('我搬过来了'))
+      await waitFor(async () => handoffArmed('s-new-1'))
+      markHandoffShown('s-new-1')
+      ctx.emit('session/event', session('s-new-1'), TURN_END)
+      const gone = await waitFor(async () => {
+        const raw = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
+        return raw.sessionId === 's-new-1' && !('carry' in raw) ? raw : null
+      })
+      assert.equal(gone.carry, undefined, '补摆过一次之后才撤')
+    } finally {
+      off()
+    }
+  } finally {
+    resetHandoff()
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   }
 })
@@ -1777,6 +1968,41 @@ test('交接页没进她的上下文：这一轮结完不许清 carry，下一�
     }
   } finally {
     resetHandoff()
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 2026-11-22（issue #171）：换房之后他还在旧房间里说话，家被认回旧窗口、carry 也被清掉，
+// 从此每一轮 handoffArmed 都是 false —— 旧写法照样记「没进上下文」，真机一晚上刷了 79 条。
+test('没摆过交接页的普通一轮：不记「没进上下文」', async () => {
+  const root = await tmpRoot({
+    turns: 5,
+    rotatedTo: 's-new-1',
+    rotatedAt: new Date(Date.now() - 60_000).toISOString(),
+  })
+  try {
+    await writeCfg(root, { chat: { rotateAfter: 40 } })
+    const logs = []
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: (m) => logs.push(String(m)) })
+    try {
+      ctx.emit('session/event', session(HER_SESSION), humanMsg('还在旧房间里说一句'))
+      ctx.emit('session/event', session(HER_SESSION), TURN_END)
+      const st = await waitFor(async () => {
+        const s = await homeStatus(root)
+        return s.turns > 5 ? s : null
+      })
+      assert.equal(st.turns, 6, '轮次照常结')
+      await settled()
+      assert.equal(
+        logs.filter((m) => m.includes('交接页没进这一轮的上下文')).length,
+        0,
+        '这一轮根本没摆过交接页，不该报「没进上下文」',
+      )
+    } finally {
+      off()
+    }
+  } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   }
 })
@@ -2382,3 +2608,24 @@ test('他一开口撤掉叫醒处境时留一行（下一次同类报告能对�
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   }
 })
+
+test('检验卡的回话算不算一次检验：编号和材料都要（2026-11-21，用户 m03644）', () => {
+  const id = 'b1k2m3n4p5q6r7s8t9u0v1w2'
+  // 带了编号、也引了这一轮的材料，且她说改了 → 记一次 changed
+  assert.deepEqual(testAnswerCredit(`「${id}」这条我改了口：视频里那句「先看结果」让我把顺序反过来。`, id), {
+    ok: true,
+    verdict: 'changed',
+  })
+  // 带编号、对了材料，结论是「还站得住」→ 也算一次（卡本来就允许没有结论）
+  assert.deepEqual(testAnswerCredit(`${id} 对过了，11 月 18 号那条评论确实是我回过的。`, id), {
+    ok: true,
+    verdict: 'held',
+  })
+  // 只带编号、没说任何材料 → 不记
+  assert.equal(testAnswerCredit(`${id} 我还是这么想。`, id).ok, false)
+  // 她自己说还没碰上 → 不记（卡里特意留的口子）
+  assert.equal(testAnswerCredit(`${id} 今天没碰上什么新东西。`, id).ok, false)
+  // 引了材料但没带编号 → 不记（没法知道她说的是哪条）
+  assert.equal(testAnswerCredit('视频里那句「先看结果」让我改口了。', id).ok, false)
+})
+

@@ -29,7 +29,7 @@
 
 import { FISH_TOOLS, SCHEDULE_TOOLS } from './restrict.js'
 import { liveFishTools, registeredToolNames } from './toolreg.js'
-import { stripToolMarkup } from './markup.js'
+import { stripToolMarkup, stripToolShell } from './markup.js'
 import {
   hasTranscriptTail,
   partialMarkTail,
@@ -42,6 +42,13 @@ const DSML_LOWER = '｜｜dsml｜｜'
 
 /** 半个标记最多能有多长；超过就当成正常正文，不再压着不发。 */
 const HOLD_LIMIT = 80
+
+/**
+ * 参数壳那几个词（issue #166）。流式里 `<parameter name="te` 还没到 `>` 时，
+ * 它既不是 DSML、也不是任何工具名，不压住就会直接在界面上逐字显示。
+ * 压住只是「晚一点再放」，到 `>` 就放行，不会删正文。
+ */
+const SHELL_WORDS = ['parameter', 'invoke', 'calls']
 
 /**
  * 此刻该防哪几个工具名。
@@ -102,6 +109,8 @@ export function hasLeakedToolSyntax(text) {
   const raw = String(text ?? '')
   if (!raw) return false
   if (raw.includes('｜｜')) return true
+  // 漏进来的参数壳（issue #166）：任意位置认出参数段剥完不一样就是脏的。
+  if (stripToolShell(raw) !== raw) return true
   const { paired, open, close } = patternsFor(scrubbedToolNames())
   // 带 g 的正则会记 lastIndex，连着 test 两次就判错——每次都从头比。
   for (const re of [paired, open, close]) {
@@ -123,6 +132,9 @@ export function stripLeakedToolSyntax(text, { trim = true } = {}) {
   if (!t) return t
 
   const before = t
+  // 先剥参数段（issue #166 / 2026-11-22 跟进）：`<parameter name="text">…</parameter></invoke>`
+  // 不管是包住整段、在末尾还是在中间，剥完里面的字就是她真说的话，后面照常过一遍老清洗。
+  t = stripToolShell(t)
   if (t.includes('｜｜')) t = stripToolMarkup(t)
   const { ownLine, paired, open, close, names } = patternsFor(scrubbedToolNames())
   t = t.replace(ownLine, '$1').replace(paired, '').replace(open, '').replace(close, '')
@@ -159,6 +171,9 @@ function looksPartialMarker(tail) {
   if (!body) return true // 只有一个 '<'，先压着看下一块
   if (DSML_LOWER.startsWith(body)) return true
   if (body.startsWith(DSML_LOWER)) return true
+  for (const w of SHELL_WORDS) {
+    if (w.startsWith(body) || body.startsWith(w)) return true
+  }
   for (const name of scrubbedToolNames()) {
     const n = name.toLowerCase()
     if (n.startsWith(body) || body.startsWith(n)) return true
@@ -266,12 +281,17 @@ function washBlock(block, { log } = {}) {
   // 两道：先工具标记（2026-11-10），再她自己续写的对话记录（W49，2026-11-11）。
   // 只挂在 block-end 上做后一道——增量里标记可能被切在 chunk 之间，
   // 逐块切会把「user」拆成「us」+「er」两半各放出去；block-end 拿的是整段。
-  let clean = stripLeakedToolSyntax(block.text)
-  if (hasTranscriptTail(clean)) clean = stripTranscriptTail(clean)
-  if (clean === block.text) return block
-  const lost = block.text.length - clean.length
+  const before = block.text
+  const tooled = stripLeakedToolSyntax(before)
+  const clean = hasTranscriptTail(tooled) ? stripTranscriptTail(tooled) : tooled
+  if (clean === before) return block
+  // 两道的账分开记：日志里写清是工具标记还是她自己续写的对话记录，
+  // 否则事后只看这一行分不出是哪一道动的手（2026-11-26 假 user 行那份报告）。
+  const parts = []
+  if (tooled !== before) parts.push(`工具标记 ${before.length - tooled.length} 字`)
+  if (clean !== tooled) parts.push(`续写的对话记录 ${tooled.length - clean.length} 字`)
   try {
-    log?.(`[dsh-fish] 正文里漏出的工具标记已清掉 ${lost} 字`)
+    log?.(`[dsh-fish] 正文里漏出的${parts.join('、')}已清掉`)
   } catch { /* 日志失败不影响放行 */ }
   return { ...block, text: clean }
 }

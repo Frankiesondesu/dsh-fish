@@ -48,3 +48,25 @@ test('守卫：桥里插不进去要退回排队，在飞计数要成对', async
   assert.match(src, /void flush\(p\)/, '失败必须退回原队列，不能把消息吞掉')
   assert.match(src, /shouldSteer\(sayInFlight, p\)/, '到点要重新判一次')
 })
+
+/**
+ * 2026-11-25：插话超时 + 退回排队 = 同一条消息投两遍（现场 6/6）。
+ * 修法是「同一个 msgId 走两条路」+「超时放宽」。这两条都必须钉住，
+ * 少一条都会悄悄退回旧行为。
+ */
+test('守卫：插话与排队带同一个 msgId，插件据此去重', async () => {
+  const src = await readFile(new URL('../bridge.mjs', import.meta.url), 'utf8')
+  assert.match(src, /msgId: randomUUID\(\)/, '建批时生成一次，后续两条路共用')
+  assert.match(src, /fishSteer\(QQ_NOTE \+ text, p\.msgId\)/, '插话要带 id')
+  assert.match(src, /fishSay\(qqNote \+ fwdNote \+ fileNote \+ voiceNote \+ text, '', p\.msgId\)/, '排队要带同一个 id')
+  assert.match(src, /r\?\.duplicate/, '插件回 duplicate 时不能再当成功投递记账')
+  assert.match(src, /这条她已经在那一轮收到了/, '重复被挡下要留一行日志')
+})
+
+test('守卫：插话超时不能是 10 秒（宿主忙时只是慢，不是没收到）', async () => {
+  const src = await readFile(new URL('../bridge.mjs', import.meta.url), 'utf8')
+  const m = src.match(/steerTimeoutMs:\s*(\d+)/)
+  assert.ok(m, '要有 steerTimeoutMs 这个旋钮')
+  assert.ok(Number(m[1]) >= 60_000, `插话超时 ${m[1]}ms 太短，会把「慢」判成「没送到」`)
+  assert.match(src, /Number\(cfg\.steerTimeoutMs\) \|\| 120_000/, 'fishSteer 要用这个旋钮')
+})

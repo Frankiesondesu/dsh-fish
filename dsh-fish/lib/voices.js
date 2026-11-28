@@ -77,6 +77,20 @@ export function negationParity(text) {
 }
 
 /**
+ * 这条评论是谁写的（1.0.8，认识人 S1，2026-11-22）。
+ *
+ * 抓取层本来就有 `mid` 与 `user`（见 lib/bili.js 的评论映射），摊平时被丢了——
+ * 于是「昨天评论区那句话」永远没有主人。这里只做搬运，不改任何读法。
+ * 没有 mid 就留空 id：上层据此说「名字可能对应好几个人」，不假装知道。
+ */
+function whoOf(c) {
+  const mid = Number(c?.mid) || 0
+  const name = String(c?.user ?? '').trim()
+  if (!mid && !name) return null
+  return { id: mid ? `bili:${mid}` : '', name }
+}
+
+/**
  * 从一轮浏览的素材包里把所有评论摊平。
  *
  * packs 的形状来自 browse.absorb：{ video: { bvid, … }, comments: [{ text, like }] }。
@@ -90,7 +104,13 @@ export function commentsFrom(packs = []) {
       const text = String(c?.text ?? '').trim()
       const key = normVoice(text)
       if (key.length < 6 || text.length > VOICE_MAX) continue
-      out.push({ text: text.replace(/\s+/g, ' ').slice(0, VOICE_MAX), like: Number(c?.like ?? 0) || 0, bvid })
+      const who = whoOf(c)
+      out.push({
+        text: text.replace(/\s+/g, ' ').slice(0, VOICE_MAX),
+        like: Number(c?.like ?? 0) || 0,
+        bvid,
+        ...(who ? { who } : {}),
+      })
     }
   }
   return out
@@ -152,6 +172,9 @@ export function recentVoiceKeys(events = [], { now = Date.now(), ttlDays = VOICE
   const out = new Set()
   for (const e of events) {
     if (e?.type !== 'voice') continue
+    // 群聊里别人说的那句（认识人 S2-b，2026-11-23）也写成 voice，但它不是 B 站评论：
+    // 混进来会让「同一句 30 天内不再记」把群里的话当成评论去重，评论反而被挤掉。
+    if (e?.scene === 'group') continue
     const t = Date.parse(e.ts ?? '')
     if (Number.isFinite(t) && now - t > ttlDays * DAY_MS) continue
     out.add(voiceKey(e.text))
@@ -177,6 +200,8 @@ export async function recordVoice({ packs = [], events = [], model = {}, root, c
         type: 'voice',
         text: v.text.slice(0, VOICE_MAX),
         refs: v.bvid ? [v.bvid] : [],
+        // 谁说的（1.0.8，认识人 S1）：评论区那句话属于谁。抓不到就整段不落。
+        ...(v.who ? { who: v.who } : {}),
         // 谁让她看的（issue #16 第二半）：没有会话就不落这个字段。
         ...(String(sessionId ?? '').trim() ? { sessionId: String(sessionId).trim() } : {}),
       },

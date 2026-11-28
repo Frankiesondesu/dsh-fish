@@ -57,18 +57,18 @@ export const SETTINGS = [
 
   { group: '她主动说话', key: 'proactive.enabled', label: '开着', kind: 'bool', hint: '关掉她就只在被叫醒时才能开口' },
   { group: '她主动说话', key: 'proactive.maxPerDay', label: '一天最多开几次空手回合', kind: 'num', min: 0, max: 12, step: 1, hint: '只管「自己攒劲儿开一轮」的次数；her_say 发消息不受这个数管（2026-11-07 起没有闸）' },
-  { group: '她主动说话', key: 'proactive.minIdleHours', label: '多久没人说话才够格', kind: 'num', min: 1, max: 24, step: 0.5, hint: '小时。上游 issue #69 把下限钉在 1：写 0 等于「永远够格」，会把安静判定整个关掉' },
-  { group: '她主动说话', key: 'proactive.cooldownHours', label: '两次之间至少隔多久', kind: 'num', min: 0, max: 48, step: 0.5, hint: '小时' },
+  { group: '她主动说话', key: 'proactive.quietMinutes', label: '多久没人说话才够格', kind: 'num', min: 10, max: 1440, step: 5, hint: '分钟（1.0.8 起，老配置的小时数会自动换算过来）。10 分钟–24 小时；她真开口之后从这里重新计时' },
   { group: '她主动说话', key: 'proactive.rollsPerHour', label: '每小时最多查几次', kind: 'num', min: 1, max: 12, step: 1, hint: '只决定多叫她几次，说不说仍由她（0.9.6 起不掷骰：开口由攒劲儿决定，概率三键已退役）' },
   { group: '她主动说话', key: 'proactive.sendTools', label: '靠哪些工具算开口', kind: 'list', hint: '0.9.1（PR #44）。2026-11-07 统一后正文永远不会发到 QQ，只有 her_say 会发；这个名单决定调成功哪些工具才算「她开了口」。逗号分隔，留空 = 只认 her_say' },
   { group: '她主动说话', key: 'proactive.foldSilent', label: '没开口就把这轮折掉', kind: 'bool', hint: '0.9.1：静默回合在模型看到的历史里折成一行，人类对话记录不动' },
-  { group: '她主动说话', key: 'proactive.idleCountsSeen', label: '「他来过」打断安静', kind: 'bool', hint: '0.9.1：seen: 也计入空闲判定' },
+  { group: '她主动说话', key: 'proactive.idleCountsSeen', label: '「他来过」打断安静', kind: 'bool', hint: '1.0.8 起默认开：他发一个「嗯」也把安静钟按下去，不是 30 分钟后照常开口' },
   { group: '她主动说话', key: 'proactive.allowDoing', label: '动手回合', kind: 'bool', hint: '1.0.2（用户 m01237）：空手回合里多一个「自己动手做一件」的出口，做出来的东西用 her_make 留在家里。默认关；不新增定时器、不占开口额度' },
   { group: '她主动说话', key: 'proactive.interestGate', label: '兴趣门', kind: 'bool', hint: '1.0.4（用户 m04366）：同一件事反复出现、七天没因它起过，劲儿到 0.9 时可以为它单独起一轮；一天最多一次（consumePerDay）。默认关' },
-  { group: '她主动说话', key: 'proactive.consumePerDay', label: '兴趣门一天最多起几次', kind: 'num', min: 0, max: 12, step: 1 },
+  { group: '她主动说话', key: 'proactive.consumePerDay', label: '兴趣门一天最多起几次', kind: 'num', min: 0, max: 20, step: 1, hint: '1.1.2 起上限放宽到 20（上游 LIMITS 同步）' },
+  { group: '她主动说话', key: 'proactive.consumePerWeek', label: '兴趣门一周最多起几次', kind: 'num', min: 0, max: 100, step: 1, hint: '1.1.x 新增：同一件事一周内的第二道闸' },
   { group: '她主动说话', key: 'proactive.itemCooldownDays', label: '同一件事的兴趣冷却', kind: 'num', min: 0, max: 60, step: 1, hint: '天；起过一轮之后，几天内不为同一件再起' },
-  { group: '她主动说话', key: 'proactive.bingeLimit', label: '连续几天后歇一歇', kind: 'num', min: 0, max: 60, step: 1, hint: '同一件事连续起了这么多轮，就进入休息期（防钻牛角尖）' },
-  { group: '她主动说话', key: 'proactive.bingeRestDays', label: '休息几天', kind: 'num', min: 0, max: 60, step: 1, hint: '天' },
+  // （1.1.2 合并注：上游删掉了 bingeLimit/bingeRestDays 两个旋钮——防钻牛角尖的
+  //  机制退役，consumePerDay/consumePerWeek 两道闸接替。查看器跟着删。）
 
   { group: '她自己的三件事', key: 'drive.enabled', label: '主动性（攒劲儿）', kind: 'bool', hint: '0.9.0 起：关掉她不会自己攒劲儿开一轮，日程唤醒与手动叫醒照样能用' },
   { group: '她自己的三件事', key: 'interest.enabled', label: '兴趣（摆到桌上的那几行）', kind: 'bool' },
@@ -96,6 +96,11 @@ export const SETTINGS = [
   { group: '日记', key: 'diary.enabled', label: '她每天写日记', kind: 'bool' },
   { group: '日记', key: 'diary.visible', label: '日记给你看', kind: 'bool', hint: '默认关——这是她的本子' },
   { group: '日记', key: 'diary.keepDays', label: '保留多少天', kind: 'num', min: 0, max: 3650, step: 1, hint: '0 = 永久' },
+
+  // 认识人（上游 1.0.9–1.1.0）：两颗开关默认都关，只有接了群聊桥的才有数据。
+  // 量闸（每天几条/每条几字/同人一天一条）上游客户端不画、是代码层配额，进 INTERNAL。
+  { group: '认识人', key: 'people.others.enabled', label: '记下她在群里说的话', kind: 'bool', hint: '1.0.9（认识人 S2-a）：她在群聊或别人私聊里说出口的话留一句在本机（默认每天最多 8 条、每条 300 字、同一个人一天一条）。这只算「我跟这个人说过话」的凭据，不变成她的判断。关掉就不再记新的，已经记下的不删；没接群聊桥时开着也没有东西可记。这个开关同时管「认识的人」档案——关掉，她的世界里就只有你一个' },
+  { group: '认识人', key: 'people.others.rememberOthers', label: '记下群里别人说的话', kind: 'bool', danger: true, hint: '1.0.9（认识人 S2-b）：群里别人说的那一句留在本机记忆里（默认每天最多 5 条、每条 160 字、同一个人一天一条；不知道是谁说的不记）。注意这件事撤不回来——记录只能往后写、删不掉，开之前想清楚。关掉就不再记新的，已经记下的不删' },
 
   { group: '回忆与遗忘', key: 'recall.oldDays', label: '多久以前的事开始忘', kind: 'num', min: 0, max: 365, step: 1, hint: '天；0 = 不设门槛' },
   { group: '回忆与遗忘', key: 'recall.minCue', label: '要多具体的线索才想得起来', kind: 'num', min: 0, max: 1, step: 0.05, hint: '0 = 什么都翻得到，调大忘得更狠' },
@@ -212,8 +217,8 @@ export function setPath(obj, path, val) {
 export const UNIT = {
   'growthDays': '天', 'wakesPerDay': '次', 'daily.events': '条', 'daily.questions': '条',
   'diary.keepDays': '天', 'recall.oldDays': '天', 'absenceAfterDays': '天',
-  'proactive.maxPerDay': '次', 'proactive.minIdleHours': '小时', 'proactive.cooldownHours': '小时',
-  'proactive.rollsPerHour': '次', 'proactive.consumePerDay': '次', 'proactive.itemCooldownDays': '天',
+  'proactive.maxPerDay': '次', 'proactive.quietMinutes': '分钟',
+  'proactive.rollsPerHour': '次', 'proactive.consumePerDay': '次', 'proactive.consumePerWeek': '次', 'proactive.itemCooldownDays': '天',
   'proactive.bingeLimit': '轮', 'proactive.bingeRestDays': '天',
   'daily.quietMin': '分钟',
   'backup.everyDays': '天', 'backup.keep': '份',
@@ -245,7 +250,7 @@ export const UNIT = {
 export const CATEGORY_GROUPS = [
   ['她与成长', ['成长节奏', '每日配额', '她自己的三件事', '她的声音', '冷落', '旧话回引', '规则与申请']],
   ['B 站与上网', ['刷站', '避雷', 'B 站总闸', '请求节奏', '看画面', '评论区', '有人 @ 她']],
-  ['记忆与自述', ['回忆与遗忘', '记忆与上下文', '日记']],
+  ['记忆与自述', ['回忆与遗忘', '记忆与上下文', '认识人', '日记']],
   ['对话与日常', ['她主动说话', '对话', '房间', '外面', '询问', '出门', '桌面提醒']],
   ['工具与数据', ['工具面', '自动备份', '云端备份', '她的手', '桥接投递口']],
 ]

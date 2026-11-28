@@ -60,8 +60,9 @@ test('只转发不写字也是合法消息（不能只放行 files）', () => {
 test('fetch 回来的东西要真的进到这一轮的话里', () => {
   assert.match(src, /const fwdNote = await forwardNote\(forwards\)/,
     '算出来不拼进去等于没做')
-  assert.match(src, /fishSay\(qqNote \+ fwdNote \+ fileNote \+ voiceNote \+ text\)/,
-    '11-07 顺序：QQ 来源标注 → 转发 → 文件 → 语音 → 他说的话（图片已并入文件，不再单列）')
+  assert.match(src, /fishSay\(qqNote \+ fwdNote \+ fileNote \+ voiceNote \+ text, '', p\.msgId\)/,
+    '11-07 顺序：QQ 来源标注 → 转发 → 文件 → 语音 → 他说的话（图片已并入文件，不再单列）；'
+    + '2026-11-25 起第三个参数带 msgId，供插件去重（插话落地过就不再起这一轮）')
 })
 
 test('QQ 来源标注必须在（她自己决定发不发，得先知道这话从哪来）', async () => {

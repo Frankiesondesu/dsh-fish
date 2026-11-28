@@ -26,8 +26,13 @@ export { videoUrl }
  * 按日期倒序分组的历史。
  *
  * @param {Array} events 事件流
- * @param {{days?:number, limit?:number}} opts days=取最近几天（默认 14），limit=每天最多几条（默认 200）
- * @returns {Array<{date:string, items:Array<{bvid,title,up,duration,view,url,how:'watch'|'glance'}>}>}
+ * @param {{days?:number, limit?:number, q?:string}} opts days=取最近几天（默认 14），limit=每天最多几条（默认 200），
+ * q=搜索词（空格分开的每个词都要命中；空则不过滤，2026-11-24 用户 m02329）
+ * how 三档（2026-11-24，用户 m01923）：watch=抽帧看过画面、look=她自己点开读过、
+ * browse=自动逛翻到过。以前后两档合写成 'glance'，界面上只能标出「看过画面」一种，
+ * 剩下两种靠猜；拆开之后每一行都能说清她跟这条视频是什么关系。
+ *
+ * @returns {Array<{date:string, items:Array<{bvid,title,up,duration,view,url,how:'watch'|'look'|'browse'}>}>}
  */
 export function historyFromEvents(events, opts = {}) {
   const days = Math.max(1, Math.min(366, Number(opts.days) || 14))
@@ -92,7 +97,7 @@ export function historyFromEvents(events, opts = {}) {
       duration: firstCount(b.duration, i.duration),
       view: firstCount(b.view, i.view),
       url: videoUrl(got.bvid),
-      how: 'glance',
+      how: 'look',
     })
   }
 
@@ -114,15 +119,32 @@ export function historyFromEvents(events, opts = {}) {
         duration: Number(it?.duration) || 0,
         view: Number(it?.view) || 0,
         url: videoUrl(bvid),
-        how: 'glance',
+        how: 'browse',
       })
     }
   }
 
+  const hitWord = wordHit(opts.q)
   return [...groups.entries()]
     .sort((a, b) => (a[0] < b[0] ? 1 : -1))
     .slice(0, days)
-    .map(([date, items]) => ({ date, items: items.slice(0, limit) }))
+    .map(([date, items]) => ({ date, items: items.filter(hitWord).slice(0, limit) }))
+    .filter((g) => g.items.length > 0)
+}
+
+/**
+ * 搜索词（2026-11-24，用户 m02329）：空格分开的每个词都要命中，标题 / UP 名 / BV 号都算。
+ *
+ * 放在服务端而不是浏览器：365 天全量一次能给到约七万条，先发下去再筛是白烧带宽。
+ * 没有词时返回一个恒真的函数，调用方不必分支。
+ */
+function wordHit(q) {
+  const words = String(q ?? '').toLowerCase().split(/\s+/).filter(Boolean)
+  if (!words.length) return () => true
+  return (it) => {
+    const hay = `${it?.title ?? ''} ${it?.up ?? ''} ${it?.bvid ?? ''}`.toLowerCase()
+    return words.every((w) => hay.includes(w))
+  }
 }
 
 /**

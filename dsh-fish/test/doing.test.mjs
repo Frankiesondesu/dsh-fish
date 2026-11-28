@@ -37,9 +37,10 @@ test('doingConfig 默认关，数值夹紧', () => {
   const cfg = doingConfig({})
   assert.equal(cfg.enabled, false)
   assert.equal(cfg.consumePerDay, DOING_DEFAULTS.consumePerDay)
-  const tight = doingConfig({ proactive: { allowDoing: true, consumePerDay: 99, itemCooldownDays: -3 } })
+  const tight = doingConfig({ proactive: { allowDoing: true, consumePerDay: 99, consumePerWeek: 999, itemCooldownDays: -3 } })
   assert.equal(tight.enabled, true)
-  assert.equal(tight.consumePerDay, 6)
+  assert.equal(tight.consumePerDay, 20)
+  assert.equal(tight.consumePerWeek, 100)
   assert.equal(tight.itemCooldownDays, 0)
 })
 
@@ -51,6 +52,15 @@ test('classOf：自家写死，设置覆盖，外部默认 effect', () => {
   assert.equal(classOf('novel_read'), 'effect')
   assert.equal(classOf('novel_read', { proactive: { toolClasses: { novel_read: 'consume' } } }), 'consume')
   assert.equal(classOf('novel_read', { proactive: { toolClasses: { novel_read: '乱写' } } }), 'effect')
+})
+
+test('her_make 是产出、her_work 是只读：不占消耗额度（2026-11-23）', () => {
+  assert.equal(classOf('her_make'), 'produce')
+  assert.equal(classOf('her_work'), 'self')
+  const now = Date.now()
+  const spent = [0, 1].map((i) => did({ cls: 'consume', tool: 'bili_watch', key: `bili_watch:BV${i}`, ts: now - HOUR }))
+  const r = checkDoing({ name: 'her_make', args: { title: '盆花的空位' }, events: spent, now, config: { proactive: { consumePerDay: 1 } } })
+  assert.equal(r.ok, true)
 })
 
 test('itemKey：优先具体对象，路径里的冒号不截断', () => {
@@ -84,6 +94,7 @@ test('doingUsage：只数成功，消耗按当天算', () => {
   ]
   const u = doingUsage(events, now)
   assert.equal(u.consumeToday, 1)
+  assert.equal(u.consumeWeek, 2)
   assert.equal(u.byClass.consume, 2)
   assert.equal(u.byClass.produce, 1)
 })
@@ -106,17 +117,43 @@ test('同一件冷却三天', () => {
   assert.equal(other.ok, true)
 })
 
-test('连续三次同类，歇一周；过了一周又能做', () => {
+test('同件冷却只看消耗类：同名但归类不是消耗的记录不算（2026-11-23 审计）', () => {
+  const now = Date.now()
+  // 同一个工具以前被归成产出、现在归成消耗：旧记录不该给它留下同件冷却。
+  const events = [did({ cls: 'produce', tool: 'novel_read', key: 'novel_read:三体', ts: now - DAY })]
+  const cfg = { proactive: { allowDoing: true, consumePerDay: 1, consumePerWeek: 0, toolClasses: { novel_read: 'consume' } } }
+  const v = checkDoing({ name: 'novel_read', args: { title: '三体' }, events, now, config: cfg })
+  assert.equal(v.ok, true, '只有消耗类的旧记录才该算「这件事前几天做过」')
+})
+
+test('周上限：滚动七天够数就拦，0 表示不限', () => {
   const now = Date.now()
   const three = [
     did({ key: 'bili_look:A', ts: now - 2 * DAY }),
     did({ key: 'bili_look:B', ts: now - 2 * DAY + HOUR }),
     did({ key: 'bili_look:C', ts: now - 2 * DAY + 2 * HOUR }),
   ]
-  assert.equal(checkDoing({ name: 'bili_look', args: { bvid: 'D' }, events: three, now }).code, 'binge')
+  assert.equal(checkDoing({ name: 'bili_look', args: { bvid: 'D' }, events: three, now }).code, 'week')
+  assert.equal(
+    checkDoing({ name: 'bili_look', args: { bvid: 'D' }, events: three, now, config: { proactive: { consumePerWeek: 10 } } }).ok,
+    true,
+  )
+  assert.equal(
+    checkDoing({ name: 'bili_look', args: { bvid: 'D' }, events: three, now, config: { proactive: { consumePerWeek: 0 } } }).ok,
+    true,
+  )
 
   const old = three.map((e, i) => meta(e.text, now - 8 * DAY + i * HOUR))
   assert.equal(checkDoing({ name: 'bili_look', args: { bvid: 'D' }, events: old, now }).ok, true)
+})
+
+test('日上限调到 5 后，同一天可以做到第五件', () => {
+  const now = noonOfToday()
+  const four = ['A', 'B', 'C', 'D'].map((k, i) => did({ key: `bili_look:${k}`, ts: now - 4 * HOUR + i * HOUR }))
+  const cfg = { proactive: { consumePerDay: 5, consumePerWeek: 10, itemCooldownDays: 0 } }
+  assert.equal(checkDoing({ name: 'bili_look', args: { bvid: 'E' }, events: four, now, config: cfg }).ok, true)
+  const five = [...four, did({ key: 'bili_look:E', ts: now - HOUR })]
+  assert.equal(checkDoing({ name: 'bili_look', args: { bvid: 'F' }, events: five, now, config: cfg }).code, 'daily')
 })
 
 test('关掉消耗额度时一律不做', () => {

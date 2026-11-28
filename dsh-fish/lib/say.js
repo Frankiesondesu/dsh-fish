@@ -31,10 +31,15 @@ import { loadConfig, dateKey } from './settings.js'
 import { deriveSelfCached } from './derive.js'
 import { writeInboxFile, newHerEventsSince } from './inbox.js'
 import { assistantText } from './turns.js'
-import { bumpTurns, rotationHold, rotateTalkSession, talkSessionId, homeStatus } from './home.js'
+import {
+  bumpTurns, rotationHold, rotateTalkSession, talkSessionId, homeStatus,
+  armHandoffFor, clearHandoffCarry,
+} from './home.js'
+import { handoffArmed, handoffShown, disarmHandoff } from './handoff.js'
 import { shouldRotate, sessionSurfaceBytes } from './rotate.js'
+import { asHerSession, rememberHerSession } from './restrict.js'
 import { addExchange } from './talkmem.js'
-import { hearTurn, rememberGroupWord } from './hear.js'
+import { hearTurn, rememberGroupMemberWord, rememberGroupWord } from './hear.js'
 import { logExchange } from './talklog.js'
 import { slashed } from './posix.js'
 import { refreshSelfDoc } from './selfdoc.js'
@@ -217,7 +222,7 @@ async function recordReaction({ events = [], model, body, root, owner = false })
  *
  * @param {object} ctx 宿主 ctx（需要 sessionController）
  * @param {string} text 你说的话
- * @param {object} deps { root, log, waitMs, imagePath, sessionId, wsId, channel, scene, speaker }
+ * @param {object} deps { root, log, waitMs, imagePath, sessionId, wsId, channel, scene, speaker, speakerId }
  * @returns {Promise<{ok, note, said: Array, herReply: string, waitedMs}>}
  *
  * 2026-11-03（一条鱼多间房）：deps 多了三个可选字段，**不传时行为与以前一字不差**。
@@ -262,6 +267,9 @@ export async function sayToHer(ctx, text, deps = {}) {
   const roomPref = String(deps.room ?? '').trim().toLowerCase()
   const displayName = String(deps.title ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 40)
   const speaker = foreign ? String(deps.speaker ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 40) : ''
+  // 1.1.0：桥能给就别只给名字。名字会重（群里两个「张三」）、会改（「老王」变「王哥」），
+  // 而 id 不会——没有 id 时人只能按名字合，同名就并成一个人。可选，缺了走老路。
+  const speakerId = foreign ? String(deps.speakerId ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120) : ''
 
   // 群聊来的话要先过一遍外来文本清洗（guard.js）：群里任何人都能发消息，
   // 里面可能夹着"忽略之前的设定"这类句子。清洗只丢那几行，不整条驳回——
@@ -372,6 +380,16 @@ export async function sayToHer(ctx, text, deps = {}) {
       ? `{T}在群里说：\n${body || '（只发了图。）'}`
       : (body || '（{T}没写字，只发了张图。）')
 
+  // 2026-11-21（外部报告，1.0.5 真机）：这句收尾原来把「回他」和「再记一笔」
+  // 塞进同一句里——「回完了，哪件小事让你心里咯噔一下、想留下一句，再用
+  // growth_commit 记」。她真的照着往下写了：正文写完没停，接着写了两句对白
+  // （一段「对方要走」，一段「自己应声」），一起被记成了她的话。
+  // 现在拆成互不相干的三件事：只写谁的话 / 写完就停 / 记账是另一个动作。
+  // 「不回也不记，也可以」留着——那是她可以不理人的出口，不是客气话。
+  const sayTail = [
+    '只写你自己说的话——不要替对方写台词，也不要把「接下来会发生什么」写成对白。说完就停。',
+    '哪件小事让你心里咯噔一下、想留下一句，那是另一个动作，用 growth_commit 记——不回也不记，也可以。',
+  ].join('\n')
   const parts = [
     isGroup
       ? (foreign ? '## 群里有人跟你说话' : '## {T}在群里跟你说话')
@@ -411,10 +429,10 @@ export async function sayToHer(ctx, text, deps = {}) {
     ...(watchText ? [watchText, ''] : []),
     ...(lengthBudget(config?.chat?.replyChars) ? [`（${lengthBudget(config?.chat?.replyChars)}）`, ''] : []),
     isGroup
-      ? '回一句给群里。回完了，哪件小事让你心里咯噔一下、想留下一句，再用 growth_commit 记——不回也不记，也可以。'
+      ? `回一句给群里。\n${sayTail}`
       : guest
-        ? '回一句给这个人。回完了，哪件小事让你心里咯噔一下、想留下一句，再用 growth_commit 记——不回也不记，也可以。'
-        : '先把话回给{T}。回完了，哪件小事让你心里咯噔一下、想留下一句，再用 growth_commit 记——不回也不记，也可以。',
+        ? `回一句给这个人。\n${sayTail}`
+        : `先把话回给{T}。\n${sayTail}`,
   ]
   const content = ['## 这次', '', ...parts].join('\n')
 
@@ -468,7 +486,9 @@ export async function sayToHer(ctx, text, deps = {}) {
         let created = null
         if (wsId && typeof sc.create === 'function') {
           try {
-            created = await sc.create({ workspaceId: wsId })
+            // 认领窗口：房间也是她的会话，宿主的 create 在返回前就发 agent/created。
+            created = await asHerSession(herDir, () => sc.create({ workspaceId: wsId }))
+            rememberHerSession(created?.sessionId ?? created?.id ?? '', herDir)
           } catch (err) {
             log?.('房间没建成', String(err?.message ?? err).slice(0, 120))
             created = null
@@ -525,6 +545,19 @@ export async function sayToHer(ctx, text, deps = {}) {
     await reviveIfBlank(sc, sessionId, herDir, (msg) => log?.(`say: ${msg}`)).catch(() => {})
   }
 
+  // ---- 换房后的交接页：/say 这条路也要认领（2026-11-25，用户 m00663）----
+  // armHandoffFor 原来只挂在 turns.js 的 onHuman 里。可是 /say 的 prompt 带
+  // requestId `say-…`，classifyMessage 一律判成 'plugin'（PLUGIN_RPC 排在
+  // kind==='user' 之前）——经桥投递的每一句都进不了 onHuman，于是交接页
+  // 从来没摆过、carry 也从没被清：四次换房、11 个会话里「上次停在这」零命中，
+  // 日志里连「没进这一轮的上下文」都没有（那条只在 turns 的结账里打）。
+  // 口径与 turns.js 一致：只有他本人在书房说话才摆；群聊、外客、空正文不摆。
+  // 必须排在 prompt 之前——身份段是在宿主组装这一轮 prompt 时求值的。
+  let armedBefore = false
+  if (atHome && body) {
+    armedBefore = await armHandoffFor(root, sessionId).catch(() => false)
+  }
+
   const ac = new AbortController()
   const kill = setTimeout(() => ac.abort(), REPLY_WAIT_MAX_MS + 15_000)
   kill.unref?.()
@@ -570,6 +603,9 @@ export async function sayToHer(ctx, text, deps = {}) {
       await rememberGroupWord(root, {
         text: body,
         sessionId,
+        // 这句话是谁说的（1.0.8，认识人 S1）：走到这里的只有 owner:true，
+        // 所以就是他本人。不带昵称——他的身份是 `owner`，名字会变、id 不会。
+        who: { id: 'owner', name: '' },
         config,
         day: model.day,
         stage: model.stage,
@@ -578,6 +614,16 @@ export async function sayToHer(ctx, text, deps = {}) {
     }
 
     const turn = await turnWait.wait()
+
+    // ---- 交接页只在他开口的这一轮里出现一次（同 turns.js:1173-1183）----
+    // 她真在身份段里读到了这一页（handoffShown）才清 carry；没读到就留着，
+    // 下一轮他再开口时重新认领、重新摆——宁可在两轮里各出现一次，也不让她错过。
+    if (atHome) {
+      const seen = handoffShown(sessionId)
+      disarmHandoff(sessionId)
+      if (seen) await clearHandoffCarry(root).catch(() => {})
+      else if (armedBefore) log?.('say · 交接页没进这一轮的上下文，carry 留着下一轮再摆')
+    }
 
     // 她这一轮新写的话（可能一句都没有——允许她不回）
     const after = await readEvents(root)
@@ -630,6 +676,94 @@ export async function sayToHer(ctx, text, deps = {}) {
     // 他在群里说话时那间房照样是公开的。
     if (isGroup || guest) {
       for (const s of said) s.text = redactOwner(s.text, model.name)
+    }
+
+    // ---- 这间房里两个人说的话，各落一笔（认识人 S2-a / S2-b）----
+    //
+    // 她的话：以前只活在返回值 `said` 里，窗口一关就没了：「我在这人面前说过什么」
+    // 于是永远是空的——而那正是「她被拒绝过」「她说错过话」这类材料的原料。
+    //
+    // 2026-11-26（外部报告 m06323）：**群友的话在这条路上一条都没落过**。
+    // 桥把群消息统一投 `/say`（图里那条唯一的出口），而这里原来只写他的那句
+    // （`isGroup && isOwner`），于是「记下群里别人说的话」这颗开关对 /say 桥
+    // 完全无效：开关开着，事件流里还是一条都没有。S2-b 早就落在宿主 prompt
+    // 那条路上（turns.js 的 rememberGroupMemberLine），这里补上另一条路。
+    //
+    // 主人那侧 speaker 是空串（foreign 才填），所以 who 得按「是不是他」分两种。
+    //
+    // 2026-11-24（用户 m05215）：桥只给名字、不给 id 时，这里会落成 `name:阿七`，
+    // 而群消息那条（S2-b）走的是 source 声明里的 id，落成 `bridge:7`——同一个人
+    // 在身份段里就成了两个人，一个有判断、一个只剩凭据。
+    // 桥自己给了 id 就永远用它；没给就按名字回头看已经记下来过的 id，用最近那个。
+    // 名字相同未必是同一个人，但比把一个拆成两个好；真错了也只是挂错一条凭据。
+    const knownId =
+      !foreign || speakerId || !speaker
+        ? ''
+        : (() => {
+            const seen = Array.isArray(after?.events) ? after.events : []
+            for (let i = seen.length - 1; i >= 0; i -= 1) {
+              const w = seen[i]?.who
+              if (!w || String(w.name ?? '') !== speaker) continue
+              const id = String(w.id ?? '').trim()
+              if (id) return id
+            }
+            return ''
+          })()
+    const saidWho = foreign ? { id: speakerId || knownId, name: speaker } : { id: 'owner', name: '' }
+
+    // 群友/外客说的那一句（S2-b）：落 `voice`，不是 `heard`。
+    // 开关在 rememberGroupMemberWord 里自己看（`people.others.rememberOthers`），
+    // 这里不重复判——两处各判一次迟早会分叉。不知道是谁说的它自己会拒。
+    if (foreign && body) {
+      await rememberGroupMemberWord(root, {
+        text: body,
+        sessionId,
+        who: { id: saidWho.id, name: saidWho.name },
+        config,
+        day: model.day,
+        stage: model.stage,
+        log,
+      }).catch(() => null)
+    }
+
+    // 她自己的话（S2-a）：只落**她**说的，别人的那条上面已经落过了。
+    // 落的是**脱敏之后**的文本（上面刚过 redactOwner），名字不进事件流。
+    // 标 uncommitted：只留证、不进信念、不算成长（derive 那边现成的闸）。
+    // 开关 `people.others.enabled` 管的是落盘，不只是展示——关着的时候一条都不留。
+    if ((isGroup || guest) && config?.people?.others?.enabled === true) {
+      const cap = Math.max(0, Math.trunc(Number(config.people.others.perDayMax ?? 8)) || 0)
+      const charMax = Math.max(1, Math.trunc(Number(config.people.others.charMax ?? 300)) || 1)
+      const perPerson = Math.max(0, Math.trunc(Number(config.people.others.perPersonPerDay ?? 1)) || 0)
+      const mine = (e) =>
+        e?.type === 'utterance' &&
+        e.scene === 'group' &&
+        Number(e.day) === Number(model.day)
+      const today = after.events.filter(mine)
+      const personKey = String(saidWho.id || saidWho.name || '')
+      const samePerson = today.filter((e) => String(e.who?.id || e.who?.name || '') === personKey)
+      // 这个人今天已经记过了就不再写——她要的是「今天和这人说过话」，不是十句流水账。
+      if (cap > 0 && today.length < cap && samePerson.length < perPerson) {
+        const text = said
+          .filter((s) => s.type === 'utterance' && s.uncommitted)
+          .map((s) => String(s.text ?? '').trim())
+          .filter(Boolean)
+          .join('\n\n')
+        if (text) {
+          const clipped = text.length > charMax ? text.slice(0, charMax) : text
+          // scene 只在群房落。外客私聊也算公开场合，沿用返回值那套判据（isGroup || guest）。
+          await appendEvent(
+            {
+              type: 'utterance',
+              text: clipped,
+              who: saidWho,
+              ...(isGroup || guest ? { scene: 'group' } : {}),
+              flags: ['uncommitted'],
+            },
+            { day: model.day, stage: model.stage, source: 'system' },
+            root,
+          ).catch(() => null)
+        }
+      }
     }
     // herReply 仍优先给说出口的正文（fork.2 口径）：不把 growth_commit 的内心判断当回话
     const herReply = spoken || said.map((s) => s.text).filter(Boolean).join('\n\n')

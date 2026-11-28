@@ -37,6 +37,8 @@ export const STANCE_MAX = 12
  *  提到 8 条；真正的天花板是身份文档的字数预算（`memory.docBudget`），
  *  摆不下时会由 assemble() 按预算收，不会把别的段落挤到没人管。 */
 export const STANCE_PROMPT_MAX = 8
+/** 判不出先后的两条，摆满这么多天还没定，就降成一行「一直没定」（2026-11-22，用户定 14 天）。 */
+export const CONFLICT_QUIET_DAYS = 14
 /** 归组的相似度阈值（与「反复提起」同一套字面判据，宁可少归）。 */
 export const STANCE_SIM = 0.45
 
@@ -124,7 +126,10 @@ function costOf(group, scars) {
     mentions += Number(b.mentions ?? 0)
     verified += Number(b.verified ?? 0)
   }
-  const hit = scars.filter((s) => similarity(s.quote ?? '', group[0].text ?? '') >= STANCE_SIM)
+  // 2026-11-23（外部报告：revise 让立场静默消失，修 A）：疤原先只跟 group[0] 比。
+  // 她把这句改短、group[0] 换成新说法之后，同一道疤就认不出来了——可疤是
+  // 「这件事上我栽过一次」，不是「这一句话被顶回来过」。跟组里任何一句对得上都算。
+  const hit = scars.filter((s) => group.some((b) => similarity(s.quote ?? '', b.text ?? '') >= STANCE_SIM))
   return { mentions, verified, scars: hit.length }
 }
 
@@ -268,6 +273,35 @@ export function buildStances(model = {}, { limit = STANCE_MAX } = {}) {
   // 只有还站着的判断能进立场：被推翻/被修正过的那条已经不算数了，
   // 拿它当立场，等于把已经作废的话又念一遍。
   const live = beliefs.filter((x) => !x.status || x.status === 'active')
+  // 2026-11-23（外部报告：revise 让立场静默消失，修 B）：refined 的旧句不再只是
+  // 「作废」——它在改写后那句的 refs 里留了链，作为**影子成员**回来。影子不占组员
+  // 名额（一条判断换了个说法仍然是一条判断），但它的 mentions / verified / 疤继续算数。
+  // refuted 不回来：那是真的不认了。
+  // 2026-11-24（外部报告续）：`model.beliefs` 是 derive 挑出来的**在用**判断，
+  // 被 revise 改成 refined 的旧句不在里面——影子要从那份全量里找。没有全量时
+  // 退回旧行为（测试与外部调用可以直接传一份带 refined 的 beliefs）。
+  const pool = Array.isArray(model.beliefsHistory) && model.beliefsHistory.length
+    ? model.beliefsHistory
+    : beliefs
+  const byId = new Map()
+  for (const b of pool) byId.set(String(b.id), b)
+  const shadowsOf = (b, kind) => {
+    const out = []
+    const seen = new Set()
+    const walk = (x) => {
+      for (const r of Array.isArray(x?.refs) ? x.refs : []) {
+        const o = byId.get(String(r))
+        if (!o || seen.has(String(o.id)) || o.status !== 'refined') continue
+        // 改口改到另一边（不喜欢 → 喜欢）不算同一句话的新说法，别继承背书。
+        if (classifyStance(o.text) !== kind) continue
+        seen.add(String(o.id))
+        out.push(o)
+        walk(o)
+      }
+    }
+    walk(b)
+    return out
+  }
   for (const b of live) {
     if (used.has(b.id)) continue
     const kind = classifyStance(b.text)
@@ -283,15 +317,37 @@ export function buildStances(model = {}, { limit = STANCE_MAX } = {}) {
         used.add(o.id)
       }
     }
-    const cost = costOf(group, scars)
+    const shadows = []
+    const seenShadow = new Set()
+    for (const m of group) {
+      for (const s of shadowsOf(m, kind)) {
+        if (seenShadow.has(String(s.id))) continue
+        seenShadow.add(String(s.id))
+        shadows.push(s)
+      }
+    }
+    const cost = costOf([...group, ...shadows], scars)
     const backed = cost.scars > 0 || cost.mentions >= STANCE_MIN_MENTIONS || cost.verified >= STANCE_MIN_VERIFIED
+    // 影子不算「同一件事上的第二条判断」——它只是这句话的前一个说法。
     if (group.length < STANCE_MIN_GROUP && !backed) continue
+    // 代表句取组里**时间最新**的一条（她最近一次怎么说，就用那句）。
+    // 不能取 group 的最后一条：group 是按 derive 的显著性顺序塞进来的（solid 先、
+    // 同分新的先），最后一条往往是最旧、最不显著的那条，`since` 也会跟着退回旧日期。
+    // 2026-11-22 修：真机上两条同向判断，代表句和「什么时候站住的」都取到了最旧那条。
+    const latest = group.reduce((best, x) => {
+      const tx = sinceOf(x)
+      const tb = sinceOf(best)
+      if (tx === null) return best
+      if (tb === null || tx > tb) return x
+      return best
+    }, group[0])
     groups.push({
       kind,
-      // 代表句取组里最新的一条（她最近一次怎么说，就用那句）
-      text: String(group[group.length - 1].text ?? '').trim(),
-      members: group.map((x) => x.id),
-      since: group[group.length - 1].since ?? null,
+      text: String(latest.text ?? '').trim(),
+      // members 把影子也列进来：her_stance 的明细是给她核对「这条是怎么长出来的」，
+      // 旧说法也是来历的一部分。
+      members: [...group, ...shadows].map((x) => x.id),
+      since: latest.since ?? null,
       ...cost,
       backed,
     })
@@ -382,7 +438,12 @@ function resolveConflicts(groups) {
     const a = sinceOf(other)
     const b = sinceOf(g)
     if (a === null || b === null || a === b) {
-      out.splice(clash, 1)
+      // 判不出先后：不替她选，也不把两条一起删（2026-11-22，用户 m00360）。
+      // 两条都留，互相记一个成员 id；渲染时合成一个单独的冲突块。
+      // 两边都不挂 changedFrom——她没改过口，只是还没定。
+      if (!other.conflictWith) other.conflictWith = String(g.members?.[0] ?? '')
+      if (!g.conflictWith) g.conflictWith = String(other.members?.[0] ?? '')
+      out.push(g)
       continue
     }
     if (b > a) {
@@ -392,6 +453,16 @@ function resolveConflicts(groups) {
     } else {
       other.changedFrom = g.text
     }
+  }
+  // 一方被「后来的算数」挤掉时，另一方可能还留着指向它的 conflictWith。
+  // 只保留互相指认的那一对；指空或单向的都清掉，免得渲染时误压「改过口」。
+  const byMember = new Map()
+  for (const s of out) for (const id of s.members ?? []) byMember.set(String(id), s)
+  for (const s of out) {
+    if (!s.conflictWith) continue
+    const other = byMember.get(String(s.conflictWith))
+    const back = other ? String(other.conflictWith ?? '') : ''
+    if (!other || !(s.members ?? []).some((id) => String(id) === back)) delete s.conflictWith
   }
   return out
 }
@@ -430,7 +501,7 @@ export function stanceLine(s) {
     : s.mentions >= STANCE_MIN_MENTIONS
       ? '（这句话我说过不止一次）'
       : ''
-  const flip = s.changedFrom ? '（这件事我改过口，以前不是这么说的）' : ''
+  const flip = s.changedFrom && !s.conflictWith ? '（这件事我改过口，以前不是这么说的）' : ''
   return `- ${s.text}${cost}${flip}`
 }
 
@@ -440,20 +511,65 @@ export function stanceLine(s) {
  * 排在后面没摆出来的拒绝不能算「已经升格」，不然两头都没有，这件事就从文档里消失了。
  */
 export function shownStances(stances = []) {
-  return stances.slice(0, STANCE_PROMPT_MAX)
+  const pair = conflictPair(stances)
+  const inPair = new Set(pair ?? [])
+  const normal = stances.filter((s) => !inPair.has(s)).slice(0, STANCE_PROMPT_MAX)
+  return pair ? [...normal, ...pair] : normal
+}
+
+/** 找到清单里唯一要单独摆出来的那组「判不出先后」的冲突。 */
+function conflictPair(stances = []) {
+  for (const s of stances) {
+    if (!s.conflictWith) continue
+    const other = stances.find((o) => o !== s && (
+      String(o.conflictWith ?? '') === String(s.members?.[0] ?? '')
+      || String(s.conflictWith) === String(o.members?.[0] ?? '')
+    ))
+    if (other) return [s, other]
+  }
+  return null
 }
 
 /** 身份文档里的那一段（空清单返回空串，不占预算）。 */
-export function stanceSection(stances = []) {
-  const list = shownStances(stances)
-  if (!list.length) return ''
+export function stanceSection(stances = [], { now = Date.now() } = {}) {
+  const pair = conflictPair(stances)
+  const inPair = new Set(pair ?? [])
+  const list = stances.filter((s) => !inPair.has(s)).slice(0, STANCE_PROMPT_MAX)
+  const body = []
+
   const refused = list.filter((s) => s.kind === 'refused')
   const nevers = list.filter((s) => s.kind === 'never')
   const likes = list.filter((s) => s.kind === 'like')
-  const lines = ['## 我站哪边', '这些不是设定，是这些事上我确实站住过。同类的事再来，我按这个来，不重新演一遍。']
-  if (refused.length) lines.push(...refused.map(stanceLine))
-  if (nevers.length) lines.push(...nevers.map(stanceLine))
-  if (likes.length) lines.push(...likes.map(stanceLine))
+  if (refused.length) body.push(...refused.map(stanceLine))
+  if (nevers.length) body.push(...nevers.map(stanceLine))
+  if (likes.length) body.push(...likes.map(stanceLine))
+
+  if (pair) {
+    // 冲突块不占那 8 条的名额：它回答的是「哪件事我还没定」，不是「我站住过什么」。
+    // 14 天还没定就降成一行——不逼她，也不让一件悬着的事永远占着两行。
+    const [a, b] = pair
+    const ts = Math.max(...pair.map((s) => sinceOf(s) ?? -Infinity))
+    const quiet = Number.isFinite(ts) && now - ts > CONFLICT_QUIET_DAYS * 86400000
+    if (quiet) {
+      body.push(`- 有件事你一直没定：「${bare(a.text)}」／「${bare(b.text)}」`)
+      body.push('原文还在，用 her_stance 翻得到。')
+    } else {
+      body.push('这两句对不上：')
+      body.push(`- 「${bare(a.text)}」`)
+      body.push(`- 「${bare(b.text)}」`)
+      body.push('这两句不能同时算数，你还没定。想收掉一边：growth_commit，type=revise，verdict=refuted，refs 填 her_stance 里那一条下面所有的编号。')
+    }
+  }
+
+  if (!body.length) return ''
+  const lines = [
+    '## 我站哪边',
+    '这些不是设定，是这些事上我确实站住过。同类的事再来，我按这个来，不重新演一遍。',
+    ...body,
+  ]
+  const shown = list.length + (pair ? pair.length : 0)
+  const rest = stances.length - shown
+  if (rest > 0) lines.push(`还有 ${rest} 条没摆出来，用 her_stance 翻得到。`)
   return lines.join('\n')
 }
 
@@ -493,8 +609,10 @@ export function stanceDetail(model = {}, { limit = Number.MAX_SAFE_INTEGER } = {
   const byId = new Map(
     [...beliefs, ...refusals].filter((x) => x?.id).map((x) => [String(x.id), x]),
   )
-  return stances.map((s, i) => ({
-    shown: i < STANCE_PROMPT_MAX,
+  const shownIds = new Set(shownStances(stances).map((s) => String(s.members?.[0] ?? '')))
+  return stances.map((s) => ({
+    shown: shownIds.has(String(s.members?.[0] ?? '')),
+    conflict: Boolean(s.conflictWith),
     kind: s.kind,
     text: s.text,
     line: stanceLine(s).replace(/^-\s+/, ''),
@@ -550,7 +668,7 @@ export function renderDetail(rows, near = []) {
   }
   const written = rows.filter((r) => r.shown).length
   const lines = [
-    `你把这件事翻了一遍，一共 ${rows.length} 条。身份文档里写的是前 ${written} 条，下面标了哪些没写进去。`,
+    `你把这件事翻了一遍，一共 ${rows.length} 条。写进身份文档的有 ${written} 条，下面标了哪些没写进去。`,
   ]
   for (const r of rows) {
     lines.push('')

@@ -154,6 +154,12 @@ export function registerCapture(ctx, deps = {}) {
             // 2026-11-20（用户 m01338）：成功回执顺带最近三条她自己认下来的 utterance——
             // revise / 引证时不用再从上下文里捞编号（真机上她写过「最近 ids 有 ev_…，我可以用那些」）。
             // 只给编号和原话，不给计数、不给状态。
+            // 2026-11-21（1.0.8，G）：这次钉住的编号原样回去——钉住的是材料还是旧话，
+            // 由她自己填的 refs 决定；只回编号，不判对错、不解释。
+            refs: {
+              type: 'array',
+              items: { type: 'string' },
+            },
             near: {
               type: 'array',
               items: {
@@ -194,9 +200,25 @@ export function registerCapture(ctx, deps = {}) {
           const near = out.ok && Array.isArray(out.near) && out.near.length
             ? `[工具结果] 近来你自己说过的话：${out.near.map((n) => `${n.id}「${n.text}」`).join('；')}——revise 时 refs 可以填这些编号。`
             : ''
+          // 1.0.8（G）：钉住的编号也回一遍，确认「refs 真挂上了」。
+          const pinned = out.ok && Array.isArray(out.refs) && out.refs.length
+            ? `[工具结果] 钉住了：${out.refs.join('、')}——以后 her_recall 翻得到。`
+            : ''
+          // 2026-11-23（外部报告：revise 让立场静默消失，修 D）：只说「钉住了」读起来
+          // 像纯成功，实际上改写会把旧说法从在用名单里换下来。把后果说清：
+          // refuted 是真的撤掉；refined 只是换个说法，旧句还留在背后撑着。
+          // 用 out.revise（execute 带回来的结果），不依赖 render 收到的 args——
+          // 宿主调用 render 时未必把 args 原样递进来。
+          const reviseNote = out.ok && out.revise
+            ? (out.revise === 'refuted'
+              ? '[工具结果] 这句从我站的那边撤下来了。'
+              : '[工具结果] 这是换个说法，不是改口；旧说法留在我背后给这句话撑腰。')
+            : ''
           const blocks = []
           if (echo) blocks.push({ type: 'text', text: echo })
           if (near) blocks.push({ type: 'text', text: near })
+          if (pinned) blocks.push({ type: 'text', text: pinned })
+          if (reviseNote) blocks.push({ type: 'text', text: reviseNote })
           blocks.push({ type: 'text', text: receipt })
           return blocks
         },
@@ -205,8 +227,30 @@ export function registerCapture(ctx, deps = {}) {
         // 写入前先认「谁在说、说的是哪栋房子」（2026-10-28 用户 m01319）。
         // 房客那边两份大肥鱼共用一个 root，事件流里没有「谁」，误认就发生在这里。
         // 拒绝必须说清原因：静默丢弃会让她以为写进去了，然后反复重试同一句。
+        // 1.0.8（G）：refs 归一成短数组，去重、最多 6 条；不校验是否真存在（编号填错
+        // 是她自己的事，拦下来反而让她以为「不许引用」）。
+        const refIds = [...new Set((Array.isArray(args?.refs) ? args.refs : [])
+          .map((x) => String(x ?? '').trim())
+          .filter(Boolean))].slice(0, 6)
         const who = guardWrite(deps.tenant, exec, 'growth_commit')
         if (!who.ok) return { ok: false, id: '', note: who.note }
+
+        // 2026-11-22（外部 issue：缺 type 时回执说「未知事件类型：」，把缺字段伪装成值不认识）：
+        // 我们的 defineTool 是恒等函数（为什么绕开宿主，见 lib/tool.js 文件头），
+        // parameters 里写的 required 在宿主那边**不生效**——缺字段的调用照常进到这里，
+        // 一直走到 schema.js 的 validateEvent 才以「未知事件类型：」收场。调用方看到的是
+        // 「类型不认识」，不会想到「我漏了必填字段」，重试时照旧不带。
+        // 所以在任何读盘之前先拦一道，把收到的键名摆出来——现场有痕，下一句就能照着改。
+        if (!String(args?.type ?? '').trim()) {
+          const gotKeys = Object.keys(args ?? {}).join(' / ') || '空'
+          return {
+            ok: false,
+            id: '',
+            note:
+              `这次没收到 type（收到的键：${gotKeys}），所以没写。` +
+              `重发时把 type 写上：${[...HER_TYPES, 'diary'].join(' / ')}。`,
+          }
+        }
 
         // 算当前的 day / stage —— 但**只用于写信封**，绝不回传给模型。
         // 0.9.8 提速（issue #105 第 1 条）：这里以前派生全量（判断 + 两两相似度），
@@ -320,7 +364,7 @@ export function registerCapture(ctx, deps = {}) {
             {
               type: args?.type,
               text: args?.text,
-              refs: args?.refs,
+              refs: refIds.length ? refIds : undefined,
               verdict: args?.verdict,
               confidence: args?.confidence == null ? undefined : Number(args.confidence),
               // 话题标签（1.0 话题索引）：她自己给的一个短词，可选。
@@ -399,6 +443,12 @@ export function registerCapture(ctx, deps = {}) {
             note: '已记下。',
             ...(sameTopic ? { sameTopic } : {}),
             ...(near.length ? { near } : {}),
+            ...(refIds.length ? { refs: refIds } : {}),
+            // 2026-11-23（修 D）：把改写的后果带回回执——refined 只是换说法，
+            // refuted 才是真的撤掉。render 据此说一句，别让她以为「钉住了」等于全成功。
+            ...(args?.type === 'revise'
+              ? { revise: args?.verdict === 'refuted' ? 'refuted' : 'refined' }
+              : {}),
           }
         } catch (err) {
           if (err instanceof Reject) {

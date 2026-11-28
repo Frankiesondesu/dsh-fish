@@ -55,9 +55,12 @@ async function call(handler, { method = 'POST', key = '', remoteAddress = '127.0
 }
 
 test('local/wake：回环 + local.key 鉴权三态，与 /wake 共用同一实现', async () => {
-  const src = await readFile(new URL('../lib/observe.js', import.meta.url), 'utf8')
-  assert.match(src, /\['\/local\/wake', handleWake\]/, '本地通路要挂 handleWake')
-  assert.match(src, /\['\/wake', handleWake\]/, '/wake 也走同一个 handleWake，两条路不许分叉')
+  // 1.1.2 合并注：/wake 搬进 observe-home.js、/local/wake 在 observe-local.js，
+  // 两条路用同一个 createWakeHandler 工厂造出来的 handleWake，源码形状照旧钉住。
+  const local = await readFile(new URL('../lib/observe-local.js', import.meta.url), 'utf8')
+  const home = await readFile(new URL('../lib/observe-home.js', import.meta.url), 'utf8')
+  assert.match(local, /\['\/local\/wake', handleWake\]/, '本地通路要挂 handleWake')
+  assert.match(home, /\['\/wake', handleWake\]/, '/wake 也走同一个 handleWake，两条路不许分叉')
 
   const root = await mkdtemp(join(tmpdir(), 'fish-localwake-'))
   try {

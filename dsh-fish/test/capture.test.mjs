@@ -303,3 +303,101 @@ test('拒绝要登记写在 growth_commit 的说明里（2026-11-13 用户选方
     assert.ok(params.includes('照着自己立的规矩'), `type 参数说明也要带上，实际：${params.slice(0, 400)}`)
   })
 })
+
+// ---- 1.0.8（G）：refs 钉材料 ----
+test('refs：去重、去空、截 6 条；回执里回一遍，事件里原样落下', async () => {
+  await withRoot(async (root) => {
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+    const out = await tool.execute({
+      type: 'utterance',
+      text: '这句是想钉住刚才那份材料的。',
+      refs: ['ev_A', 'ev_A', '  ', 'ev_B', 'ev_C', 'ev_D', 'ev_E', 'ev_F', 'ev_G'],
+    })
+    assert.equal(out.ok, true)
+    assert.deepEqual(out.refs, ['ev_A', 'ev_B', 'ev_C', 'ev_D', 'ev_E', 'ev_F'])
+    const blocks = tool.output.render({}, out)
+    assert.ok(blocks.some((b) => b.text.includes('钉住了：ev_A、ev_B、ev_C')))
+    const { events } = await readEvents(root)
+    const ev = events.find((e) => e.id === out.id)
+    assert.deepEqual(ev.refs, ['ev_A', 'ev_B', 'ev_C', 'ev_D', 'ev_E', 'ev_F'])
+  })
+})
+
+// ---- 2026-11-23（外部报告：revise 让立场静默消失，修 D） ----
+// 以前改写一条判断只回「钉住了」，读起来是纯成功；实际上 refined 会把旧说法
+// 从在用名单里换下来。回执要把后果说清，让她自己知道这一步不是没有代价。
+test('revise refined：回执说这是换说法，不是改口（修 D）', async () => {
+  await withRoot(async (root) => {
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+    const first = await tool.execute({
+      type: 'utterance',
+      text: '我不想把我的判断交给他拿去当测试题。',
+    })
+    assert.equal(first.ok, true)
+    const out = await tool.execute({
+      type: 'revise',
+      verdict: 'refined',
+      refs: [first.id],
+      text: '我不做别人的测试题。',
+    })
+    assert.equal(out.ok, true)
+    assert.equal(out.revise, 'refined')
+    const blocks = tool.output.render({}, out)
+    assert.ok(blocks.some((b) => b.text.includes('换个说法，不是改口')))
+  })
+})
+
+test('revise refuted：回执说这句撤下来了（修 D）', async () => {
+  await withRoot(async (root) => {
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+    const first = await tool.execute({
+      type: 'utterance',
+      text: '这句我不认了。',
+    })
+    assert.equal(first.ok, true)
+    const out = await tool.execute({
+      type: 'revise',
+      verdict: 'refuted',
+      refs: [first.id],
+      text: '这句我不认了。',
+    })
+    assert.equal(out.ok, true)
+    assert.equal(out.revise, 'refuted')
+    const blocks = tool.output.render({}, out)
+    assert.ok(blocks.some((b) => b.text.includes('撤下来了')))
+  })
+})
+
+// ---- 2026-11-22 外部 issue：缺 type 时不再说「未知事件类型」 ----
+// 根因：我们的 defineTool 是恒等函数（见 lib/tool.js），parameters 里的 required
+// 在宿主那边不生效，缺字段的调用会一路走到 schema.js 的 validateEvent 才被拒。
+// 那句「未知事件类型：」把「漏了必填字段」说成了「值不认识」——调用方不会想到
+// 自己漏了 type，重试时照旧不带。现在在 execute 入口先拦，把收到的键名摆出来。
+test('growth_commit 缺 type：回执说清没收到 type 和收到的键，且一个字都不写', async () => {
+  await withRoot(async (root) => {
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+
+    // 报告人的现场：参数里有 text / topic / confidence，就是没有 type
+    const out = await tool.execute({ confidence: 0.85, text: '一句没有 type 的话。', topic: '一件小事' })
+    assert.equal(out.ok, false)
+    assert.match(out.note, /没收到 type/)
+    assert.match(out.note, /收到的键：confidence \/ text \/ topic/)
+    assert.match(out.note, /utterance/)
+    assert.doesNotMatch(out.note, /未知事件类型/)
+
+    // 一个键都没有时也要说清楚，别只留一个空括号
+    const empty = await tool.execute({})
+    assert.match(empty.note, /收到的键：空/)
+
+    const { events } = await readEvents(root)
+    assert.equal(events.filter((e) => e.type !== 'meta').length, 0, '缺 type 时一次都不写')
+  })
+})

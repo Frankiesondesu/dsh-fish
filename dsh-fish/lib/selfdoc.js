@@ -30,7 +30,7 @@ import { localDayIndex } from './schema.js'
 import { loadConfig, biliOn, dateKey } from './settings.js'
 import { DEFAULT_PRONOUN, fillOwner, pronounOf } from './pronoun.js'
 import { PRONOUN_ASK_BRIEF } from './pronounask.js'
-import { deriveSelf, rememberGateStage } from './derive.js'
+import { deriveSelfCached, rememberGateStage } from './derive.js'
 import { personaLine, toolBrief, RECALL_BRIEF, SPEAK_BRIEF, SPEAK_OFF_BRIEF, LETTER_BRIEF, NOTE_BRIEF, MAKE_BRIEF, APPOINT_BRIEF, ASK_BRIEF, proactiveBrief, DREAM_BRIEF, scheduleBrief, SCHEDULE_NAMES, DIARY_BRIEF, SLEEP_BRIEF } from './persona.js'
 import { resumeLines } from './use.js'
 import { proactiveConfig } from './proactive.js'
@@ -42,6 +42,7 @@ import { checkCaller } from './tenant.js'
 import { readNotes } from './note.js'
 import { readAppointments } from './appoint.js'
 import { rulesOf } from './selfrules.js'
+import { writePeopleDocFrom } from './peopledoc.js'
 import { logLine } from './log.js'
 import { currentToolSurface, currentAllowTools, currentAllowExtra, HER_TOOLS } from './restrict.js'
 
@@ -331,7 +332,7 @@ export async function continuityOf(root = rootDir(), now = Date.now(), events) {
  * @param {object} model deriveSelf 的结果
  * @returns {string}
  */
-export function renderSelfDoc(model, { sendTools = [], budget, continuity, browse = true, speak = false, grants = [], shown, sleepKeep, diary = true, sleepEveryDays = 0, bansMuted = false, extraTools = [], restricted = true, dream = false, schedule = [], proactive = false, resume = '', echo = true, anchor = false, pronoun = DEFAULT_PRONOUN, works = null } = {}) {
+export function renderSelfDoc(model, { sendTools = [], budget, continuity, browse = true, speak = false, grants = [], shown, sleepKeep, diary = true, sleepEveryDays = 0, bansMuted = false, extraTools = [], restricted = true, dream = false, schedule = [], proactive = false, resume = '', echo = true, anchor = false, pronoun = DEFAULT_PRONOUN, works = null, peopleOthers = false } = {}) {
   // issue #64：schedule 传的是「白名单里真的放行的 schedule_*」。只放一个就只写一个，
   // 不能告诉她有四个——另外三个会被守卫挡回「这件事我做不到」。
   // 老调用方传 true/false 也认：true = 四个都有。
@@ -349,7 +350,9 @@ export function renderSelfDoc(model, { sendTools = [], budget, continuity, brows
   // 用户的原话是「尊重别人的想法……直接忽略我们原本规定的你不能做某事」。
   // 只关提示词侧（withBans），物理层那两条根本不在提示词里，仍由工具层拦着。
   // sleepKeep 要一路传到 buildSections：漏传就等于不限制，设置页改了文档一个字都不变（issue #67）。
-  let identity = personaLine(model, { withBans: !bansMuted, budget, shown, sleepKeep, continuity, echo, anchor, pronoun, works })
+  // S3-d（1.1.0）：peopleOthers 同理——开关管的是「她能不能看见别人」，不只是要不要落盘。
+  // 关着的时候「你认识的{T}」只有主人那一行（`lib/people.js` 的 peopleSection 里滤掉其余人）。
+  let identity = personaLine(model, { withBans: !bansMuted, budget, shown, sleepKeep, continuity, echo, anchor, pronoun, works, peopleOthers })
   // 导入的人设不追加「你已经可以了」——那句是我们的成长叙事，对方的人设里没有这一段。
   if (!bansMuted && grants.includes('learn-affection')) {
     identity = identity
@@ -515,8 +518,13 @@ export async function writeSelfDoc(root = rootDir(), { log, exec, tenant } = {})
     const { config } = await loadConfig(root)
     // 0.9.8 提速（issue #105 第 1 条）第三条：慢就留一行数。
     // 这是每次写入后唯一的一次全量派生（capture 那边已改成只算信封）。
+    // 2026-11-24 改走 fork.27 的缓存版：启动时 writeSelfDoc 会连调两次（预写 + 屋子建好
+    // 之后补写），第二次账本一个字没变，却要重算一遍 O(判断数²) 的派生（6389 条 /
+    // 189 判断 ≈ 9 秒）。那 9 秒是同步的，正撞在宿主 Web 服务已监听、桌面壳来取前端
+    // 插件包的窗口里，壳那边拿到 ECONNRESET → 「应用无法启动」弹窗。缓存键是
+    // 账本指纹 + growthDays + 分钟桶，同一本账本同一分钟内只算一次，语义不变。
     const t0 = Date.now()
-    const model = deriveSelf(events, { growthDays: config.growthDays })
+    const model = deriveSelfCached(events, { growthDays: config.growthDays })
     // issue #128：写事件的地方（capture.js / turns.js）要靠这次派生拿阶段门，
     // 用来把信封上的 stage 压到门上；信封本身不再派生一遍。
     rememberGateStage(root, model.stageGate?.gateStage)
@@ -524,6 +532,9 @@ export async function writeSelfDoc(root = rootDir(), { log, exec, tenant } = {})
     const hand = toolSectionsNow(config)
     const text = renderSelfDoc(model, {
       budget: config?.memory?.docBudget,
+      // S3-d（1.1.0）：这颗开关管的是「她认不认识别人」，不只是「要不要往盘上写」。
+      // 关着 = 她的世界里只有{T}一个人，跟设置页那颗开关的说明一致。
+      peopleOthers: config?.people?.others?.enabled === true,
       // 0.8.7（用户 m00998）：换会话之后人格会「断」——她记得结论，却没有
       // 「那些天是连着过的」这条线索。日记篇数/换房天数/她留给下一个房间的那句话
       // 全部是派生事实，没有任何新开关。
@@ -601,6 +612,17 @@ export async function writeSelfDoc(root = rootDir(), { log, exec, tenant } = {})
     // 而那些注入是**普通的 user 消息**、会留在对话历史里——用户在面板上就能看见
     // 她的整套设定。身份现在走 `systemPrompt.section`（不进对话），所以旧文件必须删。
     try { await fs.unlink(legacySelfDocPath(root)) } catch { /* 不存在就算了 */ }
+
+    // 1.1.0（S3-b）：同一个 model 顺手把「她认识的人」那份抄本也重算一遍。
+    // 挂在这里而不是跟着 capture/say/turns 那几个写事件的地方走，是因为
+    // ①那些地方都已经调 refreshSelfDoc，这里挂一次就等于全覆盖；
+    // ②二次 deriveSelf 很贵（全量派生），同一个 model 复用是唯一免费的时机。
+    // 跟 RULES.md 一样：抄本写不出来不能影响身份文档。
+    try {
+      await writePeopleDocFrom(root, model, config, { log })
+    } catch (err) {
+      log?.('people doc failed', err?.message ?? err)
+    }
 
     return { ok: true, changed, file }
   } catch (err) {

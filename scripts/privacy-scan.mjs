@@ -78,6 +78,10 @@ const ALLOW_UPSTREAM_EXAMPLES = new Set([
   '+' + '@' + 'AGENTS.md',
   // 0.9.7 上游 PR #104 的作者邮箱：公开在 GitHub 提交里。
   'pipchief1' + '@' + 'gmail.com',
+  // 1.1.2 上游贡献者的 GitHub 用户名（@hx19834584476-dev，issue #164 报告人、
+  // README_en 鸣谢列表）：撞了 11 位手机号形态，但它是公开的 GitHub handle
+  // 不是真人号码。只放精确整串——其余 11 位照样拦。
+  '198' + '34584476',
 ])
 
 /**

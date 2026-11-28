@@ -589,6 +589,136 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- 工具
     const esc = (s) => String(s == null ? '' : s)
 
+    // ---------------------------------------------------------------- 月历
+    // 「挑一个日子」的公共实现（2026-11-24，用户 m01923）：数据页的「每日报告」和
+    // 上网页的「看过的视频」都要这一件东西。各写一份的话，灰格子、日期框、跨年翻月
+    // 这些细节迟早会走样成两套；而且用户在两处看到的应该是同一个操作。
+    //
+    // 判据沿用日报那一次的结论（NN/g 的日期输入建议）：可选项过十个就不该再铺成一条
+    // 长列表，日历负责「看得见哪天有」，输入框负责「知道是哪天直接写」。
+    const CAL_WEEK = ['一', '二', '三', '四', '五', '六', '日']
+    const calMonthOf = (d) => String(d || '').slice(0, 7)
+    const calCell = {
+      width: '30px', height: '28px', padding: 0, lineHeight: '28px',
+      textAlign: 'center', fontVariantNumeric: 'tabular-nums',
+    }
+    function calShiftMonth(key, delta) {
+      const m = /^(\d{4})-(\d{2})$/.exec(String(key || ''))
+      if (!m) return ''
+      const t = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1 + delta, 1))
+      return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}`
+    }
+    function calMonthTitle(key) {
+      const m = /^(\d{4})-(\d{2})$/.exec(String(key || ''))
+      return m ? `${Number(m[1])} 年 ${Number(m[2])} 月` : ''
+    }
+    // 手打的日期先洗一遍：2026/9/3、2026.9.3、2026-9-3 都认；2 月 31 号不认。
+    function calReadDay(raw) {
+      const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(String(raw || '').trim())
+      if (!m) return ''
+      const y = Number(m[1]); const mo = Number(m[2]); const d = Number(m[3])
+      const t = new Date(Date.UTC(y, mo - 1, d))
+      if (t.getUTCFullYear() !== y || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return ''
+      return `${m[1]}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    }
+
+    /**
+     * 一块月历面板：日期框 + 翻月 + 「最近」 + 七列格子（周一起）。
+     *
+     * @param {object} o
+     *   days    能点的那几天（'YYYY-MM-DD'，从新到旧）——不在里面的日子一律灰着
+     *   month   现在摊开哪个月（'YYYY-MM'）；空或非法时按 picked / days[0] 推
+     *   picked  当前选中的那天（只用来标出来，没有就空着）
+     *   setMonth 翻月用（受控：翻到哪个月由调用方记）
+     *   onPick  点了有东西的那天
+     *   busy / emptyTitle / haveTitle / inputTitle / prevTitle / nextTitle / recentTitle 文案
+     *
+     * 灰格子不是错，是「那天没有东西可看」——所以标题里要把原因说清，
+     * 别让人以为是加载失败（2026-11-24，用户 m01579 的原话就是「点了没提示」）。
+     */
+    function calPicker(o) {
+      const days = Array.isArray(o.days) ? o.days : []
+      const have = new Set(days)
+      const month = /^\d{4}-\d{2}$/.test(String(o.month || ''))
+        ? String(o.month)
+        : (calMonthOf(o.picked) || calMonthOf(days[0]))
+      const first = /^\d{4}-\d{2}$/.test(month)
+        ? new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)) - 1, 1))
+        : null
+      const lead = first ? (first.getUTCDay() + 6) % 7 : 0
+      const total = first
+        ? new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate()
+        : 0
+      const cells = []
+      for (let i = 0; i < lead; i += 1) cells.push(h('span', { key: `pad${i}`, style: calCell }))
+      for (let d = 1; d <= total; d += 1) {
+        const key = `${month}-${String(d).padStart(2, '0')}`
+        if (!have.has(key)) {
+          cells.push(h('span', {
+            key,
+            className: 'dim',
+            title: o.emptyTitle,
+            style: { ...calCell, opacity: '.35', cursor: 'default' },
+          }, String(d)))
+          continue
+        }
+        cells.push(h('button', {
+          key,
+          disabled: o.busy,
+          title: o.haveTitle,
+          onClick: () => o.onPick(key),
+          style: key === o.picked
+            ? { ...calCell, borderColor: 'var(--dsw-alias-state-business-primary)' }
+            : calCell,
+        }, String(d)))
+      }
+      return h('div', {
+        style: {
+          display: 'inline-block', marginTop: '6px', padding: '8px 10px',
+          border: '1px solid rgba(128,128,128,.28)', borderRadius: '8px',
+        },
+      },
+        h('div', { className: 'row', style: { alignItems: 'center', flexWrap: 'wrap', gap: '6px' } },
+          h('input', {
+            // type=date 自带选择器和键盘：敲 20260903 或按年月日分段都能填。
+            // 用 defaultValue + key：一边打一边重渲染时别把输入抹掉。
+            // 2026-11-24（用户 m02329）：key 里带上「现在摊开哪个月」，框里只显示属于这个月的选中日。
+            // 以前 key 只跟 picked 走，翻月之后框里还留着上个月的日期——
+            // 「框里写着 11-20、月历已经是 2027 年 1 月」，两套真源，看着像坏了。
+            key: `day-${month}-${o.picked}`,
+            type: 'date',
+            disabled: o.busy,
+            defaultValue: calMonthOf(o.picked) === month ? String(o.picked) : '',
+            min: days.length ? days[days.length - 1] : undefined,
+            max: days.length ? days[0] : undefined,
+            title: o.inputTitle,
+            onChange: (e) => {
+              const d = calReadDay(e.target.value)
+              if (!d) return
+              if (have.has(d)) o.onPick(d)
+              else {
+                // 写了一个没有东西的日子：跳到那个月，并让调用方说一句「那天没有」——
+                // 只跳月不说话，人会以为点了没反应（2026-11-24，用户 m02329）。
+                o.onMiss?.(d)
+                o.setMonth(calMonthOf(d))
+              }
+            },
+            style: { maxWidth: '170px' },
+          }),
+          h('button', { disabled: o.busy || !month, title: o.prevTitle, onClick: () => o.setMonth(calShiftMonth(month, -1)) }, '‹'),
+          h('span', { style: { minWidth: '86px', textAlign: 'center' } }, calMonthTitle(month)),
+          h('button', { disabled: o.busy || !month, title: o.nextTitle, onClick: () => o.setMonth(calShiftMonth(month, 1)) }, '›'),
+          h('button', { disabled: o.busy || !days.length, title: o.recentTitle, onClick: () => o.setMonth(calMonthOf(days[0])) }, '最近')),
+        h('div', {
+          style: {
+            display: 'grid', gridTemplateColumns: 'repeat(7, 30px)',
+            gap: '2px', marginTop: '6px', alignItems: 'center',
+          },
+        },
+          ...CAL_WEEK.map((w) => h('span', { key: w, className: 'dim', style: { ...calCell, height: '20px', lineHeight: '20px' } }, w)),
+          ...cells))
+    }
+
     /**
      * 把质量指标渲染成两位小数。
      *
@@ -806,15 +936,16 @@ window.__ModuleLoader__.load({
       const [rotateWhenKB, setRotateWhenKB] = useState(1024)
       // 换新会话时带几轮原话过去（0 = 不带）。默认 3（2026-11-17 用户 m04639）。
       const [carryTurns, setCarryTurns] = useState(3)
-      const [docBudget, setDocBudget] = useState(2800)
+      const [docBudget, setDocBudget] = useState(3600)
       // 0.9.7 T1：身份段里摆不摆「你最近说过的几句话」（默认开）
       const [echoOn, setEchoOn] = useState(true)
       const [beliefsShown, setBeliefsShown] = useState(3)
       // 旁听（A2，2026-10-30）：每几轮记一句你说过的话（0 = 不记）
       const [hearEvery, setHearEvery] = useState(3)
-      // 记忆体检（0.7.6，2026-10-30 用户 m00342）：点一下才算，不自动跑。
-      const [health, setHealth] = useState(null)
-      const [healthBusy, setHealthBusy] = useState(false)
+      // 记忆图（2026-11-26）：原来是「记忆体检」那颗「查一下」按钮，现在换成打开整页图，
+      // 体检的数挪进那一页的「体检」页签。这里只存回环小站给的地址。
+      const [mapUrl, setMapUrl] = useState('')
+      const [mapErr, setMapErr] = useState('')
       const [toolsAllowText, setToolsAllowText] = useState('')
       const [toolsRestrict, setToolsRestrict] = useState(true)
       // 白名单草稿态（2026-10-24，用户要求）：输入框里的字先不提交，
@@ -911,6 +1042,32 @@ window.__ModuleLoader__.load({
         }
       }, [tab, pressureOpen, pressureRefresh])
 
+      // 记忆图的地址：只在打开「记忆」那一页时取（回环小站的端口可能回退到随机端口，
+      // 所以不能像原来那样把 17322 写死在链接里）。小站是插件启动时异步监听的，
+      // 头一秒可能还没起来——那就再问几次，别让人卡在「没起来」那一行上。
+      useEffect(() => {
+        if (tab !== 'memory' || mapUrl) return
+        let alive = true
+        let timer = null
+        let tries = 0
+        let lastErr = ''
+        const ask = async () => {
+          try {
+            const r = await jget('/memory-map')
+            if (!alive) return
+            if (r?.url) { setMapUrl(r.url); setMapErr(''); return }
+          } catch (e) {
+            lastErr = String(e?.message || e)
+          }
+          if (!alive) return
+          if (tries++ < 10) { timer = setTimeout(ask, 500); return }
+          // 问满了十一次还是没有，才把原因摆出来——中途抢着报错会闪一下又变回链接。
+          if (lastErr) setMapErr(lastErr)
+        }
+        void ask()
+        return () => { alive = false; if (timer != null) clearTimeout(timer) }
+      }, [tab, mapUrl])
+
       // 恢复撞上碎字文件时，后端回的「要你拿主意」那张清单（issue #65）：{ obj, files, count }。
       // 放在 tab 后面（上面的规矩）：测试按下标找 tab，别把它挤走。
       const [restoreBad, setRestoreBad] = useState(null)
@@ -932,6 +1089,11 @@ window.__ModuleLoader__.load({
       const [browseDeepRead, setBrowseDeepRead] = useState(6)
       // 评论区里别人的话（2026-10-24，用户 m02454）：默认开，每次最多留 1 条。
       const [browseVoices, setBrowseVoices] = useState(true)
+      // 群聊里的话（认识人 S2，2026-11-23，用户 m03903）：两颗都默认关。
+      // 上面那颗记的是**她自己的话**；下面那颗记的是**别人的话**——
+      // 后者写进事件流就撤不回来，文案里必须把这件事说在明面上。
+      const [peopleHerWords, setPeopleHerWords] = useState(false)
+      const [peopleOthersWords, setPeopleOthersWords] = useState(false)
       const [videoOn, setVideoOn] = useState(true)
       const [videoPerDay, setVideoPerDay] = useState(2)
       const [videoOffPeak, setVideoOffPeak] = useState(4)
@@ -954,19 +1116,27 @@ window.__ModuleLoader__.load({
       // 主动说话（0.8.1 本机实验，.dev 专属）：她自己决定要不要开口。频率是上限，不是要求。
       const [proactiveOn, setProactiveOn] = useState(false)
       const [proactiveMax, setProactiveMax] = useState(2)
-      const [proactiveIdle, setProactiveIdle] = useState(6)
+      // 2026-11-22（用户 m00851）：这个值现在按分钟存，默认 360（6 小时）。
+      // 变量名还叫 Idle，是为了不把这条链上几十处引用一起翻掉。
+      const [proactiveIdle, setProactiveIdle] = useState(360)
       // 「安静多久才搭话」停手 700ms 再存（issue #69）：等待中的那次，和盘上现在的值
       const proactiveIdleTimer = useRef(null)
       const proactiveIdleSaved = useRef(null)
       const [proactiveTools, setProactiveTools] = useState('')
       const proactiveToolsTimer = useRef(null)
       const [proactiveCompact, setProactiveCompact] = useState(true)
-      const [proactiveSeen, setProactiveSeen] = useState(false)
+      const [proactiveSeen, setProactiveSeen] = useState(true)
   const [doingOn, setDoingOn] = useState(false)
   const [interestGateOn, setInterestGateOn] = useState(false)
   const [doingPerDay, setDoingPerDay] = useState(1)
+  // 2026-11-23（用户 m05101）：周上限；0 = 不限。
+  const [doingPerWeek, setDoingPerWeek] = useState(3)
   const [doingClasses, setDoingClasses] = useState('')
   const doingClassesTimer = useRef(null)
+  // 2026-11-23（用户 m01320）：她一天最多留几版，含当天第一版。
+  const [worksVersionsPerDay, setWorksVersionsPerDay] = useState(2)
+  // 2026-11-23（用户 m01616）：旧版要不要留着；默认留着，关掉就只留最后一版。
+  const [worksKeepVersions, setWorksKeepVersions] = useState(true)
       // 2026-11-05（用户 m02634）：梦 / 主动性 / 兴趣 三个开关，默认全开。
       const [driveOn, setDriveOn] = useState(true)
       const [interestOn, setInterestOn] = useState(true)
@@ -1056,6 +1226,15 @@ window.__ModuleLoader__.load({
       // 设置界面 2.0（2026-10-24）：观看历史分页 + 报告默认收起
       const [histPage, setHistPage] = useState(0)
       const [showReport, setShowReport] = useState(false)
+      // 每日报告的日子入口（2026-11-24，用户 m01711）：月历摊开没有、摊在哪一个月。
+      const [reportOpen, setReportOpen] = useState(false)
+      const [reportMonth, setReportMonth] = useState('')
+      // 看过的视频：搜索词 / 挑中的那一天 / 月历摊开没有 / 摊在哪个月
+      // （2026-11-24，用户 m01923：记录攒到几百条之后，「查多久」那一颗已经不够用了）
+      const [histQ, setHistQ] = useState('')
+      const [histPick, setHistPick] = useState('')
+      const [histOpen, setHistOpen] = useState(false)
+      const [histMonth, setHistMonth] = useState('')
       // 常见问题解答（2026-10-28 用户 m00416）：改成就地展开，不再开新窗口（见 feedbackPage 前的注释）
       const [faq, setFaq] = useState(null)
       const [faqOpen, setFaqOpen] = useState(false)
@@ -1329,19 +1508,45 @@ window.__ModuleLoader__.load({
       // 字幕一次读多少（2026-11-21，用户 m01746 / issue #155）：'page' | 'whole'。
       // 只能加在 hook 列表末尾：test/client.test.mjs 按下标找 hook，往前挪会把别人错位。
       const [subRead, setSubRead] = useState('page')
+      // 日期 UI 的三处收尾（2026-11-24，用户 m02329）：请求序号、筛选提示、取数中的忙态。
+      // 同样只加在末尾，hook 下标不能往前挪。
+      const reportSeq = useRef(0)
+      const [reportHint, setReportHint] = useState('')
+      const histSeq = useRef(0)
+      const histQRef = useRef('')
+      const histQTimer = useRef(null)
+      const [histBusy, setHistBusy] = useState(false)
+      const [histHint, setHistHint] = useState('')
 
       // 读一次「看过的视频」（issue #69）。回来时天数已经换了（在路上时用户又选了别的）就丢掉，
       // 别盖住新选的列表；当前这个天数没读到、列表里也不是这个天数的，就记下原因。
-      const readHist = async (days) => {
+      // 2026-11-24（用户 m02329）：搜索走后端，词也一起存；两件事都可能变，所以按序号判先后。
+      const readHist = async (days, q = '') => {
+        const seq = (histSeq.current += 1)
+        const word = String(q || '').trim()
+        setHistBusy(true)
         try {
-          const r = await jget(`/history?days=${days}`)
-          if (histDaysRef.current !== days) return
+          const r = await jget(`/history?days=${days}${word ? `&q=${encodeURIComponent(word)}` : ''}`)
+          if (seq !== histSeq.current) return
           histShown.current = days
+          histQRef.current = word
           setHist(r)
           setHistErr('')
         } catch (e) {
-          if (histDaysRef.current === days && histShown.current !== days) setHistErr(e.message)
+          if (seq === histSeq.current && histShown.current !== days) setHistErr(e.message)
+        } finally {
+          if (seq === histSeq.current) setHistBusy(false)
         }
+      }
+
+      // 打字不用每一下都发请求：停手 300ms 再搜（用户 m02329）。
+      const searchHist = (word) => {
+        histQRef.current = String(word || '')
+        if (histQTimer.current) clearTimeout(histQTimer.current)
+        histQTimer.current = setTimeout(() => {
+          histQTimer.current = null
+          void readHist(histDaysRef.current, histQRef.current)
+        }, 300)
       }
 
       const load = useCallback(async () => {
@@ -1389,14 +1594,22 @@ window.__ModuleLoader__.load({
           if (pr && typeof pr === 'object') {
             setProactiveOn(pr.enabled === true)
             setProactiveMax(Number(pr.maxPerDay ?? 2))
-            setProactiveIdle(Number(pr.minIdleHours ?? 6))
-            proactiveIdleSaved.current = Number(pr.minIdleHours ?? 6)
+            {
+              // 新键按分钟；老配置只有 minIdleHours（小时），读的时候换算一次。
+              const legacyHours = Number(pr.minIdleHours)
+              const minutes = Number(pr.quietMinutes ?? (Number.isFinite(legacyHours) ? legacyHours * 60 : 360))
+              setProactiveIdle(Number.isFinite(minutes) ? minutes : 360)
+              proactiveIdleSaved.current = Number.isFinite(minutes) ? minutes : 360
+            }
             setProactiveTools(Array.isArray(pr.sendTools) ? pr.sendTools.join(', ') : '')
             setProactiveCompact(pr.foldSilent !== false)
-            setProactiveSeen(pr.idleCountsSeen === true)
+            setProactiveSeen(pr.idleCountsSeen !== false)
     setDoingOn(pr.allowDoing === true)
     setInterestGateOn(pr.interestGate === true)
     setDoingPerDay(Number(pr.consumePerDay ?? 1))
+    setDoingPerWeek(Number(pr.consumePerWeek ?? 3))
+            setWorksVersionsPerDay(Number(s.config?.works?.versionsPerDay ?? 2))
+            setWorksKeepVersions(s.config?.works?.keepVersions !== false)
             setDoingClasses(Object.entries(pr.toolClasses && typeof pr.toolClasses === 'object' ? pr.toolClasses : {})
               .map(([k, v]) => `${k}=${v}`).join('\n'))
           }
@@ -1523,13 +1736,15 @@ window.__ModuleLoader__.load({
           setToolsAllowText((cfg.tools?.allow ?? []).join(', '))
           setToolsAllowSaved(Array.isArray(cfg.tools?.allow) ? cfg.tools.allow.map(String) : [])
           setToolsRestrict(cfg.tools?.restrict !== false)
-          setDocBudget(Number(cfg.memory?.docBudget ?? 2800))
+          setDocBudget(Number(cfg.memory?.docBudget ?? 3600))
           setBeliefsShown(Number(cfg.memory?.beliefsShown ?? 3))
           setHearEvery(Number(cfg.memory?.hearEvery ?? 3))
           setGrowthDaysUi(Number(cfg.growthDays ?? 30))
           setDiaryKeep(Number(cfg.diary?.keepDays ?? 0))
           setBrowseDeepRead(Number(cfg.browse?.deepRead ?? 6))
           setBrowseVoices(cfg.browse?.voices !== false)
+          setPeopleHerWords(cfg.people?.others?.enabled === true)
+          setPeopleOthersWords(cfg.people?.others?.rememberOthers === true)
           setVideoOn(cfg.video?.enabled !== false)
           setVideoPerDay(Number(cfg.video?.perDay ?? 2))
           setVideoOffPeak(Number(cfg.video?.offPeakPerDay ?? 4))
@@ -1616,10 +1831,16 @@ window.__ModuleLoader__.load({
         setHistDays(days)
         setHistPage(0)
         setHistErr('')
+        // 换了查询范围，原来挑的那一天多半已经不在这段记录里了：一起清掉，
+        // 不然会停在「对上的 0 条」上，还以为是搜坏了（2026-11-24，用户 m02329 的第 1 条）。
+        setHistPick('')
+        setHistOpen(false)
+        setHistHint('')
+        if (histQTimer.current) { clearTimeout(histQTimer.current); histQTimer.current = null }
         storeHistDays(days)
         // 先选 90 再选 7，90 那次晚到时下拉框是 7、列表却是 90 天的：readHist 对不上就丢掉（issue #69）。
         // 只读卡片，失败不打断别处，只在这张卡里说没读到。
-        await readHist(days)
+        await readHist(days, histQRef.current)
       }, [])
 
       // 在线状态每 30 秒刷一次；页面在后台就不轮询（省电，也不制造无谓请求）。
@@ -1698,13 +1919,13 @@ window.__ModuleLoader__.load({
           minDuration: Number(avoidMinDur),
           upMids: avoidMids.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean),
         },
-        // 外面：一个坐标，不是身份。空着只是查不了天气，date 不受影响。
-        world: { city: worldCity.trim() },
         window: [wakeFrom, wakeTo],
         // 2026-11-07（用户反馈）：能上网这颗开关要写到两个地方——
         // bili.enabled 是 0.9.x 下 bili_look / bili_watch 真正认的闸门；
         // browse.enabled 留着给老参数（以及以后要不要恢复自动刷的那个决定）。
         browse: { enabled: browseOn, perDay: Number(browsePerDay), topN: Number(browseTopN), deepRead: Number(browseDeepRead), danmaku: Number(browseDanmaku), voices: Boolean(browseVoices), window: [browseFrom, browseTo] },
+        // 外面：一个坐标，不是身份。空着只是查不了天气，date 不受影响。
+        world: { city: worldCity.trim() },
         video: { enabled: videoOn, perDay: Number(videoPerDay), offPeakPerDay: Number(videoOffPeak) },
         bili: { enabled: biliOn, sub: Boolean(subOn), read: String(subRead || 'page'), minIntervalMs: Number(biliMinGap), jitterMs: Number(biliJitter) },
         notify: { enabled: notifyOn },
@@ -1727,6 +1948,9 @@ window.__ModuleLoader__.load({
           others: atOthers,
           ownerWake: atOwnerWake,
         },
+        // 群聊里的话（认识人 S2，2026-11-23，用户 m03903）。只提交这两颗布尔——
+        // 同组的量闸（每天几条、多少字）是硬上限，不进设置页；deepMerge 不会碰它们。
+        people: { others: { enabled: Boolean(peopleHerWords), rememberOthers: Boolean(peopleOthersWords) } },
         // 桥接投递口（2026-11-19，用户 m00805）。0 = 不开。
         bridge: { port: Number(bridgePort) },
       })
@@ -1743,7 +1967,6 @@ window.__ModuleLoader__.load({
         ['最短时长', avoidMinDur, 0, 3600],
         ['每天最多刷几次', browsePerDay, 0, 10],
         ['每次翻几条', browseTopN, 1, 20],
-        // issue #67：服务端夹值就是 0–20，表里别再说能到 40。
         ['每条读几条热评', browseDeepRead, 0, 20],
         ['每条读几条弹幕', browseDanmaku, 0, 30],
         ['两次请求最少隔多久', biliMinGap, 200, 120000],
@@ -1845,26 +2068,24 @@ window.__ModuleLoader__.load({
         return out
       }
 
-      // 「安静多久才搭话」（issue #69）：以前每按一个键就单独 POST 一次，离开输入框再写一次；
-      // 从 6 改成 12 会依次写 0、1、12、12，清空那一下服务端夹成 1，停在半截时生效的就是 1 小时。
-      // 现在和「发话工具」一样停手 700ms 再存；清空、不在范围里的不写，
-      // 小数照服务端写盘时的取整先取整，框里也换成那个数；和盘上一样就不再写。
-      const IDLE_HOURS = [1, 24]
+      // 「安静多久才搭话」（issue #69）：2026-11-22 起按分钟填，10 分钟–24 小时。
+      // 停手 700ms 再存；清空、不在范围里的不写，小数取整后再存。
+      const QUIET_MINUTES = [10, 24 * 60]
       const pickProactiveIdle = (v) => {
         setProactiveIdle(v)
         clearTimeout(proactiveIdleTimer.current)
         const raw = String(v ?? '').trim()
         const n = Number(raw)
-        if (!raw || !Number.isFinite(n) || n < IDLE_HOURS[0] || n > IDLE_HOURS[1]) return
-        const hours = Math.round(n)
+        if (!raw || !Number.isFinite(n) || n < QUIET_MINUTES[0] || n > QUIET_MINUTES[1]) return
+        const minutes = Math.round(n)
         proactiveIdleTimer.current = setTimeout(async () => {
           // 框里换成要存的那个数：小数取了整，中间有过重读（load）把框改回旧值的，也对回来
-          setProactiveIdle(hours)
-          if (hours === proactiveIdleSaved.current) return
-          proactiveIdleSaved.current = hours
-          const ok = await patchProactive({ minIdleHours: hours })
+          setProactiveIdle(minutes)
+          if (minutes === proactiveIdleSaved.current) return
+          proactiveIdleSaved.current = minutes
+          const ok = await patchProactive({ quietMinutes: minutes })
           // 没存上：不知道盘上现在是几，下次不管填几都再写
-          if (!ok && proactiveIdleSaved.current === hours) proactiveIdleSaved.current = null
+          if (!ok && proactiveIdleSaved.current === minutes) proactiveIdleSaved.current = null
         }, 700)
       }
 
@@ -4330,7 +4551,7 @@ window.__ModuleLoader__.load({
       // 导出报告：纯前端拼一个 markdown 文件下载，不新开任何服务端路由。
       const downloadReport = () => {
         const md = reports?.md || ''
-        if (!md) { setNote('这一天的报告正文还没取到，没有可导出的。点一下上面那天的日期再取一次。'); return }
+        if (!md) { setNote('这一天的报告正文还没取到，没有可导出的。点一下那天的日期，取来之后再导。'); return }
         if (typeof document === 'undefined' || typeof Blob === 'undefined') { setNote('这个环境不支持下载。'); return }
         try {
           const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
@@ -4476,7 +4697,18 @@ window.__ModuleLoader__.load({
         ownerHintCard,
         s ? group('状态',
           S('从她的事件流算出来；阶段、瓶颈和计数她看不见，天数和冷落她知道。'),
-          rowTip('已成长天数', `${s.day} / ${s.growthDays} 天`, '从开局那一刻起，每满 24 小时加一天。'),
+          // 2026-11-25（用户 m00361 选 A）：天数当主数字，成长周期降成后面的小字。
+          // 原来拼 `${s.day} / ${s.growthDays} 天`，分母又是 7–180 可调的成长周期，不是上限：
+          // 走过周期后读成「31 / 30」，看着像进度溢出或出了 bug。天数本身不封顶（growthDay 只增不减）。
+          // 周期跟着配置走（改成 20 / 60 / 90 天这里立刻跟着变），因为读的就是 s.growthDays。
+          rowTip('已成长天数',
+            h('span', null,
+              `${s.day} 天`,
+              h('span', { style: { opacity: 0.6, marginLeft: '8px', fontSize: '12px' } },
+                Number(s.day) > Number(s.growthDays)
+                  ? `成长周期 ${s.growthDays} 天 · 成长期已满`
+                  : `成长周期 ${s.growthDays} 天`)),
+            '从开局那一刻起，每满 24 小时加一天；这是总天数，不封顶。成长周期只决定四个阶段怎么分段、期满后哪些瓶颈按时间放行，改它不会让天数变。'),
           rowTip('当前阶段',
             `${s.stage} · ${s.stageName}${s.stageForced ? '（时间兜底）' : ''}${Number(s.stagePeak) > Number(s.stage) ? `（曾到第 ${s.stagePeak} 阶段）` : ''}`,
             // 阶段按当前成长周期现算、天数不重置：改长周期（比如 7 天改成 30 天）阶段会退回去。
@@ -4651,8 +4883,8 @@ window.__ModuleLoader__.load({
               hint: S('上限不是任务，只数她真开口的几次；0 为不主动。范围 0–12：每次开口都是一次模型调用，而且「安静多久才搭话」还卡着间隔，调太高也不会真的说到。') }),
             Num({ label: '安静多久才搭话', value: proactiveIdle,
               onChange: pickProactiveIdle,
-              min: IDLE_HOURS[0], max: IDLE_HOURS[1], unit: '小时',
-              hint: S('离上一句话（你的或她的）不到这么久，她不会开口。') })),
+              min: QUIET_MINUTES[0], max: QUIET_MINUTES[1], unit: '分钟',
+              hint: S('离上一句话（你的或她的）不到这么多分钟，她不会开口。10 分钟–24 小时；她真的开了口之后重新计时，空醒只隔 30 分钟。') })),
           adv('高级',
             Text({ label: '发话工具', value: proactiveTools, wide: true,
               placeholder: '工具名，逗号分隔；不填就只认正文',
@@ -4666,9 +4898,9 @@ window.__ModuleLoader__.load({
             Toggle({ label: '折叠没开口的轮', on: proactiveCompact,
               onChange: (v) => { setProactiveCompact(v); patchProactive({ foldSilent: v }) },
               hint: S('没开口的那轮在她的历史里折成一行；会让缓存失效。') }),
-            Toggle({ label: '你来过也算打断安静', on: proactiveSeen,
+            Toggle({ label: '你来过也算打破安静', on: proactiveSeen,
               onChange: (v) => { setProactiveSeen(v); patchProactive({ idleCountsSeen: v }) },
-              hint: S('她靠工具回话时才开；你在本机跟别的 agent 说话也算。') }))),
+              hint: S('默认开：你发一个「嗯」也会重新计时；关掉只认她真听见的话。') }))),
         // 主观能动性（2026-11-08，用户 m00460 追问后拆回独立一张卡）：
         // 它和「主动搭话」不是一件事——搭话管「能不能开口、一天几次」，这一项管「什么时候自己开一轮」。
         // 代码里 drive 只在 maybeProactive 一处被判：先过 proactive 的闸门，再看劲攒够没有。
@@ -4684,9 +4916,15 @@ window.__ModuleLoader__.load({
           h('div', { className: 'grid2' },
             Sel({ label: '消耗类一天最多', value: doingPerDay,
               onChange: (v) => { setDoingPerDay(Number(v)); patchProactive({ consumePerDay: Number(v) }) },
-              options: [0, 1, 2, 3],
+              // 2026-11-23（用户 m05101）：选项放到 20；当前值不在表里时动态补进去，免得选中项错位。
+              options: [...new Set([0, 1, 2, 3, 5, 10, 20, Number(doingPerDay)])].sort((a, b) => a - b),
               fmt: (v) => (Number(v) === 0 ? '0 次 · 不做' : `${v} 次`),
-              hint: '看视频、看小说、玩游戏这类算消耗；同一件还要隔三天，连着三次同类歇一周。' })),
+              hint: '看视频、看小说、玩游戏这类算消耗；同一件还要隔三天。写日记、留东西这类创作不占这个额度。' }),
+            Sel({ label: '消耗类一周最多', value: doingPerWeek,
+              onChange: (v) => { setDoingPerWeek(Number(v)); patchProactive({ consumePerWeek: Number(v) }) },
+              options: [...new Set([0, 3, 7, 14, 30, 60, 100, Number(doingPerWeek)])].sort((a, b) => a - b),
+              fmt: (v) => (Number(v) === 0 ? '不限' : `${v} 次`),
+              hint: '按滚动七天算；0 = 不限。日限和周限哪个先到就按哪个。' })),
           Toggle({ label: '让兴趣也能起一轮', on: interestGateOn,
             onChange: (v) => { setInterestGateOn(v); patchProactive({ interestGate: v }) },
             hint: '同一件事三天里反复出现、七天没因它起过、劲儿到 0.9 才起；一天最多一次。默认关。' }),
@@ -4699,6 +4937,28 @@ window.__ModuleLoader__.load({
                 doingClassesTimer.current = setTimeout(() => patchProactive({ toolClasses: parseToolClasses(v) }), 700)
               },
               hint: '留空 = 所有工具都不限额：外部工具一律按 effect，不拦、也不当消耗。只影响主动回合的限流；consume 才算消耗。' }))),
+        // 她留下的东西（2026-11-23，用户 m01320 / m01616）：原来「一天两版」写死在 works.js，
+        // 有的用户想让她一天多改几版，她自己也会因为改不动停在第二版。
+        // 旧版留不留也在这里：这个开关说的是「只留最后一版」，开＝只留最后一版；默认关着＝每一版都留着。
+        group(S('她做的东西'),
+          '这里调「一天最多几版」和旧版要不要留着。作品本身在「现在」页看，改版也从那里翻。',
+          h('div', { className: 'grid2' },
+            Num({ label: '一天最多几版', value: worksVersionsPerDay,
+              onChange: (v) => {
+                const n = Math.round(Number(v))
+                if (!Number.isFinite(n) || n < 1) return
+                setWorksVersionsPerDay(n)
+                patchGroup('works', { versionsPerDay: n })
+              },
+              min: 1, max: 20, unit: '版',
+              hint: '含当天留的第一版：2 = 留一件、再改一版。调大之后同一天就能多改几版；按本地日期算、跨天重置。范围 1–20。' }),
+            Toggle({ label: '只留最后一版', on: !worksKeepVersions,
+              onChange: (v) => {
+                const keep = !v
+                setWorksKeepVersions(keep)
+                patchGroup('works', { keepVersions: keep })
+              },
+              hint: '开着：改版换掉上一版、旧文件删掉，家里只留现在这一版；翻旧版号会照实说旧版不在了。关掉：每一版都留着，改版不覆盖上一版。' }))),
         // 桌面提醒（issue #69）：开关与接口早已有，界面上一直没有入口，
         // config.notify.enabled 就永远是 false——页面上那圈轮询等于白跑。
         // 判据是 notify.js 的 lastUtteranceToday：当天她说过的任何一句都算，
@@ -5056,9 +5316,19 @@ window.__ModuleLoader__.load({
       const histFlat = (hist?.groups || []).flatMap((g) =>
         (g.items || []).map((it) => ({ ...it, date: g.date })))
       const histDayCount = (hist?.groups || []).length
+      // 搜索 + 挑一天（2026-11-24，用户 m01923；当晚按 m02329 收到服务端）：
+      // 记录攒到几百条之后，只有「查多久」一颗不够用——想找「那个讲 XX 的视频」、想找「上周三看的」
+      // 都得自己一页页翻。词交回服务端筛（/history?q=，见 lib/history.js），这样 365 天全量也不用
+      // 先把七万条发到浏览器再丢掉；日子仍然在客户端挑，它只是「列表里有的那几天」。
+      const histDates = (hist?.groups || []).map((g) => g.date)
+      const histFound = histPick ? histFlat.filter((it) => it.date === histPick) : histFlat
+      const histFiltered = Boolean(histPick) || Boolean(String(histQ || '').trim())
+      // 「这段一共几条」用服务端报的 total（它数的是真账本，筛完之后也是它数）；
+      // 手上这份是逐条摊平的，没筛时两者应当一致，不一致就取大的那个，别少报。
+      const histAll = histErr ? 0 : Math.max(histFlat.length, Number(hist?.total) || 0)
       // 当前选的天数没读到（histErr）：手上那份不是这个天数的，翻页条也不出（列表本身见下面的 histErr）
-      const histTotal = histErr ? 0 : histFlat.length
-      const histPerDay = histDayCount ? histTotal / histDayCount : 0
+      const histTotal = histErr ? 0 : histFound.length
+      const histPerDay = histDayCount ? histFlat.length / histDayCount : 0
       const histPageSize = histTotal === 0 ? HIST_PAGE_MAX
         : histTotal <= 8 ? histTotal
           : histPerDay > 20 ? 6
@@ -5067,13 +5337,14 @@ window.__ModuleLoader__.load({
                 : HIST_PAGE_MAX
       const histPages = Math.max(1, Math.ceil(histTotal / histPageSize))
       const histAt = Math.min(histPage, histPages - 1)
-      const histSlice = histFlat.slice(histAt * histPageSize, histAt * histPageSize + histPageSize)
+      const histSlice = histFound.slice(histAt * histPageSize, histAt * histPageSize + histPageSize)
       const histPager = histPages > 1
         ? h('div', { className: 'row' },
           h('button', { disabled: histAt <= 0, onClick: () => setHistPage(histAt - 1) }, '较新'),
           h('span', { className: 'dim' }, `第 ${histAt + 1} / ${histPages} 页 · 一页 ${histPageSize} 条`),
           h('button', { disabled: histAt >= histPages - 1, onClick: () => setHistPage(histAt + 1) }, '更早'))
         : null
+      const histHow = (how) => (how === 'watch' ? '看过画面' : how === 'look' ? '点开读过' : '只是翻到过')
 
       const biliPage = h('div', { className: 'page' },
         // 第二个参数是这一组的说明（note），控件从第三个起。0.9.5 把装控件的 grid2 填进了 note 位，
@@ -5296,22 +5567,80 @@ window.__ModuleLoader__.load({
 
         // ---- 以前看了什么（视频观看历史，分页） ----
         groupFull('看过的视频',
-          // 其余那部分有 look:（她自己点开的）和 browse:（自动逛和以前刷站记的），不只是旧版（issue #69）
-          S('按天从近到远，点标题打开原视频；标「看过画面」的是抽帧看过的，其余是她自己点开的，或者自动逛时翻到的。'),
-          h('div', { className: 'grid2', style: { marginBottom: '10px' } },
+          // 三种关系分开说（2026-11-24，用户 m01923）：以前只剩「看过画面」一种标，
+          // 另外两类（她自己点开读过、自动逛时只是翻到过）在列表里长得一样，只能猜。
+          S('按天从近到远，点标题打开原视频。「看过画面」是抽帧看过的，「点开读过」是她自己点开的，「只是翻到过」是自动逛时翻到的。'),
+          h('div', { className: 'grid2', style: { marginBottom: '6px' } },
+            Text({ label: '找一条', value: histQ,
+              onChange: (v) => { setHistQ(v); setHistPage(0); searchHist(v) },
+              placeholder: '标题 / UP 名 / BV 号',
+              hint: '在整段记录里找；空格分开的每个词都要对上。' }),
             Sel({ label: '查多久的记录', value: histDays,
               onChange: pickHistDays,
               options: HIST_DAYS_OPTIONS,
               fmt: (v) => `${v} 个有记录的日子`,
               hint: '按有记录的日子数，不按日历：没上网的日子不占数。只是查询范围，不会删记录；改完立刻重列，下次打开还记得。' })),
-          h('div', { className: 'row', style: { marginBottom: '8px' } },
-            h('span', { className: 'dim' }, histErr ? '没读到' : `共 ${histDayCount} 天 · ${hist?.total ?? 0} 条`),
-            histPager),
+          // 一份记录都没有的时候不摆「挑一天」：点开是一屏全灰的月历（第 4 条）。
+          histDates.length ? h('div', { className: 'row', style: { alignItems: 'center', flexWrap: 'wrap', marginBottom: '8px' } },
+            h('button', {
+              disabled: histBusy,
+              onClick: () => {
+                setHistOpen(!histOpen)
+                if (!histOpen) setHistMonth(calMonthOf(histPick || histDates[0]))
+                setHistPage(0)
+              },
+            }, histOpen ? '收起日子' : '挑一天'),
+            histPick ? h('span', { className: 'tag' }, `只看 ${histPick}`) : null,
+            histFiltered
+              ? h('button', {
+                onClick: () => {
+                  // 清筛选也要把服务端那份重读回来：词是在后端筛的，光清本地状态列表还是空的。
+                  if (histQTimer.current) { clearTimeout(histQTimer.current); histQTimer.current = null }
+                  histQRef.current = ''
+                  setHistQ('')
+                  setHistPick('')
+                  setHistOpen(false)
+                  setHistHint('')
+                  setHistPage(0)
+                  void readHist(histDaysRef.current, '')
+                },
+              }, '清掉筛选')
+              : null,
+            h('span', { className: 'dim' }, histErr ? '没读到'
+              : histBusy ? '正在读…'
+                : histFiltered
+                  ? `共 ${histDayCount} 天 · 对上的 ${histTotal} 条 / 这段一共 ${histAll} 条`
+                  : `共 ${histDayCount} 天 · ${histAll} 条`)) : null,
+          // 取数期间、手写的日子没有记录时，都要有一句人话（第 5 条）。
+          histHint ? h('p', { className: 'hint' }, histHint) : null,
+          // 挑日子用和数据页同一块月历（calPicker，见 00-shell.js）：
+          // 有记录的那天能点，没有的灰着——灰格子不是加载失败，是那天没上网。
+          histOpen && histDates.length
+            ? calPicker({
+              days: histDates,
+              month: histMonth,
+              picked: histPick,
+              busy: histBusy,
+              setMonth: setHistMonth,
+              onPick: (d) => { setHistPick(d); setHistOpen(false); setHistPage(0) },
+              onMiss: (d) => setHistHint(`${d} 这一天没有记录（那天没上网）。`),
+              emptyTitle: S('这一天没有记录——没上网就没有这一条。'),
+              haveTitle: S('这一天有记录，点开只看这天的。'),
+              inputTitle: S('知道哪天就写上，比如 2026-11-20。'),
+              prevTitle: S('往前一个月。'),
+              nextTitle: S('往后一个月。'),
+              recentTitle: S('回到最近有记录的那个月。'),
+            })
+            : null,
           // 当前选的天数没读到（histErr）：手上那份不是这个天数的，一条都不摆
-          histErr || !histFlat.length
+          histErr || !histFlat.length || !histFound.length
             ? h('p', { className: 'empty' }, histErr
               ? `这段时间的记录没读到，不是没有记录。换个天数，或者过一会儿再选一次。（${histErr}）`
-              : '还没有记录。')
+              : String(histQ || '').trim() && !histFound.length
+                ? '这段记录里没有对得上的——换个词，或者把日子放宽一点。'
+                : histPick
+                  ? `这一天没有记录（${histPick}）。把日子放宽，或者清掉筛选。`
+                  : (histBusy ? '正在读…' : '还没有记录。'))
             : h('div', null, histSlice.map((it, i) => h('div', {
                 // 列表按时间从新到旧摊平；换天时插一条日期标签（一页 12 条，不是一天一页）
                 key: `${it.date}|${it.bvid}|${i}`,
@@ -5336,9 +5665,8 @@ window.__ModuleLoader__.load({
                 }),
                 // 2026-10-30：真的抽帧看过画面的那几条要能一眼认出来，
                 // 否则它跟"只扫了眼标题"在列表里长得一样（客户反馈的原点）。
-                it.how === 'watch'
-                  ? h('span', { className: 'tag', style: { flex: '0 0 auto' } }, '看过画面')
-                  : h('span', { style: { flex: '0 0 auto', width: '0' } }),
+                // 2026-11-24（用户 m01923）：三类分开标，「看过画面」不再吃掉另两类的区别。
+                h('span', { className: 'tag', style: { flex: '0 0 auto' } }, histHow(it.how)),
                 h('a', {
                   href: it.url,
                   target: '_blank',
@@ -5367,17 +5695,6 @@ window.__ModuleLoader__.load({
         )
 
       // ---------------------------- 记忆 ----------------------------
-      // 记忆体检（0.7.6，用户 m00342）：只读、点一下才跑，不让它自动轮询。
-      const runHealth = async () => {
-        setHealthBusy(true)
-        try {
-          setHealth(await jget('/health'))
-        } catch (e) {
-          setHealth({ error: String(e?.message || e) })
-        } finally {
-          setHealthBusy(false)
-        }
-      }
       // 把「这一轮她读到的身份文档」导出成一份文件（2026-11-13，用户 m04163）。
       // 只读：读账本、写 out/turn-<时间戳>.md，不改事件流、不进她的提示词。
       // 用来回答「她为什么没提到那件事」——身份文档有字数上限，超了是整段不塞。
@@ -5421,7 +5738,7 @@ window.__ModuleLoader__.load({
             Num({ label: '会话内容多大换新', value: rotateWhenKB, onChange: setRotateWhenKB, min: 0, max: 5000, step: 100, unit: 'KB',
               hint: '0 = 不看大小，只按轮数换。轮数和上下文大小不严格挂钩——一轮里调很多次工具也会把上下文顶爆。量的是会话日志里会进上下文的内容总量（估），和上面的轮数谁先到谁生效（大小触发不等停顿）。默认 1MB（2026-11-10 计量修准后从 800KB 调上来，800 是旧口径虚高时的保守值）。' }),
             Num({ label: '身份段字数', value: docBudget, onChange: setDocBudget, min: 1800, max: 8000, step: 100, unit: '字',
-              hint: S('她每轮读到的身份段最多多少字；超了先省次要段。范围 1800–8000：1800 以下装不下现在已经有的段，8000 以上每轮都在为这段文字付钱。') }))),
+              hint: S('她每轮读到的身份段最多多少字；超了先省次要段。现在默认 3600：加进「你认识的{T}」之后，把认识的人摆满再叠上日常长的判断，实测要 3437 字才一段不丢（2800 会先丢「你对自己的说法」和「更早以前」——那两段正是"她是什么样的人"的材料）。3600 = 3437 + 一点余量给之后还会长的一两句。范围 1800–8000：1800 以下装不下现在已经有的段，8000 以上每轮都在为这段文字付钱。') }))),
 
         // 会话压力不再放在设置页（2026-11-17，用户 m02888）：挪到对话页的「压力」页签 + 头部小胶囊。
 
@@ -5438,6 +5755,15 @@ window.__ModuleLoader__.load({
           Toggle({ label: S('摆一句她最近说过的话'), on: echoOn,
             onChange: (v) => { setEchoOn(v); patchGroup('memory', { echo: v }) },
             hint: S('身份段末尾摆一句她自己说过、但没认领的话，最多 1 条、21 天内。关掉只是这一节消失，那些话仍在事件流里，她用 her_recall 翻得到。') }),
+          // 群聊里的话（认识人 S2，2026-11-23，用户 m03903）：两颗开关，默认都关。
+          // 只有接了群聊桥的人才有数据——本机不接桥时，打开这两颗也不会有任何东西落盘，
+          // 所以它们是「谁想用谁自己开」，不是必需品。下面那颗动的是别人的隐私，文案必须写明。
+          Toggle({ label: S('记下她在群里说的话'), on: peopleHerWords,
+            onChange: (v) => { setPeopleHerWords(v); patchGroup('people', { others: { enabled: v } }) },
+            hint: S('打开后，她在群聊或别人私聊里说出口的话会留一句在本机：每天最多 8 条、每条 300 字、同一个人一天一条。这只算「我跟这个人说过话」的凭据，不会变成她的判断——判断是她自己写的。关掉就不再记新的，已经记下的不删。没有接群聊桥的话，打开也没有东西可记。') }),
+          Toggle({ label: S('记下群里别人说的话'), on: peopleOthersWords,
+            onChange: (v) => { setPeopleOthersWords(v); patchGroup('people', { others: { rememberOthers: v } }) },
+            hint: S('打开后，群里别人说的那一句会留在本机记忆里：每天最多 5 条、每条 160 字、同一个人一天一条；不知道是谁说的不记。\n注意这件事撤不回来——记录只能往后写、删不掉，开之前想清楚。关掉就不再记新的，已经记下的不删。') }),
           !mem ? h('p', { className: 'empty' }, '读取中…')
             : h('div', null,
                 h('div', { className: 'row', style: { alignItems: 'center', gap: '10px' } },
@@ -5451,8 +5777,30 @@ window.__ModuleLoader__.load({
                     })),
                   h('span', { className: 'dim' },
                     `${mem.selfDoc?.chars ?? 0} / ${mem.selfDoc?.budget ?? 0} 字`)),
+                // 2026-11-24（用户 m06175）：光有上面那条用量，看不出「为什么这段不见了、
+                // 下次会先丢什么」。这里把放不下时的次序直接写出来——真身是
+                // lib/persona.js 的 OPTIONAL_ORDER（只排可选段，核心段位置不动），
+                // 改那边的时候记得回来对一遍。
+                h('div', { style: { fontSize: '12px', lineHeight: '1.8', marginTop: '8px', opacity: 0.85 } },
+                  h('div', null, '放不下时按这个次序一段一段往里放，先放前面的；轮到哪一段放不下，先换短版，短版也放不下才整段撤掉（字数额够了它会自己回来）：'),
+                  h('div', { className: 'dim', style: { marginTop: '2px' } },
+                    S('1 最近说过的几句话 → 2 你自己说过的话 → 3 两句话对不上 → 4 说法变过 → 5 没定的事 → 6 你拒绝过 → 7 你被打脸过 → 8 你对自己的说法 → 9 你读到的一句话 → 10 你反复想起过的事 → 11 她曾想让你改掉她 → 12 有些事你想不起来了 → 13 更早以前')),
+                  h('div', { className: 'dim', style: { marginTop: '2px' } },
+                    S('排在这份名单前面的几段永远都在（她是谁、现在、不能做的、认识的人那一节、你说的事和她的判断），字数再紧也不挤掉。')),
+                  h('div', { className: 'dim', style: { marginTop: '2px' } },
+                    S('其中「你自己说过的话」每轮只逐条摆最显著的几条，再往前的折成一行，更早的只剩一句「还有 N 条」——原文一直都在，她能按关键词捞回来。'))),
                 h('div', { style: { fontSize: '12px', lineHeight: '1.9', marginTop: '8px', opacity: 0.85 } },
-                  h('div', null, `· 判断：最显著的 ${mem.sections?.beliefsShown ?? 0} 条在眼前，${mem.sections?.beliefsFolded ?? 0} 条折成一行`),
+                  // 2026-11-23（外部报告）：这一段是可选段，字数不够时会被整段挤掉。
+                  // 以前不管有没有挤掉都按设置报「最显著的 N 条在眼前」，面板和她真读到的对不上；
+                  // 现在后端按装配计划报（beliefsKept / beliefsReason），
+                  // 没进文档时还要说清是「字数紧省掉了」还是「判断都在某个人名下、摆在别处」。
+                  h('div', null, mem.sections?.beliefsKept !== false
+                    ? `· 判断：最显著的 ${mem.sections?.beliefsShown ?? 0} 条在眼前，${mem.sections?.beliefsFolded ?? 0} 条折成一行`
+                    : mem.sections?.beliefsReason === 'placed'
+                      ? S(`· 判断：都在认识的人那一节里（共 ${mem.sections?.beliefsTotal ?? 0} 条），这一段没单列`)
+                      : mem.sections?.beliefsReason === 'budget'
+                        ? `· 判断：这一段这一轮没放下（共 ${mem.sections?.beliefsTotal ?? 0} 条，字数紧时先省它）`
+                        : S('· 判断：还没有——这是起点')),
                   // 2026-10-24（P0）：遗忘从"按时间截断"改成"按显著性"，
                   // 并新增两类事实——固化的条数、她认知矛盾的处数。
                   h('div', null, `· 记得很牢 ${mem.sections?.solid ?? 0} 条 · 认知矛盾 ${mem.sections?.tensions ?? 0} 处`),
@@ -5500,64 +5848,20 @@ window.__ModuleLoader__.load({
                   '为什么这样做？1.节省token成本2.全量记忆等于提示词污染/强调，会让人格的改变无从发生3.在遗忘发生时，什么能够留下来才是更显珍贵的。'))),
 
         // ---- 记忆体检（0.7.6，2026-10-30 用户 m00342）----
-        // 只读：按现在的账本算一遍。点一下才跑，不自动轮询，也不给她本人看。
+        // 2026-11-26：原来那颗「查一下」换成打开整页记忆图——
+        // 顶上两页，「全貌」是这张图，「体检」是原来这些数。数字不再写一遍在这里：
+        // 同一份数写两个地方，迟早对不上。
         group('记忆体检',
-          S('拿她记下的东西算一遍：哪两句话对不上、哪几句很久没再想起、哪几句快要定下来了。只看，不改。'),
-          h('div', { className: 'row', style: { marginBottom: health ? '10px' : '0' } },
-            h('button', {
-              className: 'primary',
-              disabled: healthBusy,
-              onClick: runHealth,
-            }, healthBusy ? '体检中…' : '查一下')),
-          !health ? h('p', { className: 'dim' }, '还没查过。点上面那颗按钮才会读账本。')
-            : health.error ? h('p', { className: 'err' }, `没查成：${health.error}`)
-            : h('div', { style: { fontSize: '12.5px', lineHeight: '1.9' } },
-                h('div', null, `· 记录 ${health.events ?? 0} 条（含系统自己记的账），跨 ${health.days ?? 0} 天；${SELF_SHE}的看法 ${health.beliefs ?? 0} 条，其中记得最牢的 ${health.solid ?? 0} 条`),
-                // S-A（0.9.9）：三个「本周」的数。只报数，不评价、不报警、不给建议。
-                h('div', { title: S('外来文字里，有的想把她换成另一个人，有的想骗走密码、登录凭据。只记次数，被拦下的原文一个字都不存。') },
-                  `· 这周拦下 ${health.guards?.rewrite ?? 0} 次想把${SELF_SHE}改成别人的话、${health.guards?.secret ?? 0} 次想骗走你的密码`),
-                h('div', { title: S('改口 = 她把自己以前说过的话改成新的意思：补一句算「修正」，反过来说算「推翻」。') },
-                  `· 这周${SELF_SHE}改了 ${health.revises?.week ?? 0} 次主意（补一句 ${health.revises?.refined ?? 0} 次、推翻自己 ${health.revises?.refuted ?? 0} 次）`),
-                h('div', { title: S('同一件事，她在一天里先这样说、后又反过来说，来回两次以上才算一次。偶尔改一次主意不算。') },
-                  `· 同一件事，${SELF_SHE}一天里两次反着说：${health.flips ?? 0} 次`),
-                // g7（0.9.9）：八股比例。只数 40 字以内的短句——长句里的「确实」是正常用词。
-                h('div', { title: '只数 40 字以内的短句，而且正好是那几句套话（「这条我认」「我记下了」这类）。长句不算。' },
-                  `· 这周的短句里，套话占了：聊天 ${health.stock?.chat?.hit ?? 0}/${health.stock?.chat?.total ?? 0}，评论 ${health.stock?.comment?.hit ?? 0}/${health.stock?.comment?.total ?? 0}`),
-                // 0.9.9 收尾（用户 m03900）：说话有没有落到具体的东西上。只报数，不评价。
-                h('div', { title: S('「指到了具体东西」= 句子里有《书名号》、引号里的原话、或者一条视频的 BV 号。有这些，别人才知道她说的是哪一条、哪一句。') },
-                  `· 这周${SELF_SHE}说了 ${health.speech?.total ?? 0} 句话，其中 ${health.speech?.anchored ?? 0} 句指到了具体的东西`),
-                h('div', { title: '「我看了…」「我刷到…」开头，是先说自己干了什么；不是错，但这种开头的句子通常不落到具体哪一句上。' },
-                  `· 开头是「我看了…」「我刷到…」的：${health.speech?.openers ?? 0} 句`),
-                h('div', { title: S('「回到原话」那张卡：让她点开看过的一条，挑一句原话抄下来、再说为什么不同意。出过几次，说明她真的回去看了。') },
-                  `· 这周「回到原话」那张卡出了 ${health.speech?.quoteCards ?? 0} 次`),
-                health.empty
-                  ? h('p', { className: 'dim', style: { margin: '4px 0 0' } }, S('还太早：等她说出第一条判断，这里才有东西可看。'))
-                  : null,
-                // issue #67：总数和下面列出的行数不一样多时，两个数都写出来，别让「列出 5 处」底下只有 3 行。
-                (health.tensions ?? []).length
-                  ? h('div', { style: { marginTop: '4px' } }, Number(health.tensionsTotal ?? 0) > health.tensions.length
-                      ? `· 两句话对不上，共 ${health.tensionsTotal} 处，列出前 ${health.tensions.length} 处`
-                      : `· 两句话对不上，列出 ${health.tensions.length} 处`)
-                  : null,
-                ...(health.tensions ?? []).map((t) => h('div', { className: 'dim', key: `${t.a}|${t.b}` }, `　「${t.a}」／「${t.b}」`)),
-                (health.stale ?? []).length
-                  // 天数按最后一次被提起或检验算（issue #67），不是从第一次说出口算。
-                  ? h('div', { style: { marginTop: '4px' } }, `· ${health.staleDays ?? 21} 天以上没再提起或检验、眼下没固定的，列出 ${health.stale.length} 条`)
-                  : null,
-                ...(health.stale ?? []).map((s, i) => h('div', { className: 'dim', key: `s${i}` },
-                  `　「${s.text}」${s.days != null ? ` · ${s.days} 天没再提起或检验` : ''}`)),
-                (health.nearSolid ?? []).length
-                  ? h('div', { style: { marginTop: '4px' } }, `· 快固定下来的，列出 ${health.nearSolid.length} 条`)
-                  : null,
-                ...(health.nearSolid ?? []).map((n, i) => h('div', { className: 'dim', key: `n${i}` },
-                  `　「${n.text}」 · 被提起 ${n.mentions} 次，被检验 ${n.verified} 次`)),
-                (health.byType ?? []).length
-                  ? h('div', { className: 'dim', style: { marginTop: '6px' } },
-                      `记录构成：${health.byType.map((b) => `${b.type} ${b.count}`).join(' · ')}`)
-                  : null,
-                h('p', { className: 'dim', style: { marginTop: '8px' } },
-                  S('体检只看账本，不评价对错。两句话对不上不是错误——都可能是她当时真心这么想；快忘掉也不代表不重要，只是还没被反复提起或检验。'))),
-        ),
+          S('一张她自己记忆的星图：一圈是一周，四扇区是判断、立场、听说的事、对人的了解。顶上有两页——「全貌」是这张星图，「体检」是原来那些数：这一周拦了几次、改了几次主意、哪几句快忘了、哪几句被推翻了、哪两句互相矛盾。只看，不改。'),
+          h('div', { className: 'row', style: { alignItems: 'center' } },
+            mapUrl
+              ? h('a', {
+                  className: 'go',
+                  href: mapUrl,
+                  target: '_blank',
+                  rel: 'noreferrer',
+                }, '打开记忆星图', h('span', { className: 'arrow' }, '↗'))
+              : h('span', { className: 'dim' }, mapErr ? `记忆星图没起来：${mapErr}` : '正在准备地址……一秒'))),
 
         // ---- 原来这里的「信箱」卡 2026-10-29（用户 m02105）搬到住所页，改名「她写的小纸条」----
       )
@@ -6765,7 +7069,7 @@ window.__ModuleLoader__.load({
             : '0 = 不开。填一个没人用的端口（比如 17888）就开；只有本机连得进来。',
         }),        bridgePort > 0
           ? h('p', { className: 'hint', style: { margin: 0 } },
-            '投递的写法：POST JSON 到 /say，正文 {"text":"要说的话"}；可选 scene、channel、room、speaker、guest、owner、image。'
+            '投递的写法：POST JSON 到 /say，正文 {"text":"要说的话"}；可选 scene、channel、room、speaker、speakerId、guest、owner、image。'
             + '不传 scene 就是私聊、进家里那条会话。')
           : null)
 
@@ -7584,6 +7888,112 @@ window.__ModuleLoader__.load({
               h('button', { disabled: cloudBusy, className: 'ghost', onClick: () => refreshCloud(true) }, '刷新状态')),
             cloudMsg ? h('p', { className: 'hint' }, cloudMsg) : null))
 
+      // ---- 每日报告的日期条（2026-11-24，用户 m01411 / m01579 / m01711）----
+      // 原来 dates 全量铺成按钮，一行五颗：本机 25 份就 5 行，一年 365 份约 73 行，
+      // 要滑到下面那几张卡得滑好久。这块要的是「选一个日子」，不是浏览全部日子。
+      // 现在三层入口：
+      //   ① 最近十天常驻按钮——最常点的就是这几天，一次点击；
+      //   ② 「选一个日子」展开一块月历——一屏一个月，没报告的日子灰着。
+      //      选项一多就不适合再铺成一条长列表（NN/g 的日期输入建议：可选项过十个
+      //      就该换成日历/输入），日历负责「看得见哪天有」，也顺手把空月看明白；
+      //   ③ 一个日期框——知道是哪天就直接写 2026-09-03，不用在月历上翻。
+      // 选一个日子就把那天的报告直接打开——只换个按钮颜色、正文仍收着，
+      // 人会以为「点了没反应」（2026-11-24，用户 m01579）。
+      // 日期属于数据，一份都不删；收的只是入口。
+      const REPORT_RECENT = 10
+      const pickReport = async (d) => {
+        if (!d) return
+        // 请求序号（2026-11-24，用户 m02329）：日期框在取数期间也能写，两次请求可能回来颠倒了。
+        // 后发先到的那个才算数，前一次的回包直接丢掉。
+        const seq = (reportSeq.current += 1)
+        setBusy('rep')
+        setReportHint('')
+        try {
+          const r = await jget(`/reports?date=${d}`)
+          if (seq !== reportSeq.current) return
+          setReports(r)
+          setShowReport(true)
+        } catch (e) {
+          if (seq === reportSeq.current) setErr(e.message)
+        } finally {
+          if (seq === reportSeq.current) setBusy('')
+        }
+      }
+      // 月历：一屏一个月。有报告的日子是按钮，没有的只灰着——
+      // 灰格子不是错，是「那天没醒，自然没有这份报告」。
+      // 2026-11-24（用户 m02329）：这一块原来是一整份内联月历，和 00-shell.js 的 calPicker
+      // 是两份复制品（改一处漏一处）。现在只留这层薄壳，日期数学、灰格子、翻月全走共享那份。
+      const reportCalendar = (dates, picked, busyOne) => {
+        // 别拿「这个月有没有报告」当门槛：翻到空月份正是要看的——她那个月没醒，
+        // 一屏全灰比「翻不过去」更说明问题（2026-11-24，用户 m02329）。
+        const month = /^\d{4}-\d{2}$/.test(reportMonth) ? reportMonth : (calMonthOf(picked) || calMonthOf(dates[0]))
+        return calPicker({
+          days: dates,
+          month,
+          picked,
+          busy: busyOne,
+          setMonth: setReportMonth,
+          onPick: (d) => { void pickReport(d); setReportOpen(false) },
+          onMiss: (d) => setReportHint(`${d} 那天没有报告（那天没醒）。`),
+          emptyTitle: S('这一天没有报告——没醒就没有这一份。'),
+          haveTitle: S('这一天醒过，有一份报告。'),
+          inputTitle: S('知道是哪天就写上，比如 2026-09-03；写完就打开那天的报告。'),
+          prevTitle: S('往前一个月。'),
+          nextTitle: S('往后一个月。'),
+          recentTitle: S('回到最近有报告的那个月。'),
+        })
+      }
+      const reportDateBar = () => {
+        const dates = reports.dates
+        const busyOne = busy === 'rep'
+        const picked = reports.date || ''
+        return h('div', null,
+          h('div', { className: 'row', style: { alignItems: 'center', flexWrap: 'wrap', marginBottom: '6px' } },
+            ...dates.slice(0, REPORT_RECENT).map((d) => h('button', {
+              key: d,
+              disabled: busyOne,
+              title: S('这一天她醒过，有一份报告。'),
+              onClick: () => { void pickReport(d) },
+              style: d === reports.date ? { borderColor: 'var(--dsw-alias-state-business-primary)' } : undefined,
+            }, d)),
+            h('span', { className: 'dim' }, `共 ${dates.length} 份`)),
+          // 更早的那一截另起一行，收在一个「选一个日子」里：
+          // 混在同一行会把最近十天挤得换行，而且月历和按钮抢位置。
+          // 报告一多（一年 365 份）就不该再铺成一长条——摊开是一屏一个月，
+          // 只有有报告的日子能点，没有的灰着，一屏就把那个月看明白了。
+          // 一份报告都没有的时候不摆这个入口：点开是一屏全灰的月历，什么也挑不出来
+          // （2026-11-24，用户 m02329 的第 4 条）。
+          dates.length ? h('div', { className: 'row', style: { alignItems: 'center', flexWrap: 'wrap', marginBottom: '8px' } },
+            h('button', {
+              disabled: busyOne,
+              title: S('更早的日子从这里挑：摊开是一个月一格，有报告的日子能点。'),
+              onClick: () => {
+                // 展开时先落在「正在看的那个月」，没选过就落在最近有报告的那个月。
+                if (!reportOpen) setReportMonth(calMonthOf(picked) || calMonthOf(dates[0]))
+                setReportOpen(!reportOpen)
+              },
+            }, reportOpen ? '收起日子' : '选一个日子'),
+            h('span', { className: 'dim' }, reportOpen
+              ? '有报告的日子能点，没有的灰着；也可以直接写是哪天。'
+              : '近十天在上一行；更早的从这里挑。')) : null,
+          reportOpen && dates.length ? reportCalendar(dates, picked, busyOne) : null,
+          // 取数期间不再只有按钮变灰：说一句在等什么（第 5 条）。
+          reportHint ? h('p', { className: 'hint' }, reportHint) : null,
+          h('div', { className: 'row', style: { alignItems: 'center', flexWrap: 'wrap' } },
+            busyOne
+              ? h('span', { className: 'dim' }, '正在读那天的报告…')
+              : showReport && reports.date
+                ? h('span', { className: 'dim' }, `正在看 ${reports.date}`)
+                : h('span', { className: 'dim' }, '点一个日期，那天的报告就在下面打开。'),
+            h('button', { disabled: busyOne || !reports.date, onClick: () => setShowReport(!showReport) }, showReport ? '收起报告' : '展开报告'),
+            h('button', { disabled: busyOne || !reports.date, onClick: downloadReport }, '导出报告'),
+            h('button', {
+              title: '点了只是把这个文件夹的路径复制到剪贴板（不会弹窗口）——粘到资源管理器地址栏回车就能打开。',
+              onClick: () => copyPath(dataPaths?.out || ''),
+            }, '查看文件夹')),
+          showReport && reports.md ? h('pre', { style: { marginTop: '8px', maxHeight: '320px', overflow: 'auto' } }, reports.md) : null)
+      }
+
       const dataPage = h('div', { className: 'page' },
         group('数据在哪',
           '一个文件夹装全部。想备份、想搬走、想看原始记录，都在这一格里。',
@@ -7785,28 +8195,10 @@ window.__ModuleLoader__.load({
                 : '默认关着。点「展开」加一个地方（一个网盘同步目录最快，零注册），配好再打开。'))),
 
         groupFull('每日报告',
-          S('她醒过的日子各有一份；点日期看那天的。'),
+          S('她醒过的日子各有一份；点一个日期就打开那天的报告，更早的从下面那行挑。'),
           !reports.dates.length
             ? h('p', { className: 'empty' }, S('还没有报告，她醒过一次之后才有。'))
-            : h('div', null,
-                h('div', { className: 'row', style: { marginBottom: '8px', flexWrap: 'wrap' } },
-                  ...reports.dates.map((d) => h('button', {
-                    key: d,
-                    disabled: busy === 'rep',
-                    onClick: async () => {
-                      setBusy('rep')
-                      try { setReports(await jget(`/reports?date=${d}`)) } catch (e) { setErr(e.message) } finally { setBusy('') }
-                    },
-                    style: d === reports.date ? { borderColor: 'var(--dsw-alias-state-business-primary)' } : undefined,
-                  }, d))),
-                h('div', { className: 'row', style: { flexWrap: 'wrap' } },
-                  h('button', { onClick: () => setShowReport(!showReport) }, showReport ? '收起报告' : '展开报告'),
-                  h('button', { onClick: downloadReport }, '导出报告'),
-                  h('button', {
-                    title: '点了只是把这个文件夹的路径复制到剪贴板（不会弹窗口）——粘到资源管理器地址栏回车就能打开。',
-                    onClick: () => copyPath(dataPaths?.out || ''),
-                  }, '查看文件夹')),
-                showReport && reports.md ? h('pre', { style: { marginTop: '8px', maxHeight: '320px', overflow: 'auto' } }, reports.md) : null)),
+            : reportDateBar()),
 
         // ---- 运行日志导出 ----
         // 为什么单独一张卡：她某晚没说话、没刷站、没写日记，只看状态页是猜不出来的。
@@ -7887,7 +8279,9 @@ window.__ModuleLoader__.load({
           // 口径不改（改 real 的定义会动事件流语义与一堆派生数字），把话说清楚。
           title: S('事件流里除系统记账以外的条数：她自己写下的（判断、留话、改口、拒绝、梦这些）、对话里回你的话、她读到的别人说法、记下的你的原话、开局那份起点，还有冷落、申请、请求这类替她记下的事。日记写在文件里，每篇只在系统记录里留一行标记，不算在这里。'),
         },
-          s ? `第 ${s.day} / ${s.growthDays} 天 · ${s.stageName} · 记录 ${s.counts.total} 条${s.counts.meta ? `，另有 ${s.counts.meta} 条系统记录` : ''}` : '读取中…'),
+          // 2026-11-25（用户 m00361）：页头也不写「x / y 天」——分母是成长周期，不是上限；
+          // 走过周期后「31 / 30」会被读成进度溢出。周期在「现在」页那行小字里，这里只给总天数。
+          s ? `已成长 ${s.day} 天 · ${s.stageName} · 记录 ${s.counts.total} 条${s.counts.meta ? `，另有 ${s.counts.meta} 条系统记录` : ''}` : '读取中…'),
         err ? h('pre', { className: 'err' }, err) : null,
         note ? h('pre', { className: 'ok' }, note) : null,
         // 保存回执只是确认「存到了」，不占页签里的说明位（2026-10-29 用户）。

@@ -15,6 +15,7 @@
 import { deriveSelfCached } from './derive.js'
 import { deriveSelf } from './derive.js'
 import { parseGuardLine } from './guardlog.js'
+import { BELIEF_SHOWN } from './persona.js'
 
 const DAY_MS = 86_400_000
 
@@ -186,6 +187,67 @@ function dedupeByText(rows) {
 }
 
 /**
+ * 认识人这几个数（1.0.9）。只数事件流里已经有的东西，不推断、不评价。
+ *
+ * 这个版本第一次往事件里写「这句话是谁说的」（`who`），也第一次写群聊里的
+ * `voice`。这几个数只回答一个问题：那条链路今天有没有真在跑。
+ *
+ * - ownerJudged：写在你名下的判断有几条（S0 起，屋子里她说的话都带 `who.id = 'owner'`）
+ * - met：除你之外，事件里出现过、带稳定 id 的人有几个（昵称会改，所以认 id）
+ * - judged：其中她真写过判断的有几个（`utterance` / `revise` 带 `who`）
+ * - herWords：群房与外客那两路，她的话留了几条（S2-a）
+ * - othersWords：群聊里别人的话留了几条（S2-b）
+ * - drifts / unsettled：说法变过几处、一直没定几处
+ *
+ * 一个数都没有时，`people` 不进返回值——界面上不排一排零当装饰。
+ */
+function peopleStats(list, model) {
+  const met = new Set()
+  const judged = new Set()
+  let ownerJudged = 0
+  let herWords = 0
+  let othersWords = 0
+  for (const ev of list) {
+    const type = String(ev?.type ?? '')
+    // 1.1.0 审计（2026-11-24）：桥只给名字时 who.id 是空的，人靠名字建（people.js 的 name: 键）。
+    // 从前这里只看 id，于是 her_people 里认得的人，体检里一个都不算——两个数对不上。
+    const id = String(ev?.who?.id ?? '') || (String(ev?.who?.name ?? '').trim() ? `name:${String(ev.who.name).trim()}` : '')
+    if (type === 'utterance' && ev?.scene === 'group') herWords += 1
+    if (type === 'voice' && ev?.scene === 'group') othersWords += 1
+    if (!id) continue
+    const isJudge = type === 'utterance' || type === 'revise'
+    if (id === 'owner') {
+      if (isJudge) ownerJudged += 1
+      continue
+    }
+    met.add(id)
+    if (isJudge) judged.add(id)
+  }
+  // 2026-11-24 审计：她关于{T}的判断多数**不带 `who`**——按 S0.5 的教法靠 `topic`
+  // 写称呼挂到人身上，上面那句 `if (!id) continue` 就把它跳过了，于是身份段里明明
+  // 摆着「你对{T}有过一句准话」，体检却说 0 条。这里以 `peopleOf` 挂好的结果为准
+  // （它和身份段同一个派生），事件数只作兜底。
+  const ownerRow = Array.isArray(model?.people) ? model.people.find((p) => p.id === 'owner') : null
+  const ownerTotal = Number(ownerRow?.judged)
+  if (Number.isFinite(ownerTotal)) ownerJudged = Math.max(ownerJudged, ownerTotal)
+  return {
+    met: met.size,
+    judged: judged.size,
+    ownerJudged,
+    herWords,
+    othersWords,
+    drifts: Array.isArray(model?.drifts) ? model.drifts.length : 0,
+    unsettled: Array.isArray(model?.unsettled) ? model.unsettled.length : 0,
+  }
+}
+
+/** 一个数都没有时整段不摆。 */
+function peopleEmpty(p) {
+  if (!p) return true
+  return !(p.met + p.judged + p.ownerJudged + p.herWords + p.othersWords + p.drifts + p.unsettled)
+}
+
+/**
  * @param {Array} events 事件流（只读）
  * @param {{now?:number, growthDays?:number, staleDays?:number}} opts
  */
@@ -224,6 +286,13 @@ export function examine(events = [], { now = Date.now(), growthDays = 30, staleD
 
   const model = deriveSelfCached(list, { growthDays })
   const ranked = Array.isArray(model?.ranked) ? model.ranked : []
+
+  // 1.1.0 收尾（用户 m04951）：判断被分给「人」之后，「你自己说过的话」那一段只剩关于世界的。
+  // 那一段最多摆几条由 persona 定（BELIEF_SHOWN），这里只把两边的实际条数摆出来，
+  // 让人一眼看出「人判断有没有把世界判断挤没」——这是唯一一处改完没实测过的副作用。
+  const personBeliefs = ranked.filter((b) => String(b?.who?.id ?? '') !== '').length
+  const worldBeliefs = Math.max(0, ranked.length - personBeliefs)
+  const beliefView = { person: personBeliefs, world: worldBeliefs, shown: Math.min(worldBeliefs, BELIEF_SHOWN), max: BELIEF_SHOWN }
 
   // 同一对判断可能被正反各报一次（detectTensions 两个方向都会看）——按无序对去重，别让一对占两行。
   const seenPairs = new Set()
@@ -286,6 +355,7 @@ export function examine(events = [], { now = Date.now(), growthDays = 30, staleD
     })))
     .slice(-HEALTH_LIST)
     .reverse()
+  const people = peopleStats(list, model)
 
   return {
     ok: true,
@@ -313,5 +383,9 @@ export function examine(events = [], { now = Date.now(), growthDays = 30, staleD
     stock: stockStats(list, weekFrom),
     // 0.9.9 收尾（用户 m03900）：说话有没有落到具体东西上。同样只报数。
     speech: speechStats(list, weekFrom),
+    // 1.0.9：认识人那几个数。一个都没有时整段不出现在返回值里。
+    // 1.1.0 收尾：一条判断都没有时不给这几个数，界面不摆零。
+    ...(ranked.length ? { beliefView } : {}),
+    ...(peopleEmpty(people) ? {} : { people }),
   }
 }

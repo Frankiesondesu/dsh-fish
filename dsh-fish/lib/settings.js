@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * settings.js —— 唯一配置入口
  *
@@ -120,27 +121,28 @@ export const DEFAULTS = {
   // 到点不一定开口；这里只剩频次与冷却（概率那套已按 issue #67 删除）。
   proactive: {
     enabled: false,       // 默认关；功能公开可见，但不替用户打开
-    maxPerDay: 2,         // 一天最多开几次空手回合
-    minIdleHours: 6,      // 距上一次记录不足这么久就不打扰
-    cooldownHours: 4,     // 两次之间至少隔多久
+    maxPerDay: 2,         // 一天最多开几次空手回合（设置页 0–12，跟着配置走）
+    quietMinutes: 360,    // 距上一次有人说话不足这么多分钟就不打扰（10–1440，默认 6 小时；
+                          // 1.0.8 起 minIdleHours/cooldownHours 退役，老键由 proactive.js 换算）
     // fork.41：每小时最多掷几次。2 = 每 30 分钟一次（原来的写死值）。
     // 调大只是「多叫醒她几次」，不代表她会说话——说不说由她在那一轮自己定。
     rollsPerHour: 2,
-    // 0.9.1：三项给「对话要靠工具才发得出去」的部署（比如宿主里另有插件把多个聊天接进这条
-    // 会话，再给她一个发送工具）。默认值和原来的行为一样。
-    sendTools: [],         // 这些工具调成功才算她开了口；空 = 只认正文
-    foldSilent: true,      // 没开口的一轮折成一行；一条会话用很久、上下文很大时可以关
-    idleCountsSeen: false, // 「他来过」（seen:）也算打断安静；她的对话不进事件流时要开
+    // 下面三项给「对话要靠工具才发得出去」的部署（比如宿主里另有插件把多个聊天接进这条会话，
+    // 再给她一个发送工具）。默认值和原来的行为一样。
+    sendTools: [],      // 这些工具调成功才算她开了口；空 = 只认正文
+    foldSilent: true,     // 没开口的一轮折成一行；一条会话用很久、上下文很大时可以关
+    idleCountsSeen: true, // 「他来过」（seen:）也算打断安静；2026-11-22 起默认开
     // 主动做事（2026-11-14，用户 m01237）：只在主动回合里多一个「做一件」的出口。
     // 默认关；消耗类另有日限/同件冷却/连续同类歇一周，规则真身在 lib/doing.js。
     allowDoing: false,
     // 兴趣门（2026-11-17，用户 m04366）：同一件事反复出现、七天没因它起过、
     // 劲儿到 0.9 才允许为它起一轮；一天最多一次。默认关，规则在 lib/interest.js。
     interestGate: false,
+    // 消耗类上限（2026-11-23，用户 m05101）：日限与滚动七天周限都可在设置里调；
+    // 0 次 = 不做，周限 0 = 不限。原来的「连着三次歇一周」由周限接替。
     consumePerDay: 1,
+    consumePerWeek: 3,
     itemCooldownDays: 3,
-    bingeLimit: 3,
-    bingeRestDays: 7,
     // 外部工具的分类（2026-11-14，用户 m01618）：工具名 → produce|consume|effect|self。
     // 没标的按 effect：不拦，也不自动当消耗类摆上桌。分类真身在 lib/doing.js。
     toolClasses: {},
@@ -216,6 +218,10 @@ export const DEFAULTS = {
   // 他这句话碰到她的旧判断时，摆不摆那一行（lib/cue.js，1.0.7）。
   // 关掉只是以后不再摆；已经发生的事情不动。
   cue: { enabled: true },
+  // 比对器的冷却（lib/match.js，1.0.8）：同一件事 × 同一份材料隔几天才允许
+  // 再摆一次。0 = 不冷却，上限 14。没有设置页入口——放上去反而会让人以为
+  // 这是「她多久想一次」的开关，那个不是它管的。
+  match: { cooldownDays: 3 },
 
   // 她的声音（2026-11-18，用户要在查看器里自己调）
   // 这是**环境层的默认值**：edge-tts 用哪副嗓子、平时多快多高多响。
@@ -233,9 +239,11 @@ export const DEFAULTS = {
   // 她的手（2026-11-20，用户「执行」）：操作那台备用手机的屏幕（lib/device.js）。
   // 走 adb 的**结构化动作**，绝不透传原始 shell——root 只在部署期用来把 adbd
   // 钉成 TCP 常驻（deploy/termux/adbd-persist.sh），她的运行时路径里没有 root。
-  // 安全闸是双名单：硬禁区（device.js 里写死，设置改不动：设置/安装器/电话/短信/
-  // 微信/QQ/支付宝）赢一切；操作区 allowApps 是用户圈的白名单，前台或目标不在
-  // 名单里一律拒。名单外她能 ask_owner 找你——人工门，不做 AI 审查。
+  // 平台闸（2026-11-22，用户定案）站在这些旋钮前面：只在住在手机上时可用，住在
+  // 电脑上一律拒——判据 onPhone() 看运行环境，不进设置。安全闸是双名单：硬禁区
+  // （device.js 里写死，设置改不动：设置/安装器/电话/短信/微信/QQ/支付宝）赢一切；
+  // 操作区 allowApps 是用户圈的白名单，前台或目标不在名单里一律拒。
+  // 名单外她能 ask_owner 找你——人工门，不做 AI 审查。
   device: {
     enabled: false,             // 默认关：这是唯一能碰到物理设备的工具，由用户打开
     adbPath: 'adb',             // adb 可执行文件；手机容器里装 android-tools，PC 端填 platform-tools 里 adb.exe 的完整路径
@@ -305,6 +313,32 @@ export const DEFAULTS = {
     backoffUntil: '',      // 内部用：风控/网络失败后退避到什么时候
   },
 
+  // 认识主人以外的其他人（2026-11-23，认识人 S2-a）
+  //
+  // 这个开关管的是**落盘**，不只是展示：关着的时候，她在群聊/外客那儿说的话一条都不留。
+  // 默认关——大多数人只有书房，开着也是空的；有群聊桥的人才需要打开。
+  //
+  // 打开之后落的也只是**她自己的话**（且已经过 exit 脱敏），别人的话一条都不进。
+  // 这四个数管的是「一天最多写多少到硬盘」，不决定「什么算认知」——
+  // 她真想写清一个人，走的是 growth_commit 那条路，不受这里约束。
+  people: {
+    others: {
+      enabled: false,      // 记录她自己说过的话（群聊 / 外客私聊）
+      perDayMax: 8,        // 一天最多几条（按人散开，8 条才轮得上 8 个人）
+      charMax: 300,        // 一条最多几字
+      perPersonPerDay: 1,  // 同一个人当天最多几条：要的是「今天和这人说过话」，不是十句
+      // 群里别人说的那一句（认识人 S2-b，2026-11-23，用户 m03903）。
+      // 和上面那颗是两个开关，因为动的东西不一样：上面记的是**她自己的话**，
+      // 这一颗记的是**别人的话**——写进 events.jsonl 就撤不回来（只能追加），
+      // 所以必须由人自己开，默认关。关着的时候和以前一模一样，一条都不留。
+      rememberOthers: false,
+      // 下面三个是 S2-b 的量闸，不走设置页：这是硬上限，不是旋钮。
+      othersPerDayMax: 5,
+      othersCharMax: 160,      // 对齐 HEAR_SNIPPET
+      othersPerPersonPerDay: 1,
+    },
+  },
+
   // 对话与会话（2026-10-23 加）
   // 一个侧栏会话聊到几百轮，上下文必然撑爆——不是"变慢"，是每轮为几十万字付费，
   // 最后直接失败。所以到点上换新会话，旧的改名留档（不删），原话搬几句过去。
@@ -348,6 +382,24 @@ export const DEFAULTS = {
     anchor: false,
   },
 
+  // 她留下的东西（2026-11-23，用户 m01320）。
+  //
+  // 条数上限（一天起一件、七天三件）是作品库的形状，不是设置项；
+  // 这里只放「一天最多几版」——原来写死 2，有人想让她一天多改几版，
+  // 她自己也会因为改不动而停在第二版（issue #176 里那条真机观察）。
+  works: {
+    // 一天最多几版，含当天留的第一版：2 = 留一件 + 改一版。
+    // 改版次数按本地日期数，跨天重置；范围 1–20（0 不采用：那等于当天不许留东西）。
+    versionsPerDay: 2,
+    // 每一版都留着，还是只留最后一版（2026-11-23，issue #176 / 用户 m01616）。
+    // 默认 true：现有用户的行为一点不变，旧版不覆盖。
+    // 改成 false 之后，改版会把上一版换掉（文件也删掉），台账只留当前一版；
+    // 「改过几次、哪几天改过」另记 rev / revDays，用来算一天最多几版。
+    // 为什么不做成默认只留最后一版：有人想留着东西长过来的样子，
+    // 一旦内置成默认，这部分人就没有开关可以关掉（晴猫在 issue #176 的意见）。
+    keepVersions: true,
+  },
+
   // 房间（2026-11-05，用户 m00304）
   // 群房按「建了多久」轮换，不按轮数：群和群的热度差几十倍，同一阈值要么小群
   // 永远换不了，要么热闹的群一天换三间。7 天是用户定的默认值；0 = 不轮换。
@@ -374,16 +426,20 @@ export const DEFAULTS = {
   // docBudget 是她身份文档的字数上限：超了不是报错，是**按优先级丢可选段**
   // （四条黑名单与"你是谁"永远不丢）。她记得越多，文档越该只留最要紧的。
   memory: {
-    docBudget: 2800,        // 身份文档字数预算（600–4000）；2026-10-25 从 1200 提到 1800；
+    docBudget: 3600,        // 身份文档字数预算；2026-10-25 从 1200 提到 1800；
                             // 2026-11-03 提到 2400：新增「这些天」与「上一个房间留的最后一句」两节之后，
                             // 1800 会挤掉「你被打脸过」（501 字），2000 也刚好差 268 字挤掉同一段。
                             // 实测四档：1800/2000 丢打脸，2200 反而丢「你对自己的说法」（更糟），
                             // 2400 一段不丢、余 167 字。数字不是品格，只是"别把已有的段挤掉"。
                             // 2026-11-14 提到 2800（用户 m00533 要求加预算）：新增「最近收过尾的」
                             // 一行之后，2400 的余量只剩 167 字，这句话一长就挤掉「你被打脸过」。
-                            // 不取 3000：多出的字没有段要放，预算越大越容易往里塞废话。
-                            // （同日第二轮：「还没收尾的」已从身份文档撤掉——它违反「别天天提醒，
-                            // 也别催」，只在醒的时候出现。所以 2800 现在留给的是收尾句的富余。）
+                            // 2026-11-24 提到 3600（用户 m05404 要求实测后再定，m05523 拍板）：
+                            // 1.1.0 长了两段——「你认识的{T}」（主人 + 3 个人 ≈ 267 字）和
+                            // 「你反复想起过的事」（真机 756 字）。用真机事件流灌进去量：
+                            // 不加人时全量 3107（2800 已在丢「更早以前」），摆满 3 个人是 3437，
+                            // 2800 要同时丢掉「你对自己的说法」361 与「更早以前」312 才装得下，
+                            // 而那两段正是「她是什么样的人」的硬材料。3600 = 3437 + 163 余量，
+                            // 留给日常还在长的一两句。不取 4000 以上：预算越大越容易往里塞废话。
     sleepEveryDays: 7,      // 每几天让她"想一想"一次（0 = 不主动想）
     selfWake: true,         // 醒来时没派活、桌上也没东西时，她可以自己找点事做（空醒，0.9.0）
     sleepKeep: 12,          // 她总共留多少条自述（超出后最早的折进「更早以前」）
@@ -488,6 +544,9 @@ export const DEFAULTS = {
   // 写入端口，等于给本机任何程序一个「以主人名义跟她说话」的入口。
   bridge: {
     port: 0,                // 0 = 不开；开了就绑 127.0.0.1
+    dirs: [],               // 桥建会话的目录（1.1.1）：只作登记条件，不当身份
+    claim: false,           // POST /claim（1.1.1）：默认关，开了还要 token
+    token: '',              // 与 /say 共用的桥令牌；空 = 不接受任何 HTTP 写入口令
   },
 }
 
@@ -516,6 +575,14 @@ const LIMITS = {
   'comment.scanEveryMin': [5, 720],
   'at.scanEveryMin': [1, 60],
   'at.perDayMax': [0, 100],
+  // 认识其他人（2026-11-23）：上限不是为了省空间，是为了别让一天几千字的群聊
+  // 把「她对这个人的印象」冲成流水账；下限 1 条，写 0 等于关，关这件事走 enabled。
+  'people.others.perDayMax': [1, 50],
+  'people.others.charMax': [50, 2000],
+  'people.others.perPersonPerDay': [1, 10],
+  // 留东西（2026-11-23，用户 m01320）：原来写死 2，改成可调。
+  // 下限 1：0 等于当天一件都不许留，那件事该走别的开关，不该藏在这里。
+  'works.versionsPerDay': [1, 20],
   'chat.rotateAfter': [0, 500],
   'chat.rotateWhenKB': [0, 5000],
   'chat.carry': [0, CARRY_MAX],
@@ -535,10 +602,15 @@ const LIMITS = {
   'tts.rate': [-50, 50],
   'tts.pitch': [-20, 20],
   'tts.volume': [0, 100],
-  // issue #69 / PR #76：卡面一直是 1–24，后端却放到 0–240，写进 0 等于关掉「安静多久」
+  // issue #69 / PR #76：卡面一直是 1–24，后端却放到 0–240，写进 0 等于关掉「安静多久」。
+  // 2026-11-22（用户 m00851）：新键按分钟，10 分钟–24 小时；老键保留给旧客户端。
+  'proactive.quietMinutes': [10, 24 * 60],
   'proactive.minIdleHours': [1, 24],
   // 2026-11-15：这一项原来不在 LIMITS 里（只有 proactive.js 自己夹 0–12），两边写法不一致，补进来对齐。
   'proactive.maxPerDay': [0, 12],
+  // 消耗类上限（2026-11-23，用户 m05101）：日限抬到 20、周限到 100；0 在日限是「不做」，在周限是「不限」。
+  'proactive.consumePerDay': [0, 20],
+  'proactive.consumePerWeek': [0, 100],
   // 自动备份（2026-11-14）：1 是最勤的档（一天一份）；0 不用留，关这件事走 enabled。
   'backup.everyDays': [1, 30],
   'backup.keep': [1, 60],
@@ -566,7 +638,13 @@ function setPath(obj, dotted, val) {
   cur[last] = val
 }
 
-function clampNum(v, [lo, hi], dflt) {
+/**
+ * @param {unknown} v
+ * @param {readonly number[]} range
+ * @param {number} dflt
+ */
+function clampNum(v, range, dflt) {
+  const [lo, hi] = range
   const n = Number(v)
   if (!Number.isFinite(n)) return dflt
   return Math.max(lo, Math.min(hi, n))
@@ -602,12 +680,17 @@ function fillDefaults(defaults, actual) {
  * 又需要知道某个开关，就读这里。没读过盘时是 null——调用方自己决定缺省值，
  * 别在这猜。
  */
+/** @type {import('./types.js').FishConfig | null} */
 let lastConfig = null
 export function configCache() {
   return lastConfig
 }
 
-/** 规范化 + 夹值。永远返回一个可用的完整配置。 */
+/**
+ * 规范化 + 夹值。永远返回一个可用的完整配置。
+ * @param {Record<string, any> | null} [raw]
+ * @returns {import('./types.js').FishConfig}
+ */
 export function normalizeConfig(raw = {}) {
   const cfg = fillDefaults(DEFAULTS, raw || {})
 
@@ -634,6 +717,11 @@ export function normalizeConfig(raw = {}) {
   cfg.diary = { ...DEFAULTS.diary, ...cfg.diary }
   cfg.diary.visible = Boolean(cfg.diary.visible)
   cfg.diary.enabled = Boolean(cfg.diary.enabled)
+
+  // 她留下的东西（2026-11-23，issue #176）：只把明确的 false 留下，其它值一律当 true。
+  // 老配置里没有这一项 = 保留每一版，和以前一样；读不出来的坏值也不该悄悄改成只留一版。
+  cfg.works = { ...DEFAULTS.works, ...(cfg.works && typeof cfg.works === 'object' && !Array.isArray(cfg.works) ? cfg.works : {}) }
+  cfg.works.keepVersions = cfg.works.keepVersions !== false
 
   // 黑名单：去重、去空、保序（用户以后往数组里 push 就行，加一条不用改代码）
   cfg.avoid = { ...DEFAULTS.avoid, ...cfg.avoid }
@@ -699,6 +787,25 @@ export function normalizeConfig(raw = {}) {
   cfg.at.lastScanAt = String(cfg.at.lastScanAt ?? '')
   cfg.at.backoffUntil = String(cfg.at.backoffUntil ?? '')
 
+  // 认识其他人（2026-11-23，认识人 S2-a）：两层的对象都要展开，
+  // 老配置里根本没有这一组，坏值一律退回 DEFAULTS（别让 "yes" 这种字符串当开关用）。
+  cfg.people = { ...DEFAULTS.people, ...(cfg.people && typeof cfg.people === 'object' && !Array.isArray(cfg.people) ? cfg.people : {}) }
+  cfg.people.others = {
+    ...DEFAULTS.people.others,
+    ...(cfg.people.others && typeof cfg.people.others === 'object' && !Array.isArray(cfg.people.others) ? cfg.people.others : {}),
+  }
+  cfg.people.others.enabled = Boolean(cfg.people.others.enabled)
+  // S2-b（2026-11-23，用户 m03903）：同一个严格化，坏值不当开关用。
+  cfg.people.others.rememberOthers = Boolean(cfg.people.others.rememberOthers)
+  // 量闸是硬上限，不开放成旋钮：写错类型或超出范围就退回默认，不让它变成「调大就能多存别人」。
+  const clampOther = (v, lo, hi, bad) => {
+    const n = Math.trunc(Number(v))
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : bad
+  }
+  cfg.people.others.othersPerDayMax = clampOther(cfg.people.others.othersPerDayMax, 1, 20, DEFAULTS.people.others.othersPerDayMax)
+  cfg.people.others.othersCharMax = clampOther(cfg.people.others.othersCharMax, 40, 400, DEFAULTS.people.others.othersCharMax)
+  cfg.people.others.othersPerPersonPerDay = clampOther(cfg.people.others.othersPerPersonPerDay, 1, 3, DEFAULTS.people.others.othersPerPersonPerDay)
+
   // 出门：只存一个布尔（老配置里没有这一组）
   cfg.outing = { ...DEFAULTS.outing, ...cfg.outing }
   cfg.outing.ack = Boolean(cfg.outing.ack)
@@ -707,6 +814,11 @@ export function normalizeConfig(raw = {}) {
 
   // 主动说话（0.8.1 本机实验）：布尔严格化 + 数值夹紧（夹紧规则真身在 proactive.js）
   cfg.proactive = { ...DEFAULTS.proactive, ...cfg.proactive }
+  // 2026-11-22（用户 m00851）：老配置只有 minIdleHours（小时），这里一次性换算成分钟。
+  // 新键存在时以新键为准；换算后仍按 10–1440 夹一次。
+  if (raw?.proactive?.quietMinutes === undefined && raw?.proactive?.minIdleHours !== undefined) {
+    cfg.proactive.quietMinutes = Math.round(clampNum(Number(raw.proactive.minIdleHours) * 60, [10, 24 * 60], 360))
+  }
   cfg.memory.selfWake = cfg.memory.selfWake !== false
   // 0.9.7 T1：回声开关。只认 true/false，缺省按开。写成字符串"false"也当开——
   // 这里不是解析用户意图的地方，界面只发布尔。
@@ -715,6 +827,15 @@ export function normalizeConfig(raw = {}) {
   cfg.interest = { enabled: cfg.interest?.enabled !== false }
   cfg.dream = { enabled: cfg.dream?.enabled !== false }
   cfg.cue = { enabled: cfg.cue?.enabled !== false }
+  // 比对器冷却：整数天，0–14；没写就是 3。只有 config.json 认这个键。
+  cfg.match = {
+    cooldownDays: cfg.match?.cooldownDays === '' || cfg.match?.cooldownDays === null || cfg.match?.cooldownDays === undefined
+      ? 3
+      : Math.round(clampNum(cfg.match.cooldownDays, [0, 14], 3)),
+    dayMax: cfg.match?.dayMax === '' || cfg.match?.dayMax === null || cfg.match?.dayMax === undefined
+      ? 2
+      : Math.round(clampNum(cfg.match.dayMax, [1, 5], 2)),
+  }
   cfg.proactive.enabled = Boolean(cfg.proactive.enabled)
 
   // 她的工具面：preset 名 trim（空 = 用宿主默认组合），allow 去重去空
@@ -740,6 +861,22 @@ export function normalizeConfig(raw = {}) {
   {
     const n = Math.round(Number(cfg.bridge.port))
     cfg.bridge.port = Number.isFinite(n) && n > 0 && n <= 65535 ? n : 0
+    // 桥的目录（1.1.1）：只接受非空字符串，去重、最多 20 条。这是「哪些目录里的
+    // 会话可能是桥建的」，**不是身份**——身份仍只认会话 id + 那一封来信 / /claim。
+    const dirs = Array.isArray(cfg.bridge.dirs) ? cfg.bridge.dirs : []
+    const seen = new Set()
+    cfg.bridge.dirs = dirs
+      .map((d) => String(d ?? '').trim())
+      .filter((d) => {
+        if (!d) return false
+        const k = d.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+        if (seen.has(k)) return false
+        seen.add(k)
+        return true
+      })
+      .slice(0, 20)
+    cfg.bridge.claim = cfg.bridge.claim === true
+    cfg.bridge.token = String(cfg.bridge.token ?? '').trim().slice(0, 512)
   }
 
   // 自动备份（2026-11-14）：开关布尔严格化，everyDays / keep 已由 LIMITS 夹过，
@@ -1010,10 +1147,15 @@ export function biliOn(cfg) {
   return cfg?.bili?.enabled !== false
 }
 
-/** 当前是否落在今天的活跃时间窗内 */
+/**
+ * 当前是否落在今天的活跃时间窗内
+ * @param {{ window?: string[] | null } | null | undefined} cfg
+ * @param {Date} [now]
+ */
 export function inWindow(cfg, now = new Date()) {
-  const [sh, sm] = cfg.window[0].split(':').map(Number)
-  const [eh, em] = cfg.window[1].split(':').map(Number)
+  const w = Array.isArray(cfg?.window) && cfg.window.length >= 2 ? cfg.window : DEFAULTS.window
+  const [sh, sm] = String(w[0]).split(':').map(Number)
+  const [eh, em] = String(w[1]).split(':').map(Number)
   const cur = now.getHours() * 60 + now.getMinutes()
   const start = sh * 60 + sm
   const end = eh * 60 + em
@@ -1067,3 +1209,4 @@ export async function configFileInfo(root) {
   const raw = await readJson(p.config, null)
   return { path: p.config, exists: raw !== null, keys: raw ? Object.keys(raw) : [] }
 }
+

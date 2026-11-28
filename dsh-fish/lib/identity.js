@@ -29,13 +29,14 @@ import { selfDocPath, catalogOf } from './selfdoc.js'
 import { fillOwner, pronounFor } from './pronoun.js'
 import { cwdOf, foldedRecallNote, isHerHome, toolSurfaceFor, visibleToolsOf } from './restrict.js'
 import { paths } from './store.js'
+import { whenHers, whenClaimed, underDir } from './claim.js'
 import { normalizeNote, notesPath } from './note.js'
 import { appointPath } from './appoint.js'
 import { activeOutingSync, bindOutingSession } from './outing.js'
 import { attachStreamScrub } from './scrub.js'
 import { deliverQueued } from './sessionnote.js'
 import { handoffArmed, handoffTextSync, markHandoffShown } from './handoff.js'
-import { cueFor } from './cue.js'
+import { flashFor } from './cue.js'
 
 /** 段名与顺序：放在宿主自己的段之后、`complete` 段之前（order 越大越靠后）。 */
 export const IDENTITY_SECTION = 'fish:identity'
@@ -285,9 +286,10 @@ export const WAKE_ORDER = 9250
 /**
  * 「这一刻会变的那几段」段（0.8.10，用户 m00315）。
  *
- * 她自己的身份文档里，有五段是逐轮、逐天、**每用完一次工具**都在变的：她自己说过的话、
- * 读到的一句话、被打脸过、对自己的说法，以及「我做过的事」（履历是从 `use:` 账现算的，
- * 她用一次 bili_look、写一张便条，这一节就多一行）。
+ * 她自己的身份文档里，有六段是逐轮、逐天、**每用完一次工具**都在变的：她自己说过的话、
+ * 读到的一句话、被打脸过、对自己的说法、「我做过的事」（履历是从 `use:` 账现算的，
+ * 她用一次 bili_look、写一张便条，这一节就多一行），以及「更早以前」（那句
+ * 「（还有 N 条更早的，没摆出来）」的 N 每多一条判断就 +1）。
  *
  * 它们原来夹在身份正文中间（靠前），一变，后面整条提示词的前缀缓存就作废：
  *   - 0.8.10 实测：那次唤醒 25,832 字符的提示词里，那四段合计约 1,442 字符，
@@ -312,6 +314,13 @@ const VOLATILE_HEADINGS = [
   // 2026-11-14（用户 m02511）：履历从 `use:` 账现算，她每用一次工具就多一行/换一行，
   // 却是她身份最靠前的一段——留下来会把她后面整条提示词每轮都带掉。
   '## 我做过的事',
+  // 2026-11-27（用户 m00465 拍板）：这一段只有一行字，却是全篇最会变的一行——
+  // 「（还有 N 条更早的，没摆出来）」的 N 在判断条数超过「总共留几条自述」之后
+  // 每多一条判断就 +1，她几乎每轮都会 `growth_commit`，于是 system prompt 第 1,300 字
+  // 附近每轮变一个字，后面两三千字的身份正文（手上有什么 / 上网 / 平常会做的事 /
+  // 被叫醒的时候 / 这个房间）连同更后面的工具段一起作废。
+  // 剪到 beliefs 之后，这句再变也只影响它自己后面那一小截。
+  '## 更早以前',
 ]
 
 /**
@@ -615,10 +624,10 @@ export function trimToolDocs(assembly, { log, tools } = {}) {
 }
 
 /**
- * 把她身份正文里「这一刻会变」的那四段剪出来。
+ * 把她身份正文里「这一刻会变」的那几段剪出来。
  *
- * 判据只看标题行：`## 你自己说过的话`（可能带括号补充）等四段整块搬走，
- * 其余原文一个字不动、顺序不变。剪完为空（没这四段）就原样返回。
+ * 判据只看标题行：`## 你自己说过的话`（可能带括号补充）等几段整块搬走，
+ * 其余原文一个字不动、顺序不变。剪完为空（一段都没有）就原样返回。
  *
  * @param {string|Function} text 身份正文（宿主可能给成 getter）
  * @returns {{stable:string, volatile:string}} volatile 为空串表示没剪
@@ -670,7 +679,7 @@ export function reorderForHer(assembly, { log, tools, quietForeign = false } = {
     return assembly
   }
   const rest = kept.filter((s) => s !== mine)
-  // 四段最容易变的从身份里剪出来，单列一段挂到最后：内容不少，只有尾巴在变。
+  // 会变的那几段从身份里剪出来，单列一段挂到最后：内容不少，只有尾巴在变。
   const cut = splitVolatileIdentity(mine.text)
   const target = cut.volatile ? { ...mine, text: cut.stable } : mine
   const at = rest.findIndex((s) => String(s?.name ?? '') === HOST_HARNESS_SECTION)
@@ -1221,7 +1230,7 @@ export function attachIdentity(agent, root, { frozen = '', herDir = '', log } = 
     remember(agent, 'section', sp.section({
       name: CUE_SECTION,
       order: CUE_ORDER,
-      text: () => fillOwner(cueFor(wakeSid, { root }), pronounFor(root)),
+      text: () => fillOwner(flashFor(wakeSid, { root }), pronounFor(root)),
     }))
     // 「本子上记着什么」目录段：排在 cue 之前（cue 才是最后一段）。
     // 平时没什么可报（便条/约定都空）就是空串，等于这一段不存在。
@@ -1352,10 +1361,35 @@ export function attachAwayGuard(agent, { root, herDir, log } = {}) {
  * 注册 `agent/created` 监听。**必须先于任何 agent 创建**（与工具面收窄同理），
  * 所以 index.js 里放在 ensureHer 之后、bootstrapHome 之前。
  *
+ * @param {any} ctx 宿主上下文
+ * @param {{ root?: string, herDir?: string, log?: (...a: any[]) => void, bridgeDirs?: string[] }} [opts]
  * @returns {() => void} 卸载函数；挂不上时返回一个空函数，不抛
  */
-export function registerIdentity(ctx, { root, herDir, log } = {}) {
+export function registerIdentity(ctx, { root, herDir, log, bridgeDirs = [] } = {}) {
   const state = { ok: false, applied: 0, why: '' }
+  const claimedIdentity = new WeakSet()
+  const claimHooked = new WeakSet()
+  const bridgeRoots = (Array.isArray(bridgeDirs) ? bridgeDirs : [])
+    .map((d) => String(d ?? '').trim())
+    .filter(Boolean)
+  // 认领（自动来信或 POST /claim 点名）之后把身份段补上。只补一次：
+  // 同一条会话可能先被自动来信认、又被桥显式 claim 一遍。
+  const attachClaimed = (ref) => {
+    const got = ref.deref()
+    if (!got || claimedIdentity.has(got)) return false
+    claimedIdentity.add(got)
+    const r = attachIdentity(got, root, { herDir, log })
+    if (r.ok) {
+      state.ok = true
+      state.applied += 1
+      log?.(`[dsh-fish] 身份段已挂进 system prompt（第 ${state.applied} 次·桥的会话）`, 'debug')
+    } else {
+      state.ok = false
+      state.why = r.why ?? 'unknown'
+      log?.(`[dsh-fish] 桥的会话身份段没挂上：${state.why}`)
+    }
+    return r.ok
+  }
   const onCreated = ({ agent } = {}) => {
     try {
       if (!herDir) return
@@ -1384,6 +1418,20 @@ export function registerIdentity(ctx, { root, herDir, log } = {}) {
       const starting = Boolean(outing && !outing.sessionId && !cwd)
       const isOuting = sidMatch || cwdMatch || starting
       if (!home && !isOuting) {
+        // 桥自建的会话（2026-11-23）：cwd 是她的屋子（或 `bridge.dirs` 里登记的
+        // 目录），id 不在册。先不挂——等第一封外面来的信把它认下来（lib/claim.js），
+        // 或桥用 POST /claim 显式点名（1.1.1），再把身份段补上。他自己开在这个
+        // 工作区的会话收的是本地客户端打的字，永远等不到那封信，不会误挂。
+        const inBridgeDir = Boolean(cwd) && bridgeRoots.some((d) => underDir(cwd, d))
+        if (agent && sid && !claimHooked.has(agent)) {
+          claimHooked.add(agent)
+          const ref = new WeakRef(agent)
+          whenClaimed(sid, () => attachClaimed(ref))
+        }
+        if (agent && sid && (flatPath(cwd) === flatPath(herDir) || inBridgeDir)) {
+          const ref = new WeakRef(agent)
+          whenHers(sid, herDir, () => attachClaimed(ref))
+        }
         if (outing) log?.(`[dsh-fish] 有条出门记录，但这条会话没对上：cwd=${cwd || '(空)'} sid=${sid || '(空)'}`)
         return
       }
@@ -1447,3 +1495,4 @@ export function registerIdentity(ctx, { root, herDir, log } = {}) {
     } catch { /* 已经卸载过 */ }
   }
 }
+

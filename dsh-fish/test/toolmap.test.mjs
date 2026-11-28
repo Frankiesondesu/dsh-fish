@@ -71,6 +71,12 @@ test('第三层：参数不复述，留在工具自己的说明里', () => {
   for (const [name, brief] of [['NOTE_BRIEF', NOTE_BRIEF], ['ASK_BRIEF', ASK_BRIEF]]) {
     assert.doesNotMatch(brief, /offset|filter|action:\s*"list"/, `${name} 不该再把枚举和分页写一遍`)
   }
+  // 2026-11-23（用户 m00686）：这三句原来在身份文档里与工具说明近逐字重复——
+  // growth_commit 的「只能新增」与「不返回设定」（`lib/capture.js:64,87`）、
+  // bili_sub 的「填进 from」（`lib/sub.js:422`）。她一次调用会看见两遍，规则只留工具那份。
+  assert.doesNotMatch(TOOL_BRIEF, /只能新增/, 'growth_commit 的追加规则不该在这里再写一遍')
+  assert.doesNotMatch(TOOL_BRIEF, /不返回设定/, '状态说明在工具自己的说明里')
+  assert.doesNotMatch(TOOL_BRIEF, /填进 from/, '字幕怎么接着读是 bili_sub 的参数说明')
   // 但「怎么动手」这一句要留着：告诉她去哪儿看，别猜。
   assert.match(TOOL_BRIEF, /自己的说明里/, '要指路，不能只说「不知道就猜」')
 })
@@ -82,11 +88,10 @@ test('说明书的字数：长不等于有用', () => {
   const briefs = [TOOL_BRIEF, RECALL_BRIEF, LETTER_BRIEF, NOTE_BRIEF, ASK_BRIEF,
     DREAM_BRIEF, SCHEDULE_BRIEF, SPEAK_BRIEF, DIARY_BRIEF, SLEEP_BRIEF]
   const total = briefs.reduce((n, s) => n + s.length, 0)
-  // fork：上限 2400→2450。TOOL_BRIEF 里 bili_zoom 的处境句（fork.35，她的原话需求）
-  // 比上游口径多 7 字；不为凑上游的数删真话。其余各段未动。
-  // 0.9.8 的 her_diary 按词找加了一段（+29 字），压掉重复措辞后回到 2450 以内。
-  // 合入上游 1.0.0 之后，工具简报多了 bili_sub / 折叠找回等几段真话，合计 2558 字；
-  // 上限挪到 2600，不为凑上游的数删真话（fork 一贯口径）。
+  // fork：上限随真话的累计一路挪（2400→2450→2600），不为凑上游的数删真话（fork 一贯口径）。
+  // 1.1.2 合并后：上游 1.0.9 S0.6 的三种形状 + her_people 段进来、重复的两句摘走，
+  // fork 侧 bili_zoom/her_stance 等处境句保留——实际合计见测试输出，余量不够就再挪上限，
+  // 不删 fork 那几段真话。
   assert.ok(total <= 2600, `全部说明书合计 ${total} 字，超过 2600 就该想想是不是又在写产品手册`)
   assert.ok(NOTE_BRIEF.length <= 240, `her_note 的说明书 ${NOTE_BRIEF.length} 字，太长了`)
 })
@@ -133,6 +138,8 @@ const MAP = [
   ['bili_sub', TOOL_BRIEF, /到底说了哪几句/],
   // 2026-11-18（用户 m01161）：立场清单得能核对来源，也能整条撤掉。
   ['her_stance', TOOL_BRIEF, /没底时/],
+  // 1.1.0（S3-c）：身份段只摆三个人、每人一行，想细看得有地方翻。
+  ['her_people', TOOL_BRIEF, /想细看谁/],
   ['her_recall', RECALL_BRIEF, /我记得有一次/],
   ['her_leave', LETTER_BRIEF, /什么时候想起它/],
   ['her_note', NOTE_BRIEF, /老在同一个地方绕/],

@@ -771,3 +771,265 @@ test('她一次读多少字幕：页面上两档可选，选完界面跟着变',
   sel.props.onChange({ target: { value: 'whole' } })
   assert.equal(selOf().props.value, 'whole', '选了整篇，界面上的值要跟着变')
 })
+
+// ---------------------------------------------------------------------------
+// 每日报告的日期条：收成两行（2026-11-24，用户 m01411 / m01579）
+// ---------------------------------------------------------------------------
+
+/** 往前数 n 天，写成 YYYY-MM-DD（含当天）。 */
+function daysBack(n, end = '2026-11-24') {
+  const out = []
+  const d = new Date(`${end}T00:00:00Z`)
+  for (let i = 0; i < n; i += 1) {
+    out.push(d.toISOString().slice(0, 10))
+    d.setUTCDate(d.getUTCDate() - 1)
+  }
+  return out
+}
+
+test('每日报告：最近十天在外面，更早的收进「选一个日子」，不再铺一长条', async () => {
+  const dates = daysBack(40)
+  const app = await mount({ state: stateWith(), tab: 'data', reports: { dates, date: dates[0], md: '正文' } })
+  const c = card(app.render(), '每日报告')
+  const dateBtns = findAll(c.node, (n) => n.type === 'button' && /^\d{4}-\d{2}-\d{2}$/.test(text(n)))
+  assert.deepEqual(dateBtns.map(text), dates.slice(0, 10), '只有最近十天是按钮')
+  assert.equal(
+    findAll(c.node, (n) => n.type === 'button' && /^(前|后)一天$/.test(text(n))).length, 0,
+    '前一天 / 后一天不要了（用户 m01579）',
+  )
+  assert.equal(findAll(c.node, (n) => n.type === 'select').length, 0, '40 份日子不再铺成一条长下拉（用户 m01711）')
+  assert.match(text(c.node), /共 40 份/, '总数写在旁边，不用数按钮')
+
+  // 更早的收在一颗按钮后面；没展开时页面上没有月历，也不占地方。
+  assert.ok(button(c.node, '选一个日子'), '更早的日子要有一个入口')
+  assert.equal(findAll(c.node, (n) => n.type === 'input' && n.props.type === 'date').length, 0, '没展开时不该有月历')
+  const openRow = findAll(c.node, (n) => Array.isArray(n.children) && n.children.some((x) => x && x.type === 'button' && text(x) === '选一个日子'))[0]
+  assert.ok(openRow, '入口要在自己那一行里')
+  assert.match(text(openRow), /近十天在上一行；更早的从这里挑/, '这一行要说明更早的日子去哪了')
+})
+
+test('每日报告：展开月历，一屏一个月，没报告的日子灰着且点不了', async () => {
+  const dates = daysBack(40)  // 2026-11-24 → 2026-10-16
+  const app = await mount({ state: stateWith(), tab: 'data', reports: { dates, date: dates[0], md: '正文' } })
+  button(card(app.render(), '每日报告').node, '选一个日子').props.onClick()
+  const c = card(app.render(), '每日报告')
+  assert.match(text(c.node), /2026 年 11 月/, '先落在正在看的那个月')
+  const dayBtns = findAll(c.node, (n) => n.type === 'button' && /^\d{1,2}$/.test(text(n)))
+  // dates 是连着 40 天：2026-11-01…24 都有报告，25…30 没有。
+  assert.deepEqual(dayBtns.map(text), Array.from({ length: 24 }, (_, i) => String(i + 1)),
+    '有报告的日子才是按钮（2026-11 里是 1 到 24 号）')
+  assert.ok(dayBtns.every((b) => typeof b.props.onClick === 'function'), '有报告的日子点得动')
+  const grey = findAll(c.node, (n) => n.type === 'span' && hasClass(n, 'dim') && /^\d{1,2}$/.test(text(n)))
+  assert.equal(grey.length, 6, '2026 年 11 月 30 天，24 天有报告，其余 6 天灰着')
+  assert.ok(grey.every((s) => typeof s.props.onClick !== 'function'), '没报告的日子不该能点')
+  const input = findAll(c.node, (n) => n.type === 'input' && n.props.type === 'date')[0]
+  assert.ok(input, '还要能直接写哪天')
+  assert.equal(input.props.defaultValue, dates[0], '日期框里先是正在看的那天')
+})
+
+test('每日报告：点月历里的日子，那天的报告直接打开，也能导出', async () => {
+  const dates = daysBack(15)  // 2026-11-24 → 2026-11-10
+  const restore = stubFetch({
+    '/reports': (path) => {
+      const date = String(path).split('date=')[1]
+      return { dates, date, md: `正文 ${date}` }
+    },
+  })
+  try {
+    const app = await mount({ state: stateWith(), tab: 'data', reports: { dates, date: dates[0], md: `正文 ${dates[0]}` } })
+    assert.match(text(card(app.render(), '每日报告').node), /点一个日期，那天的报告就在下面打开/, '没选之前先说清这块怎么用')
+    button(card(app.render(), '每日报告').node, '选一个日子').props.onClick()
+    const c = card(app.render(), '每日报告')
+    const day = findAll(c.node, (n) => n.type === 'button' && text(n) === '12')[0]
+    assert.ok(day, '2026-11-12 有报告，月历里要有这一格')
+    day.props.onClick()
+    await new Promise((r) => setTimeout(r, 0))
+    const after = card(app.render(), '每日报告')
+    assert.match(text(after.node), /正在看 2026-11-12/, '要说清现在看的是哪一天')
+    assert.match(text(after.node), /正文 2026-11-12/, '选完就把那天的报告打开，不用再点一次「展开报告」')
+    assert.ok(button(after.node, '导出报告'), '导出的还是当前这一天')
+    assert.doesNotMatch(text(after.node), /2026 年 11 月/, '选完就把月历收起来，别挡着报告')
+  } finally { restore() }
+})
+
+test('每日报告：直接写一个日期——没报告的那天跳到那个月，有报告的直接打开', async () => {
+  const dates = daysBack(40)
+  const restore = stubFetch({
+    '/reports': (path) => {
+      const date = String(path).split('date=')[1]
+      return { dates, date, md: `正文 ${date}` }
+    },
+  })
+  try {
+    const app = await mount({ state: stateWith(), tab: 'data', reports: { dates, date: dates[0], md: `正文 ${dates[0]}` } })
+    button(card(app.render(), '每日报告').node, '选一个日子').props.onClick()
+    let input = findAll(card(app.render(), '每日报告').node, (n) => n.type === 'input' && n.props.type === 'date')[0]
+    // 9 月一份报告都没有：不该硬打开一份空的，而是把月历翻过去——
+    // 让她看见「这个月她没醒过」，而不是以为按钮坏了。
+    input.props.onChange({ target: { value: '2026-09-03' } })
+    const sep = card(app.render(), '每日报告')
+    assert.match(text(sep.node), /2026 年 9 月/, '写到哪个月就翻到哪个月')
+    const sepDays = findAll(sep.node, (n) => n.type === 'button' && /^\d{1,2}$/.test(text(n)))
+    assert.equal(sepDays.length, 0, '9 月没有报告，一格能点的都没有')
+
+    // 有报告的那天：写完直接打开。
+    input = findAll(sep.node, (n) => n.type === 'input' && n.props.type === 'date')[0]
+    input.props.onChange({ target: { value: dates[20] } })
+    await new Promise((r) => setTimeout(r, 0))
+    const after = card(app.render(), '每日报告')
+    assert.match(text(after.node), new RegExp(`正在看 ${dates[20]}`), '写完就打开那一天')
+    assert.match(text(after.node), new RegExp(`正文 ${dates[20]}`))
+  } finally { restore() }
+})
+
+
+// ---------------------------------------------------------------------------
+// 看过的视频：搜索 / 挑一天 / 三类分开标（2026-11-24，用户 m01923）
+// ---------------------------------------------------------------------------
+
+function histSample() {
+  return {
+    total: 4,
+    groups: [
+      { date: '2026-11-20', items: [
+        { bvid: 'BV1aa411a7aa', title: '讲判断器的', up: '甲UP', how: 'watch' },
+        { bvid: 'BV1bb411b7bb', title: '讲别的东西', up: '乙UP', how: 'look' },
+      ] },
+      { date: '2026-11-19', items: [
+        { bvid: 'BV1cc411c7cc', title: '随便翻到的', up: '丙UP', how: 'browse' },
+        { bvid: 'BV1dd411d7dd', title: '另一条翻到的', up: '丁UP', how: 'browse' },
+      ] },
+    ],
+  }
+}
+
+/** 服务端那侧的形状：`?q=` 的每个词都要命中标题 / UP / BV（2026-11-24，用户 m02329）。 */
+function histQ(q) {
+  const sample = histSample()
+  const words = String(q || '').toLowerCase().split(/\s+/).filter(Boolean)
+  if (!words.length) return { days: 14, ...sample }
+  const groups = sample.groups.map((g) => ({
+    date: g.date,
+    items: g.items.filter((it) => {
+      const hay = `${it.title} ${it.up} ${it.bvid}`.toLowerCase()
+      return words.every((w) => hay.includes(w))
+    }),
+  })).filter((g) => g.items.length)
+  return { days: 14, total: groups.reduce((n, g) => n + g.items.length, 0), groups }
+}
+const wait = (ms = 0) => new Promise((r) => setTimeout(r, ms))
+
+test('看过的视频：三类分开标，搜索框只留对得上的，还能清掉', async () => {
+  const stop = stubFetch({ '/history': (path) => histQ(decodeURIComponent(/[?&]q=([^&]*)/.exec(path)?.[1] || '')) })
+  try {
+    const app = await mount({ state: stateWith(), tab: 'bili', hist: histSample(), histDays: 14 })
+    const all = text(card(app.render(), '看过的视频').node)
+    assert.match(all, /看过画面/, '抽帧看过的那条要标出来')
+    assert.match(all, /点开读过/, '她自己点开的单独一档')
+    assert.match(all, /只是翻到过/, '自动逛翻到的单独一档')
+    assert.match(all, /共 2 天 · 4 条/)
+
+    const box = findAll(field(app.render(), '找一条'), (n) => n.type === 'input')[0]
+    box.props.onChange({ target: { value: '判断器' } })
+    await wait(350)  // 输入是防抖的：300ms 之后才去问
+    const one = text(card(app.render(), '看过的视频').node)
+    assert.match(one, /讲判断器的/)
+    assert.doesNotMatch(one, /讲别的东西/, '没对上的不摆')
+    assert.match(one, /对上的 1 条/, '筛选后要说清对上了几条')
+
+    button(card(app.render(), '看过的视频').node, '清掉筛选').props.onClick()
+    await wait()
+    const back = text(card(app.render(), '看过的视频').node)
+    assert.match(back, /讲别的东西/, '清掉筛选要回来')
+    assert.match(back, /共 2 天 · 4 条/)
+  } finally { stop() }
+})
+
+test('看过的视频：换查询范围要清掉旧的「只看某一天」', async () => {
+  const stop = stubFetch({ '/history': () => histQ('') })
+  try {
+    const app = await mount({ state: stateWith(), tab: 'bili', hist: histSample(), histDays: 14, histPick: '2026-01-01' })
+    assert.match(text(card(app.render(), '看过的视频').node), /只看 2026-01-01/, '先摆着旧的选择')
+    // 旧的选中日在 14 天范围里根本不存在：换范围时必须清掉，否则永远是「0 条」
+    const sel = findAll(field(app.render(), '查多久的记录'), (n) => n.type === 'select')[0]
+    sel.props.onChange({ target: { value: '30' } })
+    await wait()
+    const after = text(card(app.render(), '看过的视频').node)
+    assert.doesNotMatch(after, /只看 2026-01-01/)
+    assert.match(after, /讲判断器的/)
+  } finally { stop() }
+})
+
+test('看过的视频：挑一天只看那天的；没记录的日子灰着点不了', async () => {
+  const app = await mount({ state: stateWith(), tab: 'bili', hist: histSample(), histDays: 14 })
+  button(card(app.render(), '看过的视频').node, '挑一天').props.onClick()
+  const open = card(app.render(), '看过的视频')
+  const days = findAll(open.node, (n) => n.type === 'button' && /^\d{1,2}$/.test(text(n)))
+  assert.deepEqual(days.map(text), ['19', '20'], '只有有记录的那两天能点')
+  // 没有记录的那几天是灰格子：span、没有 onClick
+  const gray = findAll(open.node, (n) => n.type === 'span' && n.props?.title === '这一天没有记录——没上网就没有这一条。')
+  assert.ok(gray.length >= 20, '11 月其余的日子都灰着')
+
+  days[1].props.onClick()
+  const one = card(app.render(), '看过的视频')
+  assert.match(text(one.node), /只看 2026-11-20/, '选完要说清只看哪一天')
+  assert.match(text(one.node), /讲判断器的/)
+  assert.doesNotMatch(text(one.node), /随便翻到的/, '别把别的天混进来')
+  assert.doesNotMatch(text(one.node), /2026 年 11 月/, '选完就把月历收起来')
+
+  const stop = stubFetch({ '/history': () => histQ('') })
+  try {
+    button(one.node, '清掉筛选').props.onClick()
+    await wait()
+    assert.match(text(card(app.render(), '看过的视频').node), /随便翻到的/, '清掉之后全回来')
+  } finally { stop() }
+})
+
+test('看过的视频：搜到一个都没有时说清是没有，不是没读到', async () => {
+  const stop = stubFetch({ '/history': (path) => histQ(decodeURIComponent(/[?&]q=([^&]*)/.exec(path)?.[1] || '')) })
+  try {
+    const app = await mount({ state: stateWith(), tab: 'bili', hist: histSample(), histDays: 14 })
+    const box = findAll(field(app.render(), '找一条'), (n) => n.type === 'input')[0]
+    box.props.onChange({ target: { value: '根本没有这个词' } })
+    await wait(350)
+    const empty = text(card(app.render(), '看过的视频').node)
+    assert.match(empty, /没有对得上的/, '要给出「换个词/放宽日子」的出口')
+    assert.doesNotMatch(empty, /还没?\s*有记录/, '不能说成没有记录')
+  } finally { stop() }
+})
+
+// ---------------------------------------------------------------------------
+// 成长天数（2026-11-25，用户 m00361 选 A）
+// 天数没有上限：走过成长周期就是 31、50、100 天。分母 growthDays 是「成长周期」
+// （7–180 可调的节奏参数），不是配额，所以不能拼成「31 / 30」——那看着像进度溢出。
+// ---------------------------------------------------------------------------
+
+test('成长天数：天数在前，周期是后面的小字；满期标「已满」，不写成 31 / 30', async () => {
+  const { render } = await mount({
+    state: stateWith({ day: 31, growthDays: 30, stage: 4, stageName: '整合', stageForced: true, pendingGate: null }),
+  })
+  const r = row(render(), '已成长天数')
+  assert.match(r.value, /^31 天/, `天数要在最前面：${r.value}`)
+  assert.match(r.value, /成长周期 30 天 · 成长期已满/, `走过周期要标「已满」：${r.value}`)
+  assert.doesNotMatch(r.value, /31\s*\/\s*30/, '别再写成进度条式的 31 / 30')
+  assert.match(r.tip, /不封顶/, `悬停要说清天数不封顶：${r.tip}`)
+})
+
+test('成长天数：周期改成 20 / 60 / 90 天，副注跟着变；没满期不写「已满」', async () => {
+  for (const g of [20, 60, 90]) {
+    const { render } = await mount({ state: stateWith({ day: 12, growthDays: g }) })
+    const v = row(render(), '已成长天数').value
+    assert.match(v, /^12 天/, `天数在前：${v}`)
+    assert.match(v, new RegExp(`成长周期 ${g} 天`), `周期要跟着配置变（${g} 天）：${v}`)
+    assert.doesNotMatch(v, /已满/, `第 12 天还没满 ${g} 天的周期：${v}`)
+  }
+})
+
+test('页头也按天数直接写，不再出现「x / y 天」', async () => {
+  const { render } = await mount({
+    state: stateWith({ day: 31, growthDays: 30, stage: 4, stageName: '整合', stageForced: true }),
+  })
+  const sub = findAll(render(), (n) => hasClass(n, 'sub')).map(text).join('')
+  assert.match(sub, /已成长 31 天/, `页头要给总天数：${sub}`)
+  assert.doesNotMatch(sub, /31\s*\/\s*30/, `页头别再写 31 / 30：${sub}`)
+})

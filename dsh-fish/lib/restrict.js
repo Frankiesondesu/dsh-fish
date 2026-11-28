@@ -42,7 +42,11 @@
  * 不开通用口。
  */
 
-import { resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { paths, rootDir } from './store.js'
+import { underDir, whenHers, rememberAgent, whenClaimed } from './claim.js'
+import { isHerSchedule, rememberSchedule, scheduleIdOf, targetSessionOf } from './schedules.js'
 import { homeFishTools, liveFishTools, sceneFishTools } from './toolreg.js'
 
 /**
@@ -61,6 +65,7 @@ export const FISH_TOOLS = Object.freeze([
   'her_recall', // 翻自己的旧事
   'her_stance', // 翻自己站住过的地方，看每条是哪几次长出来的（2026-11-18，只读）
   'her_diary', // 翻自己的日记（只读，issue #7）
+  'her_people', // 翻她认识的人：她怎么看这个人（1.1.0，只读）
   'her_leave', // 留一句话给他
   'her_note', // 把没做的事记到桌上（issue #22 乙档，2026-11-04）
   'her_appoint', // 跟他约一件几天后的事（通用预约簿，2026-11-08）
@@ -583,13 +588,6 @@ function normDir(p) {
   return process.platform === 'win32' ? s.toLowerCase() : s
 }
 
-/**
- * 判断这个 agent 是不是"她"。
- *
- * 判据用 **cwd** 而不是 sessionId：会话会轮换（`chat.rotateAfter`），
- * 轮换后 sessionId 变了，但 cwd 永远是她的屋子。用 sessionId 判断的话，
- * 轮换一次限制就悄悄失效了 —— 那是最难发现的那种 bug。
- */
 export function cwdOf(agent) {
   return (
     agent?.session?.header?.cwd ??
@@ -599,10 +597,149 @@ export function cwdOf(agent) {
   )
 }
 
+/**
+ * 「她是谁」的台账（2026-11-22，外部反馈：主会话被当成她）。
+ *
+ * 以前只按 cwd 认人：会话的 cwd 是她的屋子，就是她。可**屋子是共享目录**——
+ * 他本人也在「大肥鱼的家」这个工作区里开会话（DSH Go 手机端就这么误伤了）：
+ * 那条会话被当成她，工具面被收窄、身份段也挂上她的，`run_code`、`session_search`
+ * 全成了「这件事我做不了」。
+ *
+ * 所以判据改成**会话 id 优先，cwd 只给没有 id 的老宿主兜底**：
+ *   ① id 在台账里 → 是她，在哪儿都是她；
+ *   ② 有 id 但不在台账里 → 不是她，哪怕 cwd 一模一样；
+ *   ③ 宿主没给 id → 没法按 id 判，退回 cwd（旧行为）。
+ *
+ * 台账怎么来：
+ *   - 重启时 `seedHerSessions()` 从 home.json（sessionId / rotatedFrom / rotatedTo /
+ *     pressureRoomIds）与 channels.json（每间房）读回；
+ *   - 运行期由建会话的几条路（`asHerSession()`）认领——宿主的 `sc.create()` 会
+ *     **同步**发 `agent/created`，那一刻 create 还没返回、台账里不可能有这个 id，
+ *     只能在这段窗口里认。
+ *   - 拿到返回值以后 `rememberHerSession(id)` 补一笔，钩子要是晚到也认得出。
+ *
+ * 轮换不再需要「靠 cwd 兜底」：换房那条路在 create 前开了认领窗口，新 id 当场进台账。
+ */
+const herSessions = new Map() // 家目录 → Set(会话 id)：两个家同时开着也不能互相认领
+const equipped = new WeakSet() // 已经按她的白名单装备过的 agent：认领后重跑一次就够
+const herLoose = new Set() // 拿不到家时记的（测试、老调用方）：对哪个家都算
+const herCreating = new Map() // 家目录 → 正在建几条
+const herSeeded = new Set()
+
+function homeKey(herDir) {
+  return normDir(herDir)
+}
+
+function sessionSet(key) {
+  let set = herSessions.get(key)
+  if (!set) herSessions.set(key, set = new Set())
+  return set
+}
+
+/** 记下一条「她的会话」。宿主两处 id 写法不同，统一抹掉 `session-` 前缀（见 sidKey）。 */
+export function rememberHerSession(sessionId, herDir = '') {
+  const sid = sidKey(sessionId)
+  if (!sid) return
+  const key = homeKey(herDir)
+  if (key) sessionSet(key).add(sid)
+  else herLoose.add(sid)
+}
+
+export function forgetHerSession(sessionId, herDir = '') {
+  const sid = sidKey(sessionId)
+  if (!sid) return false
+  const key = homeKey(herDir)
+  let gone = false
+  if (key) gone = Boolean(herSessions.get(key)?.delete(sid)) || gone
+  gone = herLoose.delete(sid) || gone
+  return gone
+}
+
+/**
+ * 在这段里建出来的会话算她的。
+ *
+ * 只覆盖 `await fn()` 那一下：宿主的 create 在同一个 tick 里发 agent/created，
+ * 窗口开大了会把她屋里他随手开的会话也吞进来——那正是这次要修的毛病。
+ */
+export async function asHerSession(herDir, fn) {
+  // 兼容 `asHerSession(fn)`：拿不到家时按「哪个家都算」处理（只有测试与老调用方走这里）
+  if (typeof herDir === 'function') { fn = herDir; herDir = '' }
+  const key = homeKey(herDir)
+  herCreating.set(key, (herCreating.get(key) ?? 0) + 1)
+  try { return await fn() } finally {
+    const left = (herCreating.get(key) ?? 1) - 1
+    if (left > 0) herCreating.set(key, left)
+    else herCreating.delete(key)
+  }
+}
+
+/** 从她的台账读回历史会话 id（幂等；一个 root 只读一次，读坏了等于没读，不抛）。 */
+export function seedHerSessions(root) {
+  const base = String(root ?? '')
+  if (!base) return
+  const herDir = paths(base).herDir
+  const key = homeKey(herDir)
+  if (herSeeded.has(key)) return
+  herSeeded.add(key)
+  const read = (name) => {
+    try { return JSON.parse(readFileSync(join(paths(base).root, name), 'utf8')) } catch { return null }
+  }
+  const home = read('home.json')
+  for (const id of [home?.sessionId, home?.rotatedFrom, home?.rotatedTo, ...(Array.isArray(home?.pressureRoomIds) ? home.pressureRoomIds : [])]) {
+    rememberHerSession(id, herDir)
+  }
+  const channels = read('channels.json')
+  // channels.js 的 saveChannel 写的是 `{ version, list }`；历史版本与文档里还出现过
+  // 顶层数组 / `.channels` 两种形状。三种都认，否则重启后读回空表，桥的会话 id 全丢。
+  const rooms = Array.isArray(channels) ? channels
+    : Array.isArray(channels?.list) ? channels.list
+      : Array.isArray(channels?.channels) ? channels.channels : []
+  for (const row of rooms) rememberHerSession(row?.sessionId, herDir)
+}
+
+/** 测试用：清空台账（与 identity.js 的 resetIdentityCache 同一个口径）。 */
+export function resetHerSessions() {
+  herSessions.clear()
+  herLoose.clear()
+  herCreating.clear()
+  herSeeded.clear()
+}
+
+/**
+ * 判断这个 agent 是不是"她"。
+ *
+ * 会话会轮换（`chat.rotateAfter`），轮换后 sessionId 会变——所以不能只认
+ * 「home.json 里当下那一个 id」。换房那条路在 create 时认领（`asHerSession`），
+ * 新 id 当场记进台账，旧 id 也留着（那边还有历史对话）。
+ *
+ * 台账按**家**分开：同一个进程里开着两个家（两个工作区各一个实例）时，
+ * A 家的会话不能被 B 家认成自己人。
+ */
 export function isHerAgent(agent, herDir) {
   const want = normDir(herDir)
   if (!want) return false
+  const sid = agentSessionId(agent)
+  if (sid) {
+    if (herLoose.has(sid) || herSessions.get(want)?.has(sid)) return true
+    // 有 id 却不认识：只有「正建一条她的会话」那一下才算她。
+    const creating = (herCreating.get(want) ?? 0) + (herCreating.get('') ?? 0)
+    if (creating > 0 && normDir(cwdOf(agent)) === want) {
+      sessionSet(want).add(sid)
+      return true
+    }
+    return false
+  }
+  // 老宿主没给会话 id：没法按 id 判，退回 cwd（宁可漏收窄，也不把旧宿主上的她判成别人）。
   return normDir(cwdOf(agent)) === want
+}
+
+/** 这个会话 id 在不在她的台账里（按家分域；拿不到家时算「哪个家都算」）。 */
+export function isHerSessionId(sessionId, herDir = '') {
+  const sid = sidKey(sessionId)
+  if (!sid) return false
+  if (herLoose.has(sid)) return true
+  const key = homeKey(herDir)
+  return Boolean(key && herSessions.get(key)?.has(sid))
 }
 
 /**
@@ -645,7 +782,7 @@ export function isHerAnywhere(agent, herDir, extraDirs = []) {
  * @param {(msg: string, err?: unknown) => void} [opts.log]
  * @param {(info: object) => void} [opts.onResult] 记录"这次真的挂上没有"（给自检用）
  */
-export function registerToolRestrict(ctx, { herDir, extra = [], enabled = true, log, onResult, retryMs = 200, retryMax = 15, dream = false } = {}) {
+export function registerToolRestrict(ctx, { root = '', herDir, extra = [], enabled = true, log, onResult, retryMs = 200, retryMax = 15, dream = false, bridgeDirs = [] } = {}) {
   // 无论调用方传不传 onResult，模块级单例都要更新——自检读的是它。
   const __raw = onResult
   onResult = (r) => { report(r); try { __raw?.(r) } catch { /* ignore */ } }
@@ -710,6 +847,15 @@ export function registerToolRestrict(ctx, { herDir, extra = [], enabled = true, 
   herSeen = new WeakSet()
   let applied = 0
   let failed = ''
+  // 桥的目录（1.1.1，用户 m03155 / m03165）：只用作「这条会话可能是桥建的」的登记
+  // 条件，**不再把 cwd 当身份**。命中目录 + 第一封外面来的信才认；他本人开在同一
+  // 目录里的普通会话没有那封信，永远等不到认领。
+  const bridgeRoots = (Array.isArray(bridgeDirs) ? bridgeDirs : [])
+    .map((d) => String(d ?? '').trim())
+    .filter(Boolean)
+  const inBridgeDir = (p) => bridgeRoots.some((d) => underDir(p, d))
+  // 显式认领（POST /claim）只登记一次：认领时重跑 onCreated，不能又挂一遍。
+  const claimHooked = new WeakSet()
 
   const onCreated = ({ agent } = {}) => {
     // 白名单读当下的那一份（2026-11-11）：设置存盘后 refreshToolRestrict 会先换好
@@ -729,7 +875,42 @@ export function registerToolRestrict(ctx, { herDir, extra = [], enabled = true, 
       refreshFrom(agent)
     } catch { /* 拿不到就算了，界面会退回只查拼写 */ }
     try {
-      if (!isHerAgent(agent, herDir)) return
+      const sid0 = agentSessionId(agent)
+      const hers = isHerAgent(agent, herDir)
+      if (!hers) {
+        // 桥自建的会话（2026-11-23）：cwd 是她的屋子（或登记在 `bridge.dirs` 里的
+        // 某个目录），id 却不在这家的台账里。先不挂身份、不收窄——他自己在这个工作区
+        // 里开的会话也长这样，1.0.7 就是把它误当成她。等第一封「外面来的信」
+        // （turns.js 判来源 → lib/claim.js），认下来再跑一遍这里的装备；他自己打的字
+        // 不会有那封信，桥也可以用 POST /claim 显式点名（1.1.1）。
+        if (agent && sid0) {
+          rememberAgent(sid0, agent)
+          if (!claimHooked.has(agent)) {
+            claimHooked.add(agent)
+            const ref = new WeakRef(agent)
+            whenClaimed(sid0, () => {
+              const got = ref.deref()
+              if (!got) return false
+              rememberHerSession(sid0, herDir)
+              onCreated({ agent: got })
+              return true
+            })
+          }
+          const here = normDir(cwdOf(agent))
+          if (here && (here === normDir(herDir) || inBridgeDir(here))) {
+            const ref = new WeakRef(agent)
+            whenHers(sid0, herDir, () => {
+              const got = ref.deref()
+              if (!got) return
+              rememberHerSession(sid0, herDir)
+              onCreated({ agent: got })
+            })
+          }
+        }
+        return
+      }
+      if (!agent || equipped.has(agent)) return
+      equipped.add(agent)
       // 记下这个她（issue #58）：「到手」按她这条会话的工具表现算，不沿用上一个 agent 的。
       rememberHer(agent)
       const scopedTools = agent?.ctx?.tools
@@ -851,6 +1032,13 @@ export function registerToolRestrict(ctx, { herDir, extra = [], enabled = true, 
           const disposeGuard = scopedTools.guard((exec) => {
             const name = exec?.name
             if (!name || rt.allowSet.has(name)) return undefined
+            // 兜底认领（2026-11-22）：老宿主在建会话那一刻可能还没给 id，创建时只能
+            // 按 cwd 认下来。等到第一次调用时 id 已经在了，补记一笔——之后按 id 认，
+            // 不用再靠 cwd。守卫只挂在她自己的 agent 上，这么记不会误收别人。
+            try {
+              const gsid = agentSessionId(exec?.agent)
+              if (gsid) rememberHerSession(gsid, herDir)
+            } catch { /* ignore */ }
             if (blocked < 20) {
               blocked += 1
               // 2026-10-29（用户 m02241）：以前只写工具名，没有会话 id、也没有实参。
@@ -903,6 +1091,45 @@ export function registerToolRestrict(ctx, { herDir, extra = [], enabled = true, 
         rt.knifeKey = names.join('\n')
         try { old?.() } catch { /* ignore */ }
         return dispose
+      }
+      // ---- 宿主的闹钟：改之前先核一次归属（2026-11-24） ----
+      // 事故：装了两条鱼的人，她那边的会话拿 `schedule_edit` 把另一位（廿八）的
+      // 读书闹钟一起改指到自己窗口，到点宿主把写给廿八的指令投进了她的会话。
+      // 宿主任务没有 owner 字段、改 target 也不校验归属；这里只守住她伸出去的手：
+      //   - 改（edit）之前核一次：本子里记过、或当前 target 是她的会话，才放行；
+      //   - 建（create）成功时把 id 记进本子，给「new_once 的保留会话还没进台账」留条路。
+      // tools.guard 是同步的、不能 await 宿主服务，所以走 tools/pre-execute 瀑布。
+      const rootBase = root || rootDir()
+      if (allow.includes('schedule_edit')) {
+        try {
+          const scheduleSvc = (() => { try { return ctx.get?.('schedule') } catch { return undefined } })()
+          const offPre = agent.ctx.on?.('tools/pre-execute', async (exec, next) => {
+            if (String(exec?.name ?? '') !== 'schedule_edit') return next()
+            const sid = String(exec?.arguments?.id ?? '')
+            if (!sid) return next()
+            let mine = true
+            try {
+              mine = await isHerSchedule({ root: rootBase, id: sid, herDir, service: scheduleSvc, isHerSessionId })
+            } catch { mine = true }
+            if (mine) return next()
+            say(`[dsh-fish] 挡下了一次不是她的闹钟：${sid} · session=${agentSessionId(agent) || '?'}`)
+            return { kind: 'deny', reason: '这条不在我这儿，我改不了。' }
+          })
+          if (typeof offPre === 'function') agent.ctx.effect?.(() => offPre())
+        } catch (err) {
+          say(`[dsh-fish] 闹钟归属这道没挂上：${String(err?.message ?? err).slice(0, 160)}`)
+        }
+      }
+      if (allow.includes('schedule_create')) {
+        try {
+          const offRes = agent.ctx.on?.('tools/result', (exec, result) => {
+            if (String(exec?.name ?? '') !== 'schedule_create' || result?.isError) return
+            const id = scheduleIdOf(result?.value)
+            if (!id) return
+            rememberSchedule(rootBase, id, targetSessionOf(result?.value))
+          })
+          if (typeof offRes === 'function') agent.ctx.effect?.(() => offRes())
+        } catch { /* ignore */ }
       }
       try {
         // 2026-11-11（用户拍板的 B 方案）：名字没齐时不再「整段不收窄」。
@@ -1435,3 +1662,4 @@ function report(r) {
     guard: Boolean(r?.guard),
   }
 }
+

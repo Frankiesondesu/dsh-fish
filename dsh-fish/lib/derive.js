@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * derive.js —— 纯函数：把事件流算成「此刻的她」
  *
@@ -11,6 +12,9 @@ import { idTime, detectSelfMod, tsMs, isContactEvent } from './schema.js'
 import { parseRefusal, REACTIONS, REACTION_HURTS, CONCEDE_WINDOW_MS, isConcede } from './refuse.js'
 // 评论区里别人的话（2026-10-24）：只借两个纯函数，derive 不反过来被 voices 依赖。
 import { findEcho, VOICE_FRESH_DAYS } from './voices.js'
+// S3-a（1.1.0）：她认识的人。people.js 只依赖 schema/guess，不回头 import derive，
+// 所以这条是单向的（isGuess 也因此被挪进 lib/guess.js，避免 people ↔ derive 成环）。
+import { peopleOf, PEOPLE_MAX } from './people.js'
 
 export const DAY_MS = 86_400_000
 export const STAGE_NAMES = ['信任', '自主', '主动', '整合']
@@ -312,25 +316,99 @@ export function polarity(text = '') {
   return NEG_CHARS.test(String(text).replace(NON_NEG_WORDS, '')) ? -1 : 1
 }
 
+// 2026-11-23（1.1.0 S3-a）：`isGuess` 挪到 `lib/guess.js`——`lib/people.js` 也要用它，
+// 而 derive 要 import people（算「认识了谁」），留在原地就是循环依赖。
+// 这里 re-export 保持旧引用点（`lib/persona.js` 与既有测试）不变。
+export { isGuess } from './guess.js'
+
+/** 「这两句说的是不是同一个对象」——配对键（S0.6 第一步）。 */
+function sameObject(a, b) {
+  const ta = String(a?.topic ?? '').trim()
+  const tb = String(b?.topic ?? '').trim()
+  if (ta && tb && ta === tb) return 'topic'
+  const ia = String(a?.who?.id ?? '').trim()
+  const ib = String(b?.who?.id ?? '').trim()
+  if (ia && ib && ia === ib) return 'who'
+  const na = String(a?.who?.name ?? '').trim()
+  const nb = String(b?.who?.name ?? '').trim()
+  if (!ia && !ib && na && nb && na === nb) return 'name'
+  return ''
+}
+
+function objectKeys(b) {
+  const out = []
+  const t = String(b?.topic ?? '').trim()
+  if (t) out.push(`t:${t}`)
+  const id = String(b?.who?.id ?? '').trim()
+  if (id) out.push(`i:${id}`)
+  else {
+    const nm = String(b?.who?.name ?? '').trim()
+    if (nm) out.push(`n:${nm}`)
+  }
+  return out
+}
+
+/** 两条判断相距多少天；有一头不是时间就返回 null（不知道，就不替她算先后）。 */
+function gapDaysOf(a, b) {
+  const x = Date.parse(String(a?.since ?? ''))
+  const y = Date.parse(String(b?.since ?? ''))
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  return Math.abs(y - x) / DAY_MS
+}
+
+/** 事件上的「谁说的」洗一遍；没有就是 null，绝不编一个。 */
+function whoOfBelief(ev) {
+  const id = String(ev?.who?.id ?? '').trim()
+  const name = String(ev?.who?.name ?? '').trim()
+  if (!id && !name) return null
+  return { id, name }
+}
+
 /**
- * @returns {Array<{a:object,b:object,sim:number,at:string}>} 最多 limit 条，按相似度降序
+ * 找「两句不能同时算数」的对。
+ * 每条带 `severity`：`solid`（同一个对象配上的，或全句相似度真的过了 minSim）与
+ * `suspect`（没有对象、只过了长句补贴线的）——后面这一档只配拿出来问一句，不配断言。
+ *
+ * @returns {Array<{a:object,b:object,sim:number,at:string,severity:'solid'|'suspect'}>} 最多 limit 条，solid 在前、再按相似度降序
  */
-export function detectTensions(beliefs = [], { minSim = 0.5, limit = 3, measure = 'idf', minWeight = 35 } = {}) {
+export const TENSION_DRIFT_DAYS = 30
+/**
+ * 同一个人的两种描述，隔开这么久才算「看法变了」（2026-11-24，用户 m05215 拍板「放行同对象」）。
+ * 隔一天就说她改了口，只会让她觉得自己的每一次观察都在互相打架。
+ */
+export const PERSON_DRIFT_MIN_DAYS = 7
+/** 挨得近算「对不上」；搁过这么久还没定，就降成一行（同 lib/stance.js 的 CONFLICT_QUIET_DAYS）。 */
+export const TENSION_QUIET_DAYS = 14
+const TENSION_QUIET_MS = TENSION_QUIET_DAYS * DAY_MS
+
+// （1.1.2 合并注：fork.40 给本函数加的 measure='idf'/minWeight 尺子在这里退役——
+//  上游 1.0.9 把配对逻辑整个重做（对象键 + 极性 + 时间分型 solid/suspect + drift/clash），
+//  下面的函数体已全是上游的变量与判据；fork.40 的动机「该响的响、不该响的沉默」
+//  由上游这次重做承接（真机 33 判断 528 对全哑 → 现在能分型地响）。mentions 的尺子不动。）
+export function detectTensions(beliefs = [], { minSim = 0.5, limit = 3, driftDays = TENSION_DRIFT_DAYS } = {}) {
   // 2026-10-27（issue #3）：两两全比是 O(n²)，而相似度 ≥ minSim 必然共享至少一个
-  // 二元组（inter ≥ minSim/2 * min(|A|,|B|) > 0）。用倒排索引只枚举「共享二元组」的
-  // 候选对，再算完整 Dice；长度上界再剪一层。判定口径、同分顺序与输出不变。
+  // 二元组。用倒排索引只枚举「共享二元组」的候选对，再算完整 Dice；长度上界再剪一层。
+  //
+  // 2026-11-22（S0.6，用户 m01298 逐条拍板）：配对键从「全句 Dice」换成「同一个对象」。
+  // 旧的 minSim = 0.5 是从 lib/stance.js 的 CONFLICT_SIM 搬来的，那边比的是几个字的
+  // 短串；搬到 167 字的全句上永远碰不到——真机 33 条判断、528 对、命中 0，
+  // 「你有两句话对不上」这一段从上线起一次都没响过。改成三步：
+  //   ① 同一个对象（topic / who.id / who.name）的两句只要方向相反就配对，不比字面相似度。
+  //      它们可能一个字都不重合（「他经常熬夜」与「他作息很规律」），倒排索引枚举不到，
+  //      所以对象分组单独补候选。
+  //   ② 没有对象的仍退回全句相似度，但阈值按句长归一——长句天然更难共享二元组，
+  //      同一个 0.5 对 90 字和 306 字不是同一个严格度。
+  //   ③ 配上之后再看两条隔了多久：隔得远是「改了口」（正常的认识更新），挨得近才是「对不上」。
+  //      时间解析不出来就当不知道，一律按「对不上」（旧行为），不崩也不猜。
+  // 已知边界：「经常熬夜」与「作息很规律」语义相反但极性相同（都不含否定词），
+  // 正则判不出来。宁可漏判，也不拿词表去猜语义。
   const ratio = (2 - minSim) / minSim
   const items = beliefs.map((b) => {
     const c = stripNegation(b.text)
     return { b, c, grams: bigrams(c) }
   })
   const n = items.length
-  // fork.40：判"算不算矛盾"改用与 mentions 同一把尺子（共享片段的稀有度之和）。
-  // 实测她 63 条判断里，极性相反的对最高只有 17.4 权重——**她确实还没自相矛盾**，
-  // 所以换尺度之后 tensors 仍是空，这是"正确地沉默"，不是漏判。
-  const df = new Map()
-  for (const it of items) for (const g of it.grams.keys()) df.set(g, (df.get(g) ?? 0) + 1)
-  const idfOf = (g) => Math.log((n + 1) / ((df.get(g) ?? 1) + 1))
+  // （fork.40 的 idf 尺子已随上游 1.0.9 的配对重做退役，见函数签名处的合并注。）
   const index = new Map()
   items.forEach((it, i) => {
     for (const g of it.grams.keys()) {
@@ -348,45 +426,89 @@ export function detectTensions(beliefs = [], { minSim = 0.5, limit = 3, measure 
       for (const j of arr) if (j > i) pairs.add(i * n + j)
     }
   }
+  // 同一个对象的每一对都要进候选，哪怕一个字都不重合。分组通常只有几条，代价可忽略。
+  const byObject = new Map()
+  items.forEach((it, i) => {
+    for (const key of objectKeys(it.b)) {
+      let arr = byObject.get(key)
+      if (!arr) byObject.set(key, (arr = []))
+      arr.push(i)
+    }
+  })
+  for (const arr of byObject.values()) {
+    for (let x = 0; x < arr.length; x++) {
+      for (let y = x + 1; y < arr.length; y++) pairs.add(arr[x] * n + arr[y])
+    }
+  }
   const hits = []
   for (const key of pairs) {
     const i = Math.floor(key / n), j = key % n
-    const { b: a, c: ca, grams: ga } = items[i]
+    const { b: a, grams: ga } = items[i]
     const { b, c: cb, grams: gb } = items[j]
     if (cb.length < 4) continue
-    if (polarity(a.text) === polarity(b.text)) continue
-    const lo = Math.min(ga.size, gb.size)
-    const hi = Math.max(ga.size, gb.size)
-    // 长度比只在 dice 模式下有意义（它是 dice 的上界约束）
-    if (measure !== 'idf' && hi > lo * ratio) continue
+    if (!a || !b) continue
+    // 1.1.0 审计（2026-11-24）：两条各自明确说了一个人，而且不是同一个人——绝不能配成一对。
+    // 老王和小周各说一句、两句都带否定词、句子又短，全句相似度很容易过线，
+    // 于是被当成「她对同一件事前后矛盾」断言出来，而那其实是两个人。
+    // 这个判断比任何相似度都硬，所以放在极性之前：不看字面，先看说的是谁。
+    // `objectKeys` 给的是一组键（topic / who.id / who.name 各算一个），不是单个字符串。
+    // 两边都有键、且一个都不重合，就是两个不同的人（或两件不同的事）——绝不能配成一对。
+    const keyA = objectKeys(a)
+    const keyB = objectKeys(b)
+    if (keyA.length && keyB.length && !keyA.some((k) => keyB.includes(k))) continue
+    const object = sameObject(a, b)
+    const samePol = polarity(a.text) === polarity(b.text)
+    // 2026-11-24（用户 m05215「放行同对象」）：说的是同一个人时，方向相同也算得出一条。
+    // 「他总在半夜才回话」和「他作息挺规律」都不带否定词，而极性闸在对象判定之后会把这类
+    // 观察更新永久挡在外面——它恰恰是「发现这个人是什么样」最常见的一类。
+    // 代价是同一个人两句互不冲突的描述也会被摆一次，所以这两条只进「说法变过」并标 suspect，
+    // 不进「对不上」，也不替她断言谁对。
+    if (!object && samePol) continue
     const sim = dice(ga, gb)
-    if (measure === 'idf') {
-      // 剥掉否定词后完全一样 = 同一件事的两种说法，直接算矛盾（短句也认，
-      // 因为小语料里 idf 会归零，光靠权重会漏掉短句）
-      if (ca === cb) {
-        // 命中，跳过权重判断
-      } else {
-        const [small, large] = ga.size <= gb.size ? [ga, gb] : [gb, ga]
-        let w = 0
-        for (const g of small.keys()) {
-          if (!large.has(g)) continue
-          w += idfOf(g)
-          if (w >= minWeight) break
-        }
-        if (w < minWeight) continue
-      }
-    } else if (sim < minSim) continue
+    if (!object) {
+      const lo = Math.min(ga.size, gb.size)
+      const hi = Math.max(ga.size, gb.size)
+      if (hi > lo * ratio) continue
+      const len = Math.max(String(a.text ?? '').length, String(b.text ?? '').length)
+      if (sim < minSim * (1 - Math.min(0.4, len / 800))) continue
+    }
+    // 2026-11-24（外部报告续）：一条「对不上」硬不硬，得能分开。
+    // 同一个对象配上的（说的是同一个人/同一个题目）是硬的；没有对象的，只有全句相似度
+    // 真的过了 minSim 才算硬。只过了上面那条「长句补贴线」的（100 字的句子在 minSim=0.5
+    // 时实际门槛 0.4375）标成 suspect：它可能只是两句话字面上撞了几个词，不该拿去跟
+    // 「说的是同一个人、方向还反着」那一类并列断言。
+    const personDrift = Boolean(object) && samePol
+    const solid = personDrift ? false : Boolean(object) || sim >= minSim
+    const gap = gapDaysOf(a, b)
+    // 同一个人的两种描述：隔得近的多半只是这次说的角度不同，不当成「看法变了」；
+    // 隔开一周以上才摆出来（用户 m05215 接受的代价：偶尔会多问一句）。
+    if (personDrift && !(gap !== null && gap >= PERSON_DRIFT_MIN_DAYS)) continue
+    const kind = personDrift || (gap !== null && gap >= driftDays) ? 'drift' : 'clash'
     hits.push({
-      i, j, sim,
+      i, j, sim, object: object || '', solid, kind,
+      gapDays: gap === null ? null : Number(gap.toFixed(1)),
       item: {
         a: { id: a.id, text: a.text, since: a.since },
         b: { id: b.id, text: b.text, since: b.since },
         sim: Number(sim.toFixed(2)),
         at: b.since || a.since,
+        object: object || '',
+        severity: solid ? 'solid' : 'suspect',
+        kind,
+        gapDays: gap === null ? null : Number(gap.toFixed(1)),
       },
     })
   }
-  hits.sort((x, y) => y.sim - x.sim || x.i - y.i || x.j - y.j)
+  // 同一个对象配上的对证据更硬（不是「字面像」，是「说的是同一个人」），排在前面；
+  // 同分仍按 (i, j)，保证同一次输入出来永远是同一个顺序（测试与 persona 都靠这个）。
+  // 2026-11-24：硬的对（solid）永远排在拿不准的（suspect）前面，哪怕后者的 sim 更高——
+  // persona 只用 tensions[0]，不能让它拿一条字面撞词的对去断言「两句话对不上」。
+  hits.sort((x, y) => {
+    const sx = x.item.severity === 'suspect' ? 0 : 1
+    const sy = y.item.severity === 'suspect' ? 0 : 1
+    const ox = x.item.object ? 1 : 0, oy = y.item.object ? 1 : 0
+    return sy - sx || oy - ox || y.sim - x.sim || x.i - y.i || x.j - y.j
+  })
   // issue #67 / PR #75：同一句话说过三遍时，每一遍都会和反面那句配成一对。
   // 不去重的话，总数会把一处矛盾数成三处，前几个位置也可能被同一对占满。
   // 按两句原话的无序对去重，留第一次出现的那对（顺序不变，第一处不变）。
@@ -426,6 +548,14 @@ export const SOLID_VERIFIED = 2
  * 本来也已经不在她当下的思考里了。太窄会让「说过一次就很重要的那种话」掉得太快。
  */
 export const SOLID_STALE_DAYS = 90
+
+/**
+ * 「两次提到是不是同一件事」的长短比上限（2026-11-22，用户 m00360 第 6 条）。
+ *
+ * Dice ≥ 0.6 要求 2*min/(sum) ≥ 0.6，即长短比 ≤ 2.33；给 2.4 留余量。
+ * 比这更悬殊的两句，本来也不像在说同一件事。
+ */
+export const MENTION_MAX_RATIO = 2.4
 
 export function clampInt(v, lo, hi, dflt) {
   const n = Number(v)
@@ -502,68 +632,109 @@ export function growthDay(events, now = Date.now()) {
  */
 const BIGRAM_CACHE_MAX = 2000
 const bigramCache = new Map()
+/**
+ * 每张二元组表的计数总和（sum of counts，不是去重后的 size）。
+ *
+ * 2026-11-24：dice 原来每次都把两边完整走一遍求 total，实测占 deriveSelf 的 73%
+ * （6389 条事件 ≈ 2.7 秒）。表本身是 bigrams() 建出来、只读共享的，总和可以在
+ * 建表时顺手算好——同一张表被反复拿去比时不重复数。
+ * 用 WeakMap 挂在表上，不动 Map 本身（表是缓存共享的，不能往里塞字段）。
+ */
+const bigramTotals = new WeakMap()
 
 function bigrams(s) {
   const key = String(s ?? '')
   const hit = bigramCache.get(key)
   if (hit) return hit
   const m = new Map()
+  let total = 0
   for (let i = 0; i < key.length - 1; i++) {
     const g = key.slice(i, i + 2)
     m.set(g, (m.get(g) || 0) + 1)
+    total++
   }
+  bigramTotals.set(m, total)
   // 先进先出：账本里的句子会一直重复出现，最老的那些（换掉的旧话）自然被挤出去
   if (bigramCache.size >= BIGRAM_CACHE_MAX) bigramCache.delete(bigramCache.keys().next().value)
   bigramCache.set(key, m)
   return m
 }
 
-/** 二元组总数（dice 的分母用它，别每次重算） */
-function gramTotal(g) {
-  let n = 0
-  for (const [, c] of g) n += c
-  return n
+/** 表里的二元组计数总和；不是 bigrams() 建的表（测试夹具）按需算一次再记下。 */
+function totalOf(g) {
+  const cached = bigramTotals.get(g)
+  if (cached !== undefined) return cached
+  let total = 0
+  for (const [, c] of g) total += c
+  bigramTotals.set(g, total)
+  return total
 }
 
-/** Dice 系数：2*交集 / (|A|+|B|)，按二元组计数。 */
+/** Dice 系数：2*交集 / (|A|+|B|)，按二元组计数。与旧实现逐位一致。 */
 function dice(ga, gb) {
-  let inter = 0, total = 0
-  for (const [g, c] of ga) {
-    total += c
-    const d = gb.get(g)
+  const [small, large] = ga.size <= gb.size ? [ga, gb] : [gb, ga]
+  let inter = 0
+  for (const [g, c] of small) {
+    const d = large.get(g)
     if (d) inter += Math.min(c, d)
   }
-  for (const [, c] of gb) total += c
+  const total = totalOf(ga) + totalOf(gb)
   return total === 0 ? 0 : (2 * inter) / total
 }
 
 /**
- * 「Dice 够不够 min」——和 `dice(ga, gb) >= min` 等价，但**够不上就提前退**。
+ * `dice(ga, gb) >= minDice` 的等价快版：只遍历小的一侧，边遍历边用上界剪枝。
  *
- * 为什么需要：mentions 那一步是 O(判断 × 候选)，而绝大多数候选其实差得远，
- * 只为问一句「够 0.6 吗」就把两张 Map 走完太亏。交集的上界是「剩下还没看过的
- * 二元组总数」，一旦上界都不够就当场返回 false。
- *
- * totalA/totalB 由调用方预先算好（每条只算一次），省掉 dice 里两趟累加。
+ * 剩下的二元组就算**全部**都能对上，最终交集也不会超过 `inter + min(ts - seen, tl - inter)`；
+ * 这个上界对应的 Dice 一旦跌破阈值，结论就已经定了，不必把整张表走完。
+ * 判定口径与 `dice(...) >= minDice` 完全一致（只是提前知道答案）。
  */
-function diceAtLeast(ga, gb, totalA, totalB, min) {
-  const T = totalA + totalB
-  if (T === 0) return false
-  // 走小的那张，剩下的上界才对得上
-  const smallFirst = ga.size <= gb.size
-  const small = smallFirst ? ga : gb
-  const large = smallFirst ? gb : ga
-  const totalSmall = smallFirst ? totalA : totalB
+function diceAtLeast(ga, gb, minDice) {
+  const [small, large] = ga.size <= gb.size ? [ga, gb] : [gb, ga]
+  const ts = totalOf(small)
+  const tl = totalOf(large)
+  const sum = ts + tl
+  if (sum === 0) return 0 >= minDice
+  if ((2 * Math.min(ts, tl)) / sum < minDice) return false
   let inter = 0
-  let visited = 0
+  let seen = 0
   for (const [g, c] of small) {
-    visited += c
+    seen += c
     const d = large.get(g)
     if (d) inter += Math.min(c, d)
-    // 剩下全中也到不了 min —— 提前退（写法与下面的返回值同形，避免浮点判定漂移）
-    if ((2 * (inter + (totalSmall - visited))) / T < min) return false
+    const maxFinal = inter + Math.min(ts - seen, tl - inter)
+    if ((2 * maxFinal) / sum < minDice) return false
   }
-  return (2 * inter) / T >= min
+  return (2 * inter) / sum >= minDice
+}
+
+/** 把一段话切成小句：长反思里往往只有一两个小句在说同一件事。 */
+function clausesOf(text) {
+  // 2026-11-26（issue #170 续，用户 m00785）：最小 4 字，原来只挡 2 字以下。
+  // 2–3 字的小句只有一两个二元组，两边一样时 Dice 恒为 1.0，「我认」「是吧」
+  // 这种口头语就会把两条毫不相干的判断连成「同一件事」——外部报告里最弱那条
+  // solid 与三次提及逐字重复只有 3 个字，就是这么来的。4 字仍保得住 7–9 字的
+  // 真重复（见 test/derive.test.mjs 的小句用例）。
+  return String(text ?? '')
+    .split(/[。！？!?；;，,\n]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4)
+}
+
+/** 两个片段算不算「在说同一件事」：长短比 ≤ MENTION_MAX_RATIO 且 Dice ≥ 0.6。 */
+function gramsNear(ga, gb) {
+  const lo = Math.min(ga.size, gb.size)
+  const hi = Math.max(ga.size, gb.size)
+  if (lo === 0 || hi > lo * MENTION_MAX_RATIO) return false
+  return diceAtLeast(ga, gb, 0.6)
+}
+
+/** 本地自然日键（跨天判断用）；0 或解析不出来时返回空串。 */
+function localDayKey(ms) {
+  if (!ms) return ''
+  const d = new Date(ms)
+  if (!Number.isFinite(d.getTime())) return ''
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
 }
 
 /** 字符二元组 Dice 相似度（跨情境一致与"新话"判定用） */
@@ -800,13 +971,14 @@ function visibleEvents(ordered = []) {
     const t = String(e.text ?? '')
     const reject = REJECT_PREFIXES.find((p) => t.startsWith(p))
     if (reject) {
-      for (const id of t.slice(reject.length).split(/[\s,]+/)) if (id) rejectedBy.get(reject).add(id)
+      const bucket = rejectedBy.get(reject)
+      for (const id of t.slice(reject.length).split(/[\s,]+/)) if (id) bucket?.add(id)
       continue
     }
     const keep = Object.keys(KEEP_PREFIXES).find((p) => t.startsWith(p))
     if (keep) {
       const kept = keptBy.get(KEEP_PREFIXES[keep])
-      for (const id of t.slice(keep.length).split(/[\s,]+/)) if (id) kept.add(id)
+      for (const id of t.slice(keep.length).split(/[\s,]+/)) if (id) kept?.add(id)
     }
   }
   const rejectedIds = new Set()
@@ -887,6 +1059,7 @@ export function gateStageOf(root) {
   return Number.isFinite(v) ? v : null
 }
 
+/** @type {import('./types.js').DerivedSelf | null} */
 let lastModel = null
 
 /** 最近一次 deriveSelf 的结果；给 cue 做同步匹配用（不参与派生逻辑）。 */
@@ -894,6 +1067,11 @@ export function lastDerived() {
   return lastModel
 }
 
+/**
+ * @param {Array<any>} [events]
+ * @param {{ now?: number, growthDays?: number }} [opts]
+ * @returns {import('./types.js').DerivedSelf}
+ */
 export function deriveSelf(events = [], opts = {}) {
   const now = Number(opts.now ?? Date.now())
   const growthDays = clampInt(opts.growthDays ?? 30, 7, 180, 30)
@@ -929,6 +1107,13 @@ export function deriveSelf(events = [], opts = {}) {
   let importedPersona = false
   let personaSource = ''
   let narrative = null
+  // 上一条自我说法（2026-11-22，用户 m00360）：narration 覆盖时留一份旧版，
+  // 身份文档里「当前一段 + 上一段」各一行，才看得见她什么时候改过口。
+  let prevNarrative = null
+  const setNarrative = (next) => {
+    if (narrative) prevNarrative = { at: narrative.at, text: narrative.text }
+    narrative = next
+  }
   let refined = 0
   // issue #66：refuted 也算一次改口（用户裁定「认错也是改」）。
   // refined 只数 refined（needs 折射沿用旧口径），facts.revises 数两者。
@@ -945,15 +1130,28 @@ export function deriveSelf(events = [], opts = {}) {
   // 她用 ask_owner 提过、那个人明确答了「不行」的有几次（answer 事件，ask.verdict = reject）。
   let askRejected = 0
   const tested = new Set()
-  /** 每条判断被检验过几次：test / answer / revise 里指向它的次数（P0-2 显著性用） */
+  /**
+   * 每条判断被检验过几次（P0-2 显著性用）。
+   *
+   * 2026-11-21（外部报告 issue-dsh-fish-verified）：注释原来写「test / answer / revise
+   * 里指向它的次数」——那是三条路里只有一条真通的错觉。逐个核过：
+   *   · test：类型在 schema 里登记了，也有读的代码，但**全包没有写入方**，只有
+   *     test/p8 的手工 fixture 能造出来；
+   *   · answer：lib/ask.js 写 answer 时只给 `ask` 子对象，不带 refs，derive 读的
+   *     `ev.refs` 恒为空；
+   *   · revise：唯一真会加数的（见下面 case 'revise'），而且现在改成记在**改写后**
+   *     那条判断上——记在旧句上会被随后的 refined/refuted 过滤掉，读分时永远取不到。
+   * 所以 `verified` 目前**只由 revise 一条路来**；要接 test 是另一件事（需要写入方）。
+   */
   const verifyCount = new Map()
   // 2026-11-02（用户 m00335）：除次数外还要记「最后一次是什么时候」，
   // 供 SOLID_STALE_DAYS 判断这条固化是不是已经过期。时间解析不出来就记 0。
-  const bump = (id, at) => {
+  // 2026-11-21：n 可以一次加多次（改口时把这条判断一路攒下的检验次数带到新句上）。
+  const bump = (id, at, n = 1) => {
     if (typeof id !== 'string' || !id) return
     const cur = verifyCount.get(id) || { n: 0, lastAt: 0 }
     const t = Number.isFinite(at) ? at : 0
-    verifyCount.set(id, { n: cur.n + 1, lastAt: Math.max(cur.lastAt, t) })
+    verifyCount.set(id, { n: cur.n + n, lastAt: Math.max(cur.lastAt, t) })
   }
 
   for (const ev of evs) {
@@ -997,6 +1195,8 @@ export function deriveSelf(events = [], opts = {}) {
           confidence: Number(ev.confidence ?? 0.5), status: 'active', verdict: null,
           // 1.0 话题索引：她自己给的短标签（可空）。空的不参与冲突/迁移配对。
           topic: String(ev.topic ?? ''),
+          // 1.0.9（S0.6）：这句判断是关于谁的。没有 who 的老事件按「不知道」算，不编。
+          who: whoOfBelief(ev),
         })
         spokenSinceSeen = true
         // 2026-10-26：改成「后来的盖掉先前的」。原来只认第一次，她先说「开灯的」、
@@ -1020,13 +1220,14 @@ export function deriveSelf(events = [], opts = {}) {
         // 「## 你对自己的说法」，而工具早就修好了。只掐这两个词，其余不动。
         // 2026-11-10：收紧——「我」要在句首（剥掉「（她说）」前缀后），且不含对话指代。
         // 原来的 /我一直/ 把「我猜你说的…我一直在用第一层」也当成了自我叙述。
+        // 1.0.8 合并注：写入改走上游的 setNarrative（narration 覆盖时留 prevNarrative）。
         {
           const said = String(ev.text ?? '').replace(/^（她说）/, '').trim()
           if (
             /^我(?:其实|总在|总是|才发现|才明白|发现自己|(?:一直|原来)(?!的))/.test(said) &&
             !/(?:你说的|你说|你要的|你要|刚才|这句|上一句)/.test(said)
           ) {
-            narrative = { at: ev.ts, text: ev.text, source: 'said' }
+            setNarrative({ at: ev.ts, text: ev.text, source: 'said' })
           }
         }
         break
@@ -1034,11 +1235,19 @@ export function deriveSelf(events = [], opts = {}) {
 
       case 'revise': {
         const targets = (ev.refs || []).filter(Boolean)
-        {
-          const at = Date.parse(String(ev.ts ?? ''))
-          for (const id of targets) bump(id, at)
-        }
         const olds = beliefs.filter((b) => targets.includes(b.id))
+        // 2026-11-21（issue-dsh-fish-verified）：改口本身就是一次检验——她拿着旧话对照
+        // 今天的事，结论是「还站得住」（refined）或「站不住了」（refuted）。
+        // 记在**改写后**那条上：旧句紧接着变 refined/refuted，而 scored 只遍历 active，
+        // 记在它身上永远读不到（这正是 verified 恒 0 的第二条根因）。
+        // 只在她真指到了旧判断时记：refs 为空的 revise 只是重说一遍，不算检验。
+        // 次数要沿着改口链传下去（新句 = 旧句一路攒下的 + 这一次）——每改一次口就换一个 id，
+        // 单次 +1 永远攒不到门槛 2，而那两次改口说的是同一件事。
+        // carried 必须在下面那轮「给旧句加数」**之前**算，否则会把这轮的 +1 也带过去，翻倍。
+        const carried = olds.reduce((mx, b) => Math.max(mx, verifyCount.get(b.id)?.n ?? 0), 0)
+        const at = Date.parse(String(ev.ts ?? ''))
+        for (const id of targets) bump(id, at)
+        if (olds.length) bump(ev.id, at, carried + 1)
         for (const b of olds) {
           b.status = ev.verdict === 'refuted' ? 'refuted' : 'refined'
           triedAdd(tested, b.id)
@@ -1068,6 +1277,11 @@ export function deriveSelf(events = [], opts = {}) {
           id: ev.id, text: ev.text, since: ev.ts,
           confidence: Number(ev.confidence ?? 0.5), status: 'active', verdict: ev.verdict ?? null,
           topic: String(ev.topic ?? ''),
+          who: whoOfBelief(ev),
+          // 2026-11-23（外部报告：revise 让立场静默消失，修 B）：改写后那句记住它接的是
+          // 哪条旧话——stance.js 靠这条链把 refined 的旧句当影子成员带回来，让旧句的
+          // mentions / verified / 疤继续算数。没有这条链，改一次说法就把背书全丢了。
+          refs: targets.slice(),
         })
         // 同 utterance：高置信盖掉先前的，低置信只补空缺（issue #102）
         {
@@ -1075,7 +1289,7 @@ export function deriveSelf(events = [], opts = {}) {
           name = next.name
           nameConfident = next.confident
         }
-        if (!narrative && ev.verdict === 'refined' && /我(一直|原来|其实)/.test(ev.text)) narrative = { at: ev.ts, text: ev.text }
+        if (!narrative && ev.verdict === 'refined' && /我(一直|原来|其实)/.test(ev.text)) setNarrative({ at: ev.ts, text: ev.text })
         break
       }
 
@@ -1110,7 +1324,8 @@ export function deriveSelf(events = [], opts = {}) {
           act: String(shaped.act ?? ''),
           object: String(shaped.object ?? ''),
           quote: String(shaped.quote ?? ev.text),
-          reaction: null,
+          reaction: /** @type {string | null} */ (null),
+          revisedVerdict: /** @type {'refuted' | 'refined' | null} */ (null),
           // 原话的出处：她自己挂的 refs、以及其中那条"他先提的"。
           refs: Array.isArray(ev.refs) ? ev.refs.slice() : [],
           fromOwner: from ? { id: from.id, text: String(from.text ?? '').trim().slice(0, 60) } : null,
@@ -1162,7 +1377,7 @@ export function deriveSelf(events = [], opts = {}) {
 
       case 'narration': {
         narrations++
-        narrative = { at: ev.ts, text: ev.text }
+        setNarrative({ at: ev.ts, text: ev.text })
         break
       }
 
@@ -1216,7 +1431,7 @@ export function deriveSelf(events = [], opts = {}) {
   for (let i = refusals.length - 1; i >= 0; i--) {
     const r = refusals[i]
     if (!r.act || !r.object) continue
-    if (!REACTION_HURTS.includes(r.reaction)) continue
+    if (!r.reaction || !REACTION_HURTS.includes(r.reaction)) continue
     if (askedEcho.has(r.id)) continue
     const at = Date.parse(String(r.at ?? ''))
     if (!Number.isFinite(at)) continue
@@ -1241,7 +1456,7 @@ export function deriveSelf(events = [], opts = {}) {
    */
   const scars = []
   for (const r of refusals) {
-    if (!REACTION_HURTS.includes(r.reaction)) continue
+    if (!r.reaction || !REACTION_HURTS.includes(r.reaction)) continue
     const t0 = Date.parse(r.at)
     if (!Number.isFinite(t0)) continue
     const later = evs.filter((e) => {
@@ -1439,7 +1654,8 @@ export function deriveSelf(events = [], opts = {}) {
    * 忘，不是按**多重要**忘——人忘的恰恰是没被提起、没被检验过的那些。
    *
    * 现在每条判断带两个数：
-   *   mentions  被重复提起几次（剥掉否定词后相似度 ≥ 0.6 的她自己说过的话，含自己那次）
+   *   mentions  被重复提起几次（剥掉否定词后，整句或某个小句相似度 ≥ 0.6，
+   *             或同一个 topic 标签跨天又提过一次；含自己那次）
    *   verified  被 test / answer / revise 指向几次
    * 排序：先看 solid，再看 mentions + verified，最后才是新旧。
    * 固化：mentions ≥ 3 或 verified ≥ 2 —— 用户要求的「反复说的事，不管对不对，至少很久不会忘」。
@@ -1461,104 +1677,115 @@ export function deriveSelf(events = [], opts = {}) {
       // ts 是给「固化掉档」用的：要知道这条判断最后一次被提起是什么时候。
       // 时间解析失败记 0，下游按「没有时间证据」处理，不会把它当成很久以前。
       const t = Date.parse(String(e.ts ?? ''))
-      const grams = bigrams(norm)
-      // fork.28：dice 的分母（二元组总数）每条只算一次，别在 O(判断×候选) 里重算。
-      return { id: e.id, text, norm, grams, total: gramTotal(grams), ts: Number.isFinite(t) ? t : 0 }
+      // 小句窗口（2026-11-22，用户 m00360 第 6 条）：长反思换了个说法时，
+      // 整句 Dice 几乎必然 < 0.6；拆成小句后，只有「说同一件事」的那一句要过门槛。
+      // 1.0.8 合并注：取上游这套（含 parts/topic 字段），fork.40 的 idf 尺子退役——
+      // 它当年要解的「整句 Dice 太低」被小句窗口从根上解决了（详见 merge commit）。
+      const parts = clausesOf(text)
+        .map((c) => bigrams(stripNegation(c)))
+        .filter((g) => g.size > 0)
+      return {
+        id: e.id,
+        text,
+        norm,
+        grams: bigrams(norm),
+        parts,
+        topic: String(e.topic ?? '').trim(),
+        ts: Number.isFinite(t) ? t : 0,
+      }
     })
   // 2026-10-27（issue #3）：倒排索引——相似度 ≥ 0.6 必然共享至少一个二元组
   // （sim = 2*inter/(|A|+|B|) ≥ 0.6 ⇒ inter ≥ 0.3*min(|A|,|B|) > 0），
   // 所以只对「共享至少一个二元组」的 utterance 算完整 Dice，判定口径不变。
   const gramIndex = new Map()
-  herTexts.forEach((o, i) => {
-    for (const g of o.grams.keys()) {
+  const indexGrams = (grams, i) => {
+    for (const g of grams.keys()) {
       let arr = gramIndex.get(g)
       if (!arr) gramIndex.set(g, (arr = []))
       arr.push(i)
     }
+  }
+  // 整句与小句都进索引：她换了个说法时，能靠小句找到那次「其实在说同一件事」。
+  herTexts.forEach((o, i) => {
+    indexGrams(o.grams, i)
+    for (const p of o.parts) indexGrams(p, i)
   })
-  // 长度上界：Dice ≤ 2*min/(sum)，要求 ≥ 0.6 ⇒ 长短比 ≤ 2.33；用 2.4 留余量。
-  const MENTION_MAX_RATIO = 2.4
-
-  /**
-   * fork.40（2026-11-04）：「重复提起」换了一把尺子。
-   *
-   * 原来用整句二元组 Dice ≥ 0.6。她的判断一条 60–200 字，两条说同一件事的句子
-   * Dice 也只有 0.2 上下（实测最像的一对 0.211），于是 mentions 恒为 1、
-   * solid 永远是 0、身份文档里「你反复想起过的事」那一节永远空着。
-   *
-   * 换成「共享片段的稀有度之和」：共享一个片段就加 idf(它)，越少见的片段越值钱。
-   * 她那对 Dice=0.211 的句子（都在说"那股脾气"）权重 52.8；
-   * 而"都提到视频但不是一回事"的对一般落在 30 以下。
-   *
-   * 阈值 35 是从她 63 条真实判断里标出来的（预计固化 5–8 条）。
-   * ⚠️ 第 10 天左右复看：固化条数 >15 说明太松，仍是 0 说明太紧。
-   * 要退回老口径，把 MENTION_MEASURE 改成 'dice'。
-   */
-  const MENTION_MEASURE = 'idf'
-  const MENTION_IDF_WEIGHT = 35
-  const MENTION_DICE_MIN = 0.6
-  const dfAll = new Map()
-  for (const o of herTexts) for (const g of o.grams.keys()) dfAll.set(g, (dfAll.get(g) ?? 0) + 1)
-  const docN = Math.max(1, herTexts.length)
-  const idfOf = (g) => Math.log((docN + 1) / ((dfAll.get(g) ?? 1) + 1))
+  // topicKey 归组（2026-11-22，用户 m00360 第 6 条）：她给同一件事打的短标签，
+  // 跨天再提一次就算一次，不要求措辞相近。
+  const topicIndex = new Map()
+  herTexts.forEach((o, i) => {
+    if (!o.topic) return
+    let arr = topicIndex.get(o.topic)
+    if (!arr) topicIndex.set(o.topic, (arr = []))
+    arr.push(i)
+  })
   const staleCut = now - SOLID_STALE_DAYS * DAY_MS
-  const scored = active.map((b) => {
+  // 2026-11-24（外部报告续）：mentions/verified 要给**每一条**判断都算出来，
+  // 不只算还在用的那些。被 revise 改成 refined 的旧句是 stance 的影子成员——
+  // 它要是没有 mentions，改口一次就等于把过去几十次提起全丢了（阿留那五条
+  // 分别是 26/27/26/25/16/3 次提起，修完还得让这些数字进得了影子）。
+  // 数字写回 `beliefs` 上那一个对象，`beliefsHistory` 拿到的就是同一份。
+  const scoredAll = beliefs.map((b) => {
     const mine = stripNegation(b.text)
     const mg = bigrams(mine)
-    const totalMg = gramTotal(mg)
-    // 最近一次「被提起」的时间。她自己的那句也算一次（下面的 mentions += 1），
+    // 查询侧也拆小句：她的判断本身可能是一段长反思，要拿其中的小句去对别人。
+    const mineParts = [mg, ...clausesOf(b.text).map((c) => bigrams(stripNegation(c))).filter((g) => g.size > 0)]
+    // 最近一次「被提起」的时间。她自己的那句也算一次（下面的 mentions 含自己），
     // 所以起点是这条判断自己被说出口的时间。
     const ownAt = Date.parse(String(b.since ?? '')) || idTime(b.id) || 0
     let lastMentionAt = ownAt
-    let mentions = 0
+    const hit = new Set()
     if (mg.size === 0) {
       // 不足两个字符的句子没有二元组，只能靠完全相等命中（similarity 的 A===B 分支）。
       for (const o of herTexts) {
         if (o.id === b.id || o.norm !== mine) continue
-        mentions += 1
+        hit.add(o.id)
         if (o.ts > lastMentionAt) lastMentionAt = o.ts
       }
     } else {
       const cand = new Set()
-      for (const g of mg.keys()) {
-        const arr = gramIndex.get(g)
-        if (arr) for (const i of arr) cand.add(i)
+      for (const part of mineParts) {
+        for (const g of part.keys()) {
+          const arr = gramIndex.get(g)
+          if (arr) for (const i of arr) cand.add(i)
+        }
       }
       for (const i of cand) {
         const o = herTexts[i]
-        if (o.id === b.id || o.grams.size === 0) continue
-        // 剥掉否定词后字面完全一致 = 同一件事。这条不用算权重：
-        // idf 在小语料里会归零（两句话的语料，任何片段都"到处都是"），
-        // 光靠权重会把短句判成不相关。
-        if (o.norm === mine) {
-          mentions += 1
-          if (o.ts > lastMentionAt) lastMentionAt = o.ts
-          continue
-        }
-        if (MENTION_MEASURE === 'idf') {
-          // 共享片段的稀有度之和。这里**不看长度比**——长短句说同一件事也算，
-          // 那正是老口径漏掉的那一类（她先说一句，后来越写越长）。
-          const [small, large] = mg.size <= o.grams.size ? [mg, o.grams] : [o.grams, mg]
-          let w = 0
-          for (const g of small.keys()) {
-            if (!large.has(g)) continue
-            w += idfOf(g)
-            if (w >= MENTION_IDF_WEIGHT) break
+        if (o.id === b.id) continue
+        // 整句对整句、整句对小句、小句对小句，任一对上就算「又提到这件事」。
+        // 2026-11-24：候选的对照表每轮只拼一次（原来在 mineParts 循环里重复展开，
+        // 一条判断对几十个候选就是几千次数组分配，GC 占了派生的 6%）。
+        const against = [o.grams, ...o.parts]
+        // 1.0.8 合并注：mentions 的记账从 fork 的「循环里 += 1」改成上游的 hit 集合
+        // （topic 归组去重、最后 hit.size + 1）——同一件事说三遍算一次，不是三次。
+        let near = false
+        for (const a of mineParts) {
+          for (const c of against) {
+            if (gramsNear(a, c)) { near = true; break }
           }
-          if (w < MENTION_IDF_WEIGHT) continue
-        } else {
-          const lo = Math.min(mg.size, o.grams.size)
-          const hi = Math.max(mg.size, o.grams.size)
-          if (hi > lo * MENTION_MAX_RATIO) continue
-          // fork.28：dice 仍要算，但只问「够不够 0.6」——够不上就提前退，
-          // 不用把两张 Map 走完。判定口径与 `dice(...) < 0.6` 完全等价。
-          if (!diceAtLeast(mg, o.grams, totalMg, o.total, MENTION_DICE_MIN)) continue
+          if (near) break
         }
-        mentions += 1
+        if (!near) continue
+        hit.add(o.id)
         if (o.ts > lastMentionAt) lastMentionAt = o.ts
       }
     }
-    mentions += 1
+    // topicKey：她给同一件事打过同一个短标签，跨天再提一次就算一次——
+    // 哪怕这次换了完全不同的说法。mentions 记的是「这件事出现过几次」，
+    // 不是「她同意过几次」；对错由 revise/refuted 那条线管。
+    const myTopic = String(b.topic ?? '').trim()
+    const myDay = localDayKey(ownAt)
+    if (myTopic) {
+      for (const i of topicIndex.get(myTopic) ?? []) {
+        const o = herTexts[i]
+        if (o.id === b.id || hit.has(o.id)) continue
+        if (!myDay || !o.ts || localDayKey(o.ts) === myDay) continue
+        hit.add(o.id)
+        if (o.ts > lastMentionAt) lastMentionAt = o.ts
+      }
+    }
+    const mentions = hit.size + 1
     const v = verifyCount.get(b.id)
     const verified = v?.n ?? 0
     const lastVerifiedAt = v?.lastAt ?? 0
@@ -1570,8 +1797,12 @@ export function deriveSelf(events = [], opts = {}) {
     // 这种没有时间证据的，按「没过期」处理——宁可多留，不要因为缺时间就误删。
     const stale = lastTouchedAt > 0 && lastTouchedAt < staleCut
     const solid = eligible && !stale
+    // 写回原对象：refined/refuted 的旧句不进 ranked，但影子要读这两个数。
+    // scored 的推断类型没有这两个字段；写成赋值会被 tsc 的 checkJs 拦下，行为不变。
+    Object.assign(b, { mentions, verified })
     return { ...b, mentions, verified, solid, eligible, stale, lastMentionAt, lastVerifiedAt, lastTouchedAt }
   })
+  const scored = scoredAll.filter((b) => b.status === 'active')
   const ranked = [...scored].sort((a, b) => {
     if (a.solid !== b.solid) return a.solid ? -1 : 1
     const wa = a.mentions + a.verified
@@ -1602,9 +1833,39 @@ export function deriveSelf(events = [], opts = {}) {
   // 再切前三：detectTensions 是「按 sim 降序、平手按 i/j」排序后按无序对去重再 slice，
   // 所以 500 条里的前三条与默认 3 条那次逐字相同（等价性由 test/derive.test.mjs 钉住）。
   const tensionList = detectTensions(scored, { limit: 500 })
-  const tensions = tensionList.slice(0, 3)
+  // S0.6（2026-11-22，用户 m01298 拍板）：配上之后还要分两种，并且**两条都留**。
+  //   clash   = 挨得近（同一周内）且方向相反 —— 这才是「你现在还没想清楚哪句才是你的」；
+  //   drift   = 隔得远（≥30 天）—— 那是她改了口，属正常的认识更新，**连「矛盾」两个字都不该出现**；
+  //   unsettled = clash 里已经搁过 14 天还没定下来的 —— 降成一行，原文还能用 her_stance 翻。
+  // 另：互相记 conflictWith（照 lib/stance.js 的 resolveConflicts）。判不出先后的两条都留，
+  // 谁都不删——宿主没有资格替她选边，那等于替她长人格。
+  const beliefById = new Map(scored.map((b) => [String(b.id), b]))
+  const clashList = []
+  const driftList = []
+  const quietList = []
+  for (const t of tensionList) {
+    const a = beliefById.get(String(t.a?.id ?? ''))
+    const b = beliefById.get(String(t.b?.id ?? ''))
+    if (a && b && t.kind === 'clash') {
+      // 用 Object.assign 而不是直接点赋值：这两条来自 scored 的推断类型里没有这个字段，
+      // tsc 的 checkJs 会报 TS2339；运行时行为与 a.conflictWith = … 完全一样。
+      Object.assign(a, { conflictWith: String(b.id) })
+      Object.assign(b, { conflictWith: String(a.id) })
+    }
+    if (t.kind === 'drift') { driftList.push(t); continue }
+    const lastAt = Math.max(
+      Date.parse(String(t.a?.since ?? '')) || 0,
+      Date.parse(String(t.b?.since ?? '')) || 0,
+    )
+    if (lastAt > 0 && now - lastAt > TENSION_QUIET_MS) quietList.push(t)
+    else clashList.push(t)
+  }
+  const tensions = clashList.slice(0, 3)
   // issue #67：界面印「几处」时要用截断前的总数（上限 500 的口径没变）。
-  const tensionsTotal = tensionList.length
+  // 口径保持原义「对不上几处」——改了口不算，搁置了的不算。
+  const tensionsTotal = clashList.length
+  const drifts = driftList.slice(0, 2)
+  const unsettled = quietList.slice(0, 1)
 
   // ---- needs（内部量，永不外露）----
   // 话里明确拒绝过几次（严格口径，见 REFUSE_RE）。refusal 事件另算，两边加起来才是「勇于拒绝」。
@@ -1666,6 +1927,31 @@ export function deriveSelf(events = [], opts = {}) {
       )
     : 0
 
+  // S0：第一次说话是哪天。他先开口才算——她自言自语不算「见过面」。
+  // 一条 heard 都没有（她还没跟他正经说过话）时才退回「最早的一条非 meta 事件」，
+  // 再没有就留 null，界面就不摆这一行（空条目不摆，用户 m00818）。
+  const firstMetAt = (() => {
+    const ok = (e) => e && e.type !== 'meta' && Date.parse(String(e.ts ?? '')) > 0
+    const heard = evs.find((e) => ok(e) && e.type === 'heard')
+    return heard?.ts ?? evs.find(ok)?.ts ?? null
+  })()
+
+  // S3-a（1.1.0）：她认识的人。
+  // 只读事件流、不写盘、不缓存——谁能算进「人」、判断怎么挂到人身上，
+  // 三条判据与已知误差源都写在 `lib/people.js` 的头注释里。
+  // 一个数字都不给：这里只出名字、日期、她写下的判断、别人说的原话、她拒绝过什么。
+  const peopleAll = peopleOf(evs, {
+    // 2026-11-24（用户 m05827）：她怎么称呼{T}，是事件流自己长出来的（本函数算出的
+    // `name`）——那个人不一定是「主人」，她叫他「猫」那就是「猫」。别名由这里传进去，
+    // `people.js` 不写死任何一个称呼。不传的话，她写的「对某人的判断」一条都挂不到
+    // 主人头上（书房补写的 `who` 里 name 恒为空串）。
+    ownerNames: name ? [name] : [],
+    // 判「这句是不是关于某个人」要用全量人名：身份段只摆 24 个人，但第 25 个人
+    // 写的判断不该因此被当成「关于世界」，再印进「你自己说过的话」。
+    max: Number.MAX_SAFE_INTEGER,
+  })
+  const people = peopleAll.slice(0, PEOPLE_MAX)
+
   const model = {
     seed,
     day,
@@ -1681,10 +1967,27 @@ export function deriveSelf(events = [], opts = {}) {
     stage: elapsedStage,
     elapsedStage,
     stageName: STAGE_NAMES[elapsedStage - 1],
+    // S0：第一次说话的时间（`## 你认识的{T}` 开头那行用它算「到今天第几天」）。
+    firstMetAt,
+    // S3-a：她认识的人（主人永远第一行）。身份段、人物文档、her_people 三处共用这一份。
+    people,
+    // 全量人名（不受 24 人展示上限截断）：`persona.js` 的 `worldBeliefsOf()` 用它判
+    // 「这条判断是不是关于某个人的」。用 `people` 判的话，第 25 个人写的判断会被当成
+    // 「关于世界」，再印进「你自己说过的话」——同一句话换个地方说一遍（2026-11-24 审计）。
+    // 她称呼{T}的那个词也算进去：她写「猫这人嘴硬」时，那是对人的判断，不是世界。
+    peopleNames: [...new Set([...(name ? [name] : []), ...peopleAll.map((p) => p.name)])].filter(Boolean),
+    // 已经挂到某个人身上的判断 id（全量，不受每人 3 条的展示上限截断）。
+    // 「你自己说过的话」要照它剔一遍：改口句（revise）本身不带 topic，光看 topic 剔不掉。
+    personBeliefIds: [...new Set(peopleAll.flatMap((p) => (Array.isArray(p.judgmentIds) ? p.judgmentIds : [])))],
     name,
     // 2026-10-24 起 beliefs 按**显著性**排（不是时间）。固化/常被提起的在前，
     // 靠后的才是"更早以前"——遗忘不再是无差别的时间截断。
     beliefs: ranked,
+    // 2026-11-24（外部报告续：修 B 在真实链路上没生效）：`beliefs` 只放**还在用的**
+    // 判断，被 revise 改成 refined/refuted 的旧句不在这里——而 stance.js 的影子成员
+    // 恰恰要从旧句找背书。只给它在用的那半，影子链永远没有起点，改口一次照样掉。
+    // 这份是全量（含 refined/refuted，顺序即写下顺序），只给内部派生用，不进身份文档。
+    beliefsHistory: beliefs,
     ranked,
     solid,
     solidTotal,
@@ -1693,6 +1996,10 @@ export function deriveSelf(events = [], opts = {}) {
     faded,
     tensions,
     tensionsTotal,
+    // S0.6：隔得远的那几对不再叫「对不上」，改叫「你以前这么说，后来这么说」。
+    drifts,
+    // S0.6：搁了 14 天还没定下来的那些，只摆一行，原文仍能用 her_stance 翻。
+    unsettled,
     // 疤（P1 第三块）：他顶回来或因此难过、而她后来退了一步的那些拒绝。
     // 只放**没想通**的（未被 revise 指向过）；想通了的那条留在 refusals 里，不进身份文档。
     scars: openScars,
@@ -1766,6 +2073,7 @@ export function deriveSelf(events = [], opts = {}) {
     },
     absenceDays,
     narrative,
+    prevNarrative,
     lastAbsence: lastAbsence ? { at: lastAbsence.ts } : null,
     lastSeenAt,
     lastWakeAt,
@@ -1838,8 +2146,9 @@ export function deriveSelf(events = [], opts = {}) {
   }
   model.stagePeak = peak
 
-  lastModel = model
-  return model
+  const finalModel = /** @type {import('./types.js').DerivedSelf} */ (/** @type {unknown} */ (model))
+  lastModel = finalModel
+  return finalModel
 }
 
 /**

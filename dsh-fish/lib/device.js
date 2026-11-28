@@ -5,6 +5,9 @@
  * 对她原本不存在——这层给她一双受限的手：截图、点、滑、打字、开指定的 app。
  *
  * 安全形态（2026-11-20 讨论，用户拍板 B 路线）：
+ *   - **平台闸在最外层（2026-11-22，用户定案）**：她住在电脑上时整个工具不可用
+ *     （status/apps 一起拒，一个 adb 进程都不起）。判据 onPhone() 看运行环境、
+ *     不进设置——配置能改，环境改不了；它站在 device.enabled 前面，跟开关无关。
  *   - **root 用在部署期，运行时没有 root 路径**：root 只负责把 adbd 钉成
  *     TCP 常驻（deploy/termux/adbd-persist.sh），她这边只会 execFile `adb`，
  *     收的是结构化动作，**绝不透传原始 shell 字符串**。
@@ -25,6 +28,8 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdir, writeFile, appendFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { platform as osPlatform, release as osRelease } from 'node:os'
 import { join } from 'node:path'
 
 import { toJsonSchema } from './toolschema.js'
@@ -76,6 +81,40 @@ export function isHardDenied(pkg) {
 /** 包名只认 Android 形态——它要进 execFile 参数，不能带壳字符。 */
 export function isSafePackageName(pkg) {
   return /^[A-Za-z0-9._]{1,120}$/.test(String(pkg ?? ''))
+}
+
+// ---------------------------------------------------------------- 平台闸
+
+/**
+ * 宿主痕迹路径：proot-distro 默认把共享存储绑进容器（/sdcard 在容器里可见，
+ * 读写要另开）；Termux 前缀绑不绑随版本，探到算数。电脑上这些路径不存在。
+ */
+const PHONE_HINT_PATHS = ['/sdcard', '/storage/emulated/0', '/data/data/com.termux/files/usr']
+
+/**
+ * 她现在是不是住在手机上——平台闸的唯一判据（execute 与测试共用）。
+ *
+ * 不做成设置：这道闸的意义是「电脑上就是没有这只手」，配置能改，环境改不了；
+ * 它站在 device.enabled 前面，跟开关无关。
+ *
+ * 判据（默认全否，见到宿主是 Android 的痕迹才放行）：
+ *   - Termux 原生 node 的 platform 就是 'android'——直接真；
+ *   - win32/darwin 直接假——电脑；
+ *   - linux（proot 容器）：任一痕迹为真——内核版本串带 android（uname 不被
+ *     proot 拦，但有的 ROM 内核串不带这个词，所以不能只靠它）、Termux 环境
+ *     变量漏进了容器、或宿主痕迹路径存在。
+ */
+export function onPhone(over = {}) {
+  const platform = over.platform ?? osPlatform()
+  if (platform === 'android') return true
+  if (platform !== 'linux') return false
+  if (/android/i.test(over.release ?? osRelease())) return true
+  if ('TERMUX_VERSION' in (over.env ?? process.env)) return true
+  const probe = over.exists ?? existsSync
+  for (const p of over.paths ?? PHONE_HINT_PATHS) {
+    try { if (probe(p)) return true } catch { /* 探不了的当没有 */ }
+  }
+  return false
 }
 
 /**
@@ -198,8 +237,9 @@ export function registerDevice(ctx, deps = {}) {
     defineTool({
       name: 'her_screen',
       description:
-        '操作那台备用手机的屏幕：看状态、截图、点、滑、打字、开名单里的 app。' +
-        '只有前台或目标在主人圈定的操作区里才动得了，名单外一律拒。',
+        '操作那台备用手机的屏幕：看状态、截图、点、滑、打字、开指定的 app。' +
+        '这只手只在住在手机上时存在，住在电脑上时一律拒；' +
+        '前台或目标在主人圈定的操作区里才动得了，名单外一律拒。',
       parameters: toJsonSchema({
         action: {
           type: 'string',
@@ -237,8 +277,15 @@ export function registerDevice(ctx, deps = {}) {
         const cfg = config?.device ?? {}
         const action = String(args?.action ?? '').trim()
 
-        // enabled 闸在最前面：没开就一行拒掉所有动作，一个 adb 进程都不起。
-        // （decideAction 里那条 enabled 检查是第二道防线，不是唯一一道。）
+        // 平台闸站在 enabled 前面：住在电脑上时整个工具不可用（status/apps 一起拒），
+        // 一个 adb 进程都不起。判据 onPhone() 来自运行环境，不进设置。
+        if (!(deps.onPhone ?? onPhone)()) {
+          await audit(root, { action, ok: false, why: '平台不是手机（住在电脑上）' })
+          return { ok: false, note: '现在住在电脑上——手机控制只在住在手机上时可用，搬到手机上才通。' }
+        }
+
+        // enabled 闸在第二位：没开就一行拒掉所有动作，一个 adb 进程都不起。
+        // （decideAction 里那条 enabled 检查是又一道防线，不是唯一一道。）
         if (!cfg.enabled) {
           await audit(root, { action, ok: false, why: 'device.enabled 未开启' })
           return { ok: false, note: '没开：device.enabled 还没打开（设置里开）。' }

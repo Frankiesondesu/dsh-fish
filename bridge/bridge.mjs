@@ -22,6 +22,7 @@
 
 import { WebSocketServer } from 'ws'
 import { createServer } from 'node:http'
+import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, unlinkSync, existsSync, appendFileSync, mkdirSync,
   copyFileSync, statSync, openSync, readSync, closeSync } from 'node:fs'
@@ -74,6 +75,11 @@ const DEFAULTS = {
   // fork.23（2026-11-02）：她看视频现在要下整条片子，一条消息两条链接就是 80 秒起。
   // 150 秒会把"还在看"判成"没说话"，于是 QQ 收不到她的回话。
   sayTimeoutMs: 300000,
+  // 插话（steer）等多久算失败。2026-11-25 事故：原来是 10 秒，宿主忙的时候
+  // 请求只是慢、不是没收到——客户端先放弃、服务端随后照旧插进回合，于是一条消息
+  // 被投了两遍（6/6 实证）。插话 handler 本身很快，慢只可能是事件循环被堵，
+  // 120 秒足够跨过任何一次派生/回合卡顿；真到这都没回音，才退回排队。
+  steerTimeoutMs: 120000,
   // 她主动说的话（her_say）推到 QQ：桥盯账本增量，见 push.mjs
   push: true,
   pushPollMs: 1500,
@@ -180,8 +186,11 @@ async function discoverPort() {
   return found
 }
 
-async function fishSay(text, image = '') {
+async function fishSay(text, image = '', msgId = '') {
   const key = fishKey()
+  const payload = image ? { text, image } : { text }
+  // 同一条消息的唯一 id（2026-11-25）：插件拿它去重，插话落地过就不再起这一轮。
+  if (msgId) payload.id = msgId
   for (let attempt = 0; attempt < 2; attempt++) {
     const port = cachedPort || (await discoverPort())
     if (!port) return { ok: false, note: '没找到 dsh-fish 的通路' }
@@ -192,7 +201,7 @@ async function fishSay(text, image = '') {
       const r = await fetch(`http://127.0.0.1:${port}/dsh-fish/local/say`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-fish-key': key },
-        body: JSON.stringify(image ? { text, image } : { text }),
+        body: JSON.stringify(payload),
         signal: ac.signal,
       })
       const j = await r.json().catch(() => ({}))
@@ -211,21 +220,25 @@ async function fishSay(text, image = '') {
 
 /**
  * 插话（2026-11-08，用户选 A）：把第二条消息放进她**正在跑**的回合。
- * 与 fishSay 不同，它不等 turn/end、应当立刻返回，所以超时只有 10 秒。
+ * 与 fishSay 不同，它不等 turn/end、应当立刻返回，所以超时由 steerTimeoutMs 定。
  * 失败一律如实返回，由调用方退回排队——绝不假装插进去了（fork.13）。
+ *
+ * 2026-11-25：超时从 10 秒提到 120 秒。10 秒太短——宿主忙时请求只是慢，
+ * 客户端先放弃、服务端随后照旧插进去，于是同一条消息进了两次（6/6 实证）。
+ * 超时仍然只是「兜底」：真正的去重靠两边带同一个 id（见 flushSteer）。
  */
-async function fishSteer(text) {
+async function fishSteer(text, msgId = '') {
   const key = fishKey()
   const port = cachedPort || (await discoverPort())
   if (!port) return { ok: false, note: '没找到 dsh-fish 的通路' }
   cachedPort = port
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), 10_000)
+  const timer = setTimeout(() => ac.abort(), Number(cfg.steerTimeoutMs) || 120_000)
   try {
     const r = await fetch(`http://127.0.0.1:${port}/dsh-fish/local/steer`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-fish-key': key },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(msgId ? { text, id: msgId } : { text }),
       signal: ac.signal,
     })
     const j = await r.json().catch(() => ({}))
@@ -950,7 +963,9 @@ function schedule(ev, part) {
   let p = pendingChats.get(key)
   const now = Date.now()
   if (!p) {
-    p = { ev, texts: [], images: [], files: [], forwards: [], audios: [], timer: null, attachAt: 0 }
+    // 一批消息一个 id（2026-11-25）：插话和排队都带它，插件那边据此去重——
+    // 同一条消息绝不会因为「插话超时又补排队」进她两次。
+    p = { ev, msgId: randomUUID(), texts: [], images: [], files: [], forwards: [], audios: [], timer: null, attachAt: 0 }
     pendingChats.set(key, p)
   }
   if (part.text) p.texts.push(part.text)
@@ -1005,9 +1020,11 @@ async function flushSteer(p) {
   const text = p.texts.join('\n').trim()
   if (!text) return
   log(`插话：她上一轮还没跑完，把 ${p.texts.length} 句放进同一回合`)
-  const r = await fishSteer(QQ_NOTE + text)
+  const r = await fishSteer(QQ_NOTE + text, p.msgId)
   if (r?.ok) {
-    log(`插话成了（${text.length} 字，不另起一轮）`)
+    // duplicate = 这条之前已经投过（多半是上一次超时后服务端补插的）。
+    if (r.duplicate) log(`插话：这条已经投过了，不再重复投（${text.length} 字）`)
+    else log(`插话成了（${text.length} 字，不另起一轮）`)
     return
   }
   log(`插话没成（${r?.note ?? '未知'}），退回排队`)
@@ -1090,11 +1107,16 @@ async function flush(p) {
     sayInFlight++
     let r
     try {
-      r = await fishSay(qqNote + fwdNote + fileNote + voiceNote + text)
+      // p.msgId 和插话用的是同一个：插话要是已经落地，插件会回 duplicate，不再起这一轮。
+      r = await fishSay(qqNote + fwdNote + fileNote + voiceNote + text, '', p.msgId)
     } finally {
       sayInFlight--
     }
     const ms = Date.now() - t0
+    if (r?.duplicate) {
+      log(`这条她已经在那一轮收到了（同一 id，不再重复投；${ms}ms）`)
+      return
+    }
     if (!r?.ok) {
       log(`没送到（${ms}ms）：${r?.note ?? '未知'}`)
       // 她明确说"没说话"也回一句，让人知道话进去了但没答
