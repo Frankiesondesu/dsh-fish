@@ -15,6 +15,7 @@
 import { deriveSelfCached } from './derive.js'
 import { deriveSelf } from './derive.js'
 import { parseGuardLine } from './guardlog.js'
+import { isDigestEvent } from './schema.js'
 import { BELIEF_SHOWN } from './persona.js'
 
 const DAY_MS = 86_400_000
@@ -213,7 +214,9 @@ function peopleStats(list, model) {
     // 从前这里只看 id，于是 her_people 里认得的人，体检里一个都不算——两个数对不上。
     const id = String(ev?.who?.id ?? '') || (String(ev?.who?.name ?? '').trim() ? `name:${String(ev.who.name).trim()}` : '')
     if (type === 'utterance' && ev?.scene === 'group') herWords += 1
-    if (type === 'voice' && ev?.scene === 'group') othersWords += 1
+    // 1.1.4（外部报告 B7）：折叠出来的要点带着 voice，但它不是「别人说的那一句」，
+    // 算进来会让「群里留下的话：别人说的 N 条」凭空变大。
+    if (type === 'voice' && ev?.scene === 'group' && !isDigestEvent(ev)) othersWords += 1
     if (!id) continue
     const isJudge = type === 'utterance' || type === 'revise'
     if (id === 'owner') {
@@ -256,7 +259,10 @@ export function examine(events = [], { now = Date.now(), growthDays = 30, staleD
 
   // 类型构成：meta 是系统便签（seen/react/rotate…），不是她记下的东西，不参与展示。
   const counts = new Map()
+  let first = Infinity
   for (const ev of list) {
+    const at = tsOf(ev)
+    if (at > 0 && at < first) first = at
     const type = String(ev?.type ?? '')
     if (!type || type === 'meta') continue
     counts.set(type, (counts.get(type) || 0) + 1)
@@ -266,8 +272,8 @@ export function examine(events = [], { now = Date.now(), growthDays = 30, staleD
     .sort((a, b) => b.count - a.count || a.type.localeCompare(b.type))
     .slice(0, HEALTH_TYPES)
 
-  const stamps = list.map(tsOf).filter((t) => t > 0)
-  const first = stamps.length ? Math.min(...stamps) : now
+  // 事件流持续追加，逐条求极值以避开函数实参数量上限。
+  if (!Number.isFinite(first)) first = now
   const days = Math.max(0, Math.ceil((now - first) / DAY_MS))
 
   const weekFrom = now - WEEK_MS
@@ -356,6 +362,8 @@ export function examine(events = [], { now = Date.now(), growthDays = 30, staleD
     .slice(-HEALTH_LIST)
     .reverse()
   const people = peopleStats(list, model)
+  // 2026-12-01（用户 m01484）：归属看着别扭的条（只读）。derive 已经算好，这里只摆出来。
+  const attribution = Array.isArray(model?.attribution) ? model.attribution : []
 
   return {
     ok: true,
@@ -387,5 +395,7 @@ export function examine(events = [], { now = Date.now(), growthDays = 30, staleD
     // 1.1.0 收尾：一条判断都没有时不给这几个数，界面不摆零。
     ...(ranked.length ? { beliefView } : {}),
     ...(peopleEmpty(people) ? {} : { people }),
+    // 2026-12-01（用户 m01484）：有才给，没就整段不出现。
+    ...(attribution.length ? { attribution } : {}),
   }
 }

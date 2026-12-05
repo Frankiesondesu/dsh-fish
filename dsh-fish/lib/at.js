@@ -76,13 +76,15 @@ export function mentionsToday(events, dk = dateKey()) {
   return n
 }
 
-/** 她把「别人 @ 自己」回了几句：设置页那个提示用。回主人的不算。 */
-export function repliedToOthers(events) {
+/** 她今天把「别人 @ 自己」回了几句：设置页那个提示用。回主人的不算。
+ *  2026-12-03（issue #196）：以前不按天，统计的是装插件以来的全部历史，
+ *  和同一句里的「今天递了 N 条」并排显示，会被读成「今天回了别人 N 次」。 */
+export function repliedToOthers(events, dk = dateKey()) {
   let n = 0
   for (const e of events ?? []) {
     if (e.type !== 'meta') continue
     const t = String(e.text ?? '')
-    if (!t.startsWith('creply:')) continue
+    if (!t.startsWith(`creply:${dk} `)) continue
     if (t.split(/\s+/)[4] === 'owner') continue
     n += 1
   }

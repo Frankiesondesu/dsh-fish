@@ -6,7 +6,7 @@
         if (!points.some(point => lines.some(line => Number.isFinite(line.read(point))))) {
           return h('p', { className: 'hint' }, '暂无可绘制的轮末分数。')
         }
-        return h('svg', { viewBox: '0 0 680 220', role: 'group', 'aria-label': '轮末压力走势（0–100）', style: { width: '100%' } },
+        return chartBox(h('svg', { viewBox: '0 0 680 220', role: 'group', 'aria-label': '轮末压力走势（0–100）', style: { width: '100%' } },
           ...[0, 25, 50, 75, 100].map(value => h('g', { key: value },
             h('line', { x1: 43, x2: 660, y1: y(value), y2: y(value), stroke: 'currentColor', opacity: .16 }),
             h('text', { x: 35, y: y(value) + 4, fill: 'currentColor', fontSize: 12, textAnchor: 'end' }, value))),
@@ -26,7 +26,7 @@
               h('title', null, label),
               ...values.map(([line, score]) => h('circle', { key: line.label, cx: x(point.round), cy: y(score), r: 3, fill: line.color })),
               point.markers.length ? h('path', { d: 'M ' + x(point.round) + ' 13 l 4 4 -4 4 -4 -4 z', fill: 'currentColor' }) : null)] : []
-          }))
+          })))
       }
       function lineToggles(key, options) {
         const hidden = trendConfig[key] ?? []
@@ -242,7 +242,7 @@
       function contributionBars(values, name) {
         if (!values) return h('p', { className: 'hint' }, '该公式或端点缺少可分解的分数。')
         const scale = 208 / Math.max(1, ...values.map(Math.abs))
-        return h('svg', { viewBox: '0 0 650 132', role: 'group', 'aria-label': name, style: { width: '100%' } },
+        return chartBox(h('svg', { viewBox: '0 0 650 132', role: 'group', 'aria-label': name, style: { width: '100%' } },
           h('line', { x1: 320, x2: 320, y1: 6, y2: 116, stroke: 'currentColor', opacity: .6 }),
           ...values.map((value, index) => {
             const y = 15 + 35 * index
@@ -251,7 +251,7 @@
               h('title', null, label), h('text', { x: 10, y: y + 13, fill: 'currentColor', fontSize: 14 }, scoreNames[index]),
               h('rect', { x: 320 + Math.min(0, value * scale), y, width: Math.abs(value * scale), height: 17, fill: childColors[index] }),
               h('text', { x: 555, y: y + 13, fill: 'currentColor', fontSize: 14 }, signedScore(value)))
-          }))
+          })))
       }
       const attributionPanel = !wantAttribution ? null : h('section', { className: 'load-panel' },
         h('h4', null, '压力变化归因 · v0.1'),

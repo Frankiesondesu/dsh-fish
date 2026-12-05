@@ -279,17 +279,19 @@ export function renderItem(p, i) {
   if (p.tags.length) lines.push(`     标签：${p.tags.map(cleanText).join(' / ')}`)
   // 正文里的原话统一走 material.js 的规范化结果：出处与「是谁写的」都在那里定，
   // 以后接新来源（帖子/小说）时，渲染这一段不用跟着改。
-  for (const q of toMaterial(p).quotes) {
+  for (const q of toMaterial(p).quotes.slice(0, 40)) {
     // issue #140：赞数可能缺（不是每类原话都有赞这个概念，比如弹幕）。
     // 缺了就不打印数字；绝不能把 undefined 当成一个赞数递给她。
     const likes = typeof q.like === 'number' && Number.isFinite(q.like) ? q.like : null
     const likeText = likes === null ? '' : ` ${likes} 赞`
-    if (q.kind === 'desc') lines.push(`     简介（UP 主自己写的）：${cleanText(q.text)}`)
+    const text = String(q.text ?? '')
+    const shown = text.length > 500 ? `${cleanText(text.slice(0, 500))}〔摘录，原文见视频页面〕` : cleanText(text)
+    if (q.kind === 'desc') lines.push(`     简介（UP 主自己写的）：${shown}`)
     // 2026-11-13（issue #135）：原来是 `[热评 ${like}]`——「热评」暗示了排序，
     // 而这里的顺序是 B 站热度序。她会照着唯一的那个数字判「热评第一」，判错。
-    else if (q.kind === 'comment') lines.push(`     [评论${likeText}] ${cleanText(q.text)}`)
-    else if (q.kind === 'pinned') lines.push(`     [置顶评论${likeText}] ${cleanText(q.text)}`)
-    else if (q.kind === 'dissent') lines.push(`     [不同意见${likes === null ? '' : ` ${likes}`}] ${cleanText(q.text)}`)
+    else if (q.kind === 'comment') lines.push(`     [评论${likeText}] ${shown}`)
+    else if (q.kind === 'pinned') lines.push(`     [置顶评论${likeText}] ${shown}`)
+    else if (q.kind === 'dissent') lines.push(`     [不同意见${likes === null ? '' : ` ${likes}`}] ${shown}`)
   }
   // 顺序说清楚：说清了她才不会拿赞数去推位置；不说，赞数就是唯一读得通的依据。
   if ((p.comments?.length ?? 0) > 0) lines.push('     （这些评论按 B 站的热度排，不是按赞数排）')

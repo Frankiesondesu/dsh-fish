@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { registerCapture, debrief } from '../lib/capture.js'
-import { readEvents, paths, writeConfig } from '../lib/store.js'
+import { readEvents, paths, writeConfig, appendEvent } from '../lib/store.js'
 import { saveChannel } from '../lib/channels.js'
 import { normalizeConfig } from '../lib/settings.js'
 import { deriveSelf } from '../lib/derive.js'
+import { worldBeliefsOf } from '../lib/persona.js'
+import { rememberForeignLine, resetForeignLines } from '../lib/foreignline.js'
 
 async function withRoot(fn) {
   const root = await mkdtemp(join(tmpdir(), 'fish-cap-'))
@@ -304,6 +306,95 @@ test('拒绝要登记写在 growth_commit 的说明里（2026-11-13 用户选方
   })
 })
 
+// ---- 2026-11-27（外部报告）：群里写下的那条，场次要跟着落下 ----
+// 现场：她在群房那轮对群友起了心思、调 growth_commit 记下来，落的是一条没有任何
+// 场次标记的 utterance。三处于是各说各话——体检的「她在群里说过的话」数不到它、
+// `/say` 的落盘额度反被它占、事后也分不出这条是在哪儿说的。
+// 事件流只追加，老事件不补写：这条只保证以后写的那几条带得上。
+test('群房里她调 growth_commit：写下的那条带 scene:group；书房那条不带（2026-11-27）', async () => {
+  await withRoot(async (root) => {
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+    await saveChannel(root, { channel: 'qq-group:1', scene: 'group', sessionId: 's-group', title: '摸鱼群' })
+
+    const inGroup = await tool.execute(
+      { type: 'utterance', text: '老王这人嘴硬心软。', topic: '老王' },
+      { agent: { session: { id: 's-group' } } },
+    )
+    assert.equal(inGroup.ok, true)
+
+    const atHome = await tool.execute(
+      { type: 'utterance', text: '晚上比白天安静。' },
+      { agent: { session: { id: 's-home' } } },
+    )
+    assert.equal(atHome.ok, true)
+
+    const { events } = await readEvents(root)
+    const group = events.find((e) => e.id === inGroup.id)
+    const home = events.find((e) => e.id === atHome.id)
+    assert.equal(group.scene, 'group', '群房里写的那条要带场次')
+    assert.equal(home.scene, undefined, '书房那条不落 scene（desk 是默认值，落库时省掉）')
+  })
+})
+
+// ---- 同类缺口的另一半：topic 填的是人，就得挂到人身上 ----
+// 不补 who 的时候，「老王这人嘴硬心软」既不在人物段（people.js 只按 who 建人），
+// 又留在「## 你自己说过的话」里（worldBeliefsOf 的人名集合来自同一批人）——
+// 一句关于人的判断被当成她对世界的判断。只认已经出现过的名字，不按 topic 凭空建人。
+test('群房里记一个认识的人：topic 命中 who.name 就补 who，不进「你自己说过的话」（2026-11-27）', async () => {
+  await withRoot(async (root) => {
+    // 老王此前在群里说过话——他的名字因此「出现过」一次
+    await appendEvent(
+      { type: 'voice', text: '这个游戏好玩吗', scene: 'group', who: { id: 'qq:10001', name: '老王' } },
+      { day: 1, stage: 1, source: 'system' },
+      root,
+    )
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+    await saveChannel(root, { channel: 'qq-group:1', scene: 'group', sessionId: 's-group', title: '摸鱼群' })
+
+    const out = await tool.execute(
+      { type: 'utterance', text: '老王这人嘴硬心软。', topic: '老王' },
+      { agent: { session: { id: 's-group' } } },
+    )
+    assert.equal(out.ok, true)
+
+    const { events } = await readEvents(root)
+    const ev = events.find((e) => e.id === out.id)
+    assert.deepEqual(ev.who, { id: 'qq:10001', name: '老王' }, 'topic 命中人名就补 who，id 沿用那个人的')
+
+    const model = deriveSelf(events, {})
+    const wang = model.people.find((p) => p.name === '老王')
+    assert.ok(wang, '要挂到老王名下')
+    assert.equal(wang.judgments.length, 1)
+    assert.ok(
+      worldBeliefsOf(model).every((b) => !String(b.text).includes('嘴硬心软')),
+      '挂到人身上的判断不许再出现在「你自己说过的话」里',
+    )
+  })
+})
+
+test('topic 不是人名（短标签）时照样不建人：规矩那条也不许变成一个人（2026-11-27）', async () => {
+  await withRoot(async (root) => {
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+
+    const label = await tool.execute({ type: 'utterance', text: '熬夜不好。', topic: '熬夜' })
+    assert.equal(label.ok, true)
+    const rule = await tool.execute({ type: 'utterance', text: '不替别人改自己。', topic: '规矩' })
+    assert.equal(rule.ok, true)
+
+    const { events } = await readEvents(root)
+    assert.equal(events.find((e) => e.id === label.id).who, undefined, '短标签不是人，不补 who')
+    assert.equal(events.find((e) => e.id === rule.id).who, undefined, '规矩更不是人')
+    const model = deriveSelf(events, {})
+    assert.equal(model.people.filter((p) => p.id !== 'owner').length, 0, '不许凭空建人')
+  })
+})
+
 // ---- 1.0.8（G）：refs 钉材料 ----
 test('refs：去重、去空、截 6 条；回执里回一遍，事件里原样落下', async () => {
   await withRoot(async (root) => {
@@ -399,5 +490,63 @@ test('growth_commit 缺 type：回执说清没收到 type 和收到的键，且�
 
     const { events } = await readEvents(root)
     assert.equal(events.filter((e) => e.type !== 'meta').length, 0, '缺 type 时一次都不写')
+  })
+})
+
+// 2026-12-03（用户 m04597）：别人的字不许落成她的判断。
+// 群友的话经桥进来之后，模型可能把那段原话当成「她说的」交给 growth_commit——
+// 那不是缺来源，是冒充：写进去就进判断、进立场、进人物档案，还删不掉
+// （events.jsonl 只追加）。所以入口要能认出「这句是别人说的」。
+test('别人说进来的原话不能落成她的判断（入口拦）', async () => {
+  await withRoot(async (root) => {
+    resetForeignLines()
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+    const sid = 's-guest-line'
+    const exec = { agent: { session: { header: { id: sid } } } }
+    rememberForeignLine(sid, '阿辰下周要去出差，可能半个月才回来。')
+
+    const borrowed = await tool.execute({ type: 'utterance', text: '阿辰下周要去出差，可能半个月才回来。' }, exec)
+    assert.equal(borrowed.ok, false)
+    assert.match(borrowed.note, /别人说的/)
+    assert.equal(borrowed.id, '')
+
+    // 连续片段也算：整句被切成半句交上来，还是别人的字
+    const piece = await tool.execute({ type: 'utterance', text: '可能半个月才回来' }, exec)
+    assert.equal(piece.ok, false)
+
+    // 连同注入的说话人前缀一起抄，也要拦
+    const prefixed = await tool.execute({ type: 'utterance', text: '阿辰在群里说：下周要去出差。' }, exec)
+    assert.equal(prefixed.ok, false)
+
+    // 她自己的看法照常落盘（只是提到同一个人、同一件事）
+    const own = await tool.execute({ type: 'utterance', text: '阿辰要出差半个月，我有点不想他走。' }, exec)
+    assert.equal(own.ok, true)
+
+    // 别的会话不受影响：这条原话只属于那间房
+    const elsewhere = await tool.execute({ type: 'utterance', text: '阿辰下周要去出差，可能半个月才回来。' })
+    assert.equal(elsewhere.ok, true)
+
+    const { events } = await readEvents(root)
+    const said = events.filter((e) => e.type === 'utterance').map((e) => String(e.text ?? ''))
+    assert.equal(said.length, 2, '只该落她自己的那句和别人会话里的那句')
+    assert.equal(said.filter((s) => s === '阿辰下周要去出差，可能半个月才回来。').length, 1, '只有别的会话那一次能落盘，那间房里的三次都被拦下')
+  })
+})
+
+test('stand=hold 没有真实 refs：降成 guess 并说清，不把顺口的话升成锚', async () => {
+  await withRoot(async (root) => {
+    const ctx = fakeCtx()
+    registerCapture(ctx, { root })
+    const tool = ctx.regs.get('growth_commit')
+
+    const out = await tool.execute({ type: 'utterance', text: '我认下：家里的事要先落成动作。', stand: 'hold' })
+    assert.equal(out.ok, true)
+    assert.match(out.note, /先按「我猜的」放/)
+
+    const { events } = await readEvents(root)
+    const e = events.find((x) => x.type === 'utterance')
+    assert.equal(e.stand, 'guess')
   })
 })

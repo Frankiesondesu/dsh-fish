@@ -31,16 +31,50 @@ export async function readHomeRecord(root = rootDir()) {
 }
 
 /**
+ * 家门口那条会话之外，还有谁的房间里住着上一局的话（2026-12-01，外部反馈）。
+ *
+ * 只读三本台账，不 import 那些模块（免得绕出循环依赖）：
+ *   channels.json（群房、群友私聊房）、bridge.json（桥认领过的会话）、
+ * unclaimed.json（没认领的会话）。
+ * 读不出来就跳过那一本——少归档一条是遗憾，让重开整个失败是事故。
+ *
+ * @param {string} [root]
+ * @returns {Promise<string[]>}
+ */
+export async function otherHomeSessionIds(root = rootDir()) {
+  const ids = new Set()
+  const rd = async (name) => {
+    try { return await readJson(join(paths(root).root, name), null) } catch { return null }
+  }
+  const ch = await rd('channels.json')
+  for (const r of Array.isArray(ch?.list) ? ch.list : []) {
+    const sid = String(r?.sessionId ?? '').trim()
+    if (sid) ids.add(sid)
+  }
+  const br = await rd('bridge.json')
+  if (br && br.sessions && typeof br.sessions === 'object') {
+    for (const k of Object.keys(br.sessions)) if (k) ids.add(String(k))
+  }
+  const un = await rd('unclaimed.json')
+  for (const r of Array.isArray(un?.list) ? un.list : []) {
+    const sid = String(r?.sessionId ?? '').trim()
+    if (sid) ids.add(sid)
+  }
+  return [...ids]
+}
+
+/**
  * 把「大肥鱼的家」里登记过的会话全部归档。
  *
  * @param {object} ctx  宿主上下文（cordis）
  * @param {object} opts
  * @param {string} opts.root     状态库根目录
  * @param {object} [opts.home]   提前读好的 home.json（resetAll 之后文件已经不在了，调用方要先读）
+ * @param {string[]} [opts.extra] 额外要退役的会话 id（群房、桥会话等）
  * @param {(m:string)=>void} [opts.log]
  * @returns {Promise<{ok:boolean, archived:string[], failed:string[], why:string}>}
  */
-export async function retireHomeSessions(ctx, { root = rootDir(), home = null, log } = {}) {
+export async function retireHomeSessions(ctx, { root = rootDir(), home = null, log, extra = [] } = {}) {
   const out = { ok: false, archived: [], failed: [], why: '' }
   const reg = ctx?.get?.('workspaceRegistry') ?? ctx?.workspaceRegistry
 
@@ -70,6 +104,13 @@ export async function retireHomeSessions(ctx, { root = rootDir(), home = null, l
     for (const id of ws.sessionIds) if (id) ids.add(String(id))
   }
   if (record?.sessionId) ids.add(String(record.sessionId))
+  // 2026-12-01（外部反馈）：家门口那条会话之外，还有群房/私聊房、被认领的桥会话、
+  // 没认领的会话——它们同样住着上一局的话。调用方从 channels.json / bridge.json /
+  // unclaimed.json 里收集好 id 传进来，一起归档。
+  for (const id of Array.isArray(extra) ? extra : []) {
+    const sid = String(id ?? '').trim()
+    if (sid) ids.add(sid)
+  }
 
   if (!ids.size) {
     out.ok = true

@@ -62,6 +62,33 @@ export function redactOwner(text, name, replacement = REPLACEMENT) {
 }
 
 /**
+ * 把 text 里她叫过{T}的**每一个**称呼都换成「对方」。
+ *
+ * 为什么不是只换现在的名字（2026-12-02，改口通道收紧时审出来的）：
+ * 她改口之后，`model.name` 已经是新称呼，旧名字不再被替换——可她的旧回复、
+ * 写过的话、B 站评论里还留着旧称呼。旧名字往往正是那个**写错了**的名字
+ * （比如群里某位成员的名字），漏出去比不换更糟。`model.ownerNames` 记着
+ * 真正生效过的每个称呼（最近在前，最多 8 个），这里全换。
+ *
+ * 顺序按名字长度从长到短：「阿辰」先换掉，才不会把「阿辰哥」拆成「对方哥」。
+ *
+ * @param {string} text
+ * @param {string|string[]} names  model.ownerNames（或单个名字，兼容老调用）
+ * @param {string} [replacement]
+ * @returns {string}
+ */
+export function redactOwnerAll(text, names, replacement = REPLACEMENT) {
+  let out = String(text ?? '')
+  const list = (Array.isArray(names) ? names : [names])
+    .map((n) => String(n ?? '').trim())
+    .filter(Boolean)
+  if (!out || !list.length) return out
+  const ordered = [...new Set(list)].sort((a, b) => b.length - a.length)
+  for (const n of ordered) out = redactOwner(out, n, replacement)
+  return out
+}
+
+/**
  * 给「带 @ 前缀」的场景用：前缀原样保留，只脱敏正文。
  * B 站评论的 @ 是账号昵称（公开的），不该被当成主人称呼替换掉。
  */

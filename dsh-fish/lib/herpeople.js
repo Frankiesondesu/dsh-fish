@@ -17,11 +17,10 @@ import { rootDir, readEvents } from './store.js'
 import { loadConfig } from './settings.js'
 import { defineTool } from './tool.js'
 import { deriveSelf } from './derive.js'
-import { findPerson, renderPerson, PEOPLE_READ_MAX } from './people.js'
-import { pronounOf } from './pronoun.js'
-
-/** 一次名单回几条：名单本身很短，全给也行，但这里与 `PEOPLE_MAX` 对齐。 */
-const LIST_MAX = 24
+import { renderPerson, PEOPLE_READ_MAX } from './people.js'
+import { fillOwner, ownerWordOf } from './pronoun.js'
+import { looksLikeSystemHeard, normalizeScene } from './schema.js'
+import { audienceVerdict, isHeardAllowed, isSharedSession, withheldHeardNotice, withoutRejectedHeard } from './shared.js'
 
 /** 名字匹配词最长多少个字（防止她拿一整段话当名字）。 */
 const WANT_MAX = 40
@@ -57,7 +56,7 @@ export function registerHerPeople(ctx, deps = {}) {
       name: 'her_people',
       description:
         '翻你认识的人：你怎么看这个人、这个人说过什么、你拒绝过什么。' +
-        '不给名字就回一份名单；给一个名字（或者名字里的几个字）就回那一个人。' +
+        '不给名字就回一份名单；给一个名字（或者名字里的几个字）就回那一个人；对上好几个会把候选摆出来。' +
         '一次一份，太长的会截断。',
       parameters: toJsonSchema({
         name: {
@@ -82,16 +81,35 @@ export function registerHerPeople(ctx, deps = {}) {
         },
         render: (_args, out) => [{ type: 'text', text: out.text }],
       },
-      async execute(args) {
+      async execute(args, exec) {
         try {
-          const { events } = await readEvents(root).catch(() => ({ events: [] }))
+          const { events: rawEvents } = await readEvents(root).catch(() => ({ events: [] }))
           const { config } = await loadConfig(root).catch(() => ({ config: {} }))
+          const word = ownerWordOf(config)
+          const cleanEvents = withoutRejectedHeard(Array.isArray(rawEvents) ? rawEvents : [])
+          const shared = isSharedSession(config, rawEvents)
+      const verdict = audienceVerdict(ctx, exec, 'her_people', { config, events: rawEvents, root })
+          const withheldOwnerHeard =
+            shared && !verdict.ownerOnly
+              ? cleanEvents.filter(
+                  (e) =>
+                    e?.type === 'heard' &&
+                    normalizeScene(e.scene) !== 'group' &&
+                    (!e?.who?.id || String(e.who.id).trim() === 'owner') &&
+                    String(e.text ?? '').trim() &&
+                    !looksLikeSystemHeard(e.text),
+                ).length
+              : 0
+          const events = shared && !verdict.ownerOnly
+            ? cleanEvents.filter((e) => isHeardAllowed(e, verdict))
+            : cleanEvents
           // 2026-11-24 审计：这里从前自己调 `peopleOf(events)`，**不传她的称呼**，
           // 于是主人那一行永远没有名字、靠 `topic` 写称呼的判断一条也挂不上——
           // 身份段里摆着「你对猫有过一句准话」，翻出来却没有这句；她按名单里的字
           // 去查也查不到。现在跟身份段走同一个派生（`deriveSelf`），一个真相源。
-          const model = deriveSelf(Array.isArray(events) ? events : [], {
+          const model = deriveSelf(events, {
             growthDays: config?.growthDays,
+            owner: config?.owner,
           })
           const call = String(model?.name ?? '').trim().slice(0, WANT_MAX)
           // 开关关着时，她的世界里只有{T}一个人——工具也不该把别人翻出来。
@@ -100,10 +118,14 @@ export function registerHerPeople(ctx, deps = {}) {
           // 只有称呼、没有任何往来记录的人不摆：一个空壳子页面对她没信息量，
           // 还会让「你现在认识 N 个人」这个数虚高。
           const hasContent = (p) =>
+            p.registered === true ||
             p.times > 0 || p.judgments.length > 0 || p.changed.length > 0 || p.said.length > 0 || p.didTo.length > 0
           const people = (others ? all : all.filter((p) => p.id === 'owner')).filter(hasContent)
 
           if (!people.length) {
+            if (withheldOwnerHeard > 0) {
+              return { found: false, text: fillOwner(withheldHeardNotice(withheldOwnerHeard), word) }
+            }
             return {
               found: false,
               text:
@@ -118,24 +140,44 @@ export function registerHerPeople(ctx, deps = {}) {
             .slice(0, WANT_MAX)
 
           if (args?.list === true || !want) {
-            const rows = people.slice(0, LIST_MAX)
+            // 2026-11-29（用户 m03353）：名单不再截 24 条——50 个实名的人里，
+            // 后 26 个从前她永远看不见。名字本身很短，全列出来比藏一半有用。
+            const listLines = [`你现在认识 ${people.length} 个人：`, ...people.map((p) => nameLine(p, call))]
+            if (withheldOwnerHeard > 0) listLines.push(fillOwner(withheldHeardNotice(withheldOwnerHeard), word))
             return {
               found: true,
-              text: [`你现在认识 ${people.length} 个人：`, ...rows.map((p) => nameLine(p, call))].join('\n'),
+              text: listLines.join('\n'),
             }
           }
 
-          // 名单里写的是哪个字，就得能用那个字查到（见 `labelOf`）：名字匹配不上时，
-          // 再按名单上显示的那个说法找一遍——她照着名单问，不该得到「没找到」。
-          let hit = findPerson(people, want)
+          // 名单里写的是哪个字，就得能用那个字查到（见 `labelOf`）。
+          // 2026-11-29（用户 m03353）：先认全名，再认几个字；几个字对上多个人的时候
+          // 不替她挑——把候选摆出来，让她自己说清是哪一个。
+          const label = (p) => labelOf(p, call)
+          const candidates = (list) =>
+            list
+              .map((p) => {
+                const j = p.judgments[0]
+                const tail = j ? `：你写过「${String(j.text ?? '').slice(0, 30)}」` : ''
+                return `- ${label(p)}（${p.id}）${tail}`
+              })
+              .join('\n')
+          const ambiguous = (list) =>
+            [`有 ${list.length} 个人都对得上「${want}」：`, candidates(list), '要看哪一个，把名字说全一点，或者把后面那个 id 说给我。'].join('\n')
+          let hit = people.filter((p) => label(p) === want)
+          if (hit.length > 1) return { found: true, text: ambiguous(hit) }
           if (!hit.length) {
-            const byLabel = people.filter((p) => {
-              const n = labelOf(p, call)
-              return n === want || n.includes(want) || want.includes(n)
+            const fuzzy = people.filter((p) => {
+              const n = label(p)
+              return n && (n.includes(want) || want.includes(n))
             })
-            if (byLabel.length) hit = byLabel
+            if (fuzzy.length > 1) return { found: true, text: ambiguous(fuzzy) }
+            hit = fuzzy
           }
           if (!hit.length) {
+            if (withheldOwnerHeard > 0 && (want === call || want === word || want === '你说的那个人')) {
+              return { found: false, text: fillOwner(withheldHeardNotice(withheldOwnerHeard), word) }
+            }
             return {
               found: false,
               text:
@@ -144,7 +186,11 @@ export function registerHerPeople(ctx, deps = {}) {
                 '。',
             }
           }
-          const text = hit.map((p) => renderPerson(p, { pronoun: pronounOf(config) })).join('\n\n')
+          // 明写了 owner.slotName 就填它（ownerWordOf）
+          let text = hit.map((p) => renderPerson(p, { pronoun: word, startAt: model?.startAt })).join('\n\n')
+          if (withheldOwnerHeard > 0 && hit.some((p) => p.id === 'owner')) {
+            text += `\n${fillOwner(withheldHeardNotice(withheldOwnerHeard), word)}`
+          }
           return {
             found: true,
             text: text.length > PEOPLE_READ_MAX ? `${text.slice(0, PEOPLE_READ_MAX)}…` : text,

@@ -103,7 +103,20 @@ async function mount(seed = {}) {
     assert.ok(e, '要能认出自动保存那个 effect')
     e.fn()
   }
-  return { render, runAutosave }
+  const runLoad = async () => {
+    // 读盘那一个 effect：useEffect(() => { load() }, [load])，load 是 useCallback 过的 async function
+    const e = react.effects().find((x) => Array.isArray(x.deps) && x.deps.length === 1
+      && typeof x.deps[0] === 'function' && x.deps[0].constructor.name === 'AsyncFunction')
+    assert.ok(e, '要能认得读盘那一个 effect')
+    await e.deps[0]()
+  }
+  const runTabLoad = async () => {
+    const e = react.effects().find((x) => Array.isArray(x.deps) && x.deps.length === 2
+      && typeof x.deps[0] === 'string' && typeof x.deps[1] === 'function')
+    assert.ok(e, '要能认出页签取数那个 effect')
+    await e.deps[1](e.deps[0])
+  }
+  return { render, runAutosave, runLoad, runTabLoad, effects: () => react.effects() }
 }
 
 /** 假的同源接口：没登记的路径一律 404。 */
@@ -114,6 +127,10 @@ function stubFetch(routes) {
     const key = Object.keys(routes).find((k) => path === k || path.startsWith(`${k}?`))
     if (!key) return { ok: false, status: 404, json: async () => ({ error: 'not found' }) }
     const body = typeof routes[key] === 'function' ? routes[key](path, opts) : routes[key]
+    // 想造一个失败的接口：route 回 { __status: 500 }
+    if (body && typeof body === 'object' && body.__status) {
+      return { ok: body.__status < 400, status: body.__status, json: async () => ({ error: 'boom' }) }
+    }
     return { ok: true, status: 200, json: async () => body }
   }
   return () => { globalThis.fetch = prev }
@@ -264,10 +281,17 @@ test('醒的时段：说清哪些会自己醒、过了结束时间不再醒、�
 })
 
 test('醒的时段：起止填成同一时刻就地报错，并告诉用户全天怎么写', async () => {
-  const { render } = await mount({ state: stateWith(), tab: 'grow', wakeFrom: '08:00', wakeTo: '08:00' })
+  const { render } = await mount({ state: stateWith(), tab: 'grow', wakeSegs: [['08:00', '08:00']] })
   const box = text(field(render(), '她醒着的时间段'))
   assert.match(box, /开始和结束不能是同一时刻/)
   assert.match(box, /要全天，请设 00:00–23:59/)
+})
+
+test('醒的时段可以多加一段：两段各自独立，删掉只剩一段', async () => {
+  const { render, react } = await mount({ state: stateWith(), tab: 'grow' })
+  const before = text(render())
+  assert.match(before, /再加一段/)
+  assert.doesNotMatch(before, /删掉这段/, '只有一段时不给删')
 })
 
 // ---------------------------------------------------------------------------
@@ -723,6 +747,57 @@ test('重开、重新搭一间之后，指到「状态」页的「现在叫醒�
   }
 })
 
+test('重开成功之后这一屏要重新读一遍盘：看过的视频、账本行数都从 0 开始（2026-12-02，外部反馈）', async () => {
+  // 用户报的原话：重置之后看视频的历史记录不会更新。
+  // 数据其实已经随整个目录搬进 dsh-fish-backups/reset-*，/history 也早回空了；
+  // 坏在界面上这张卡是 load() 灌的，而 load() 只在打开设置页时跑一次——
+  // 重置成功却不再读一遍，用户看到的就是「重置没生效」。
+  const s = stateWith()
+  const seen = { history: 0, resetGet: 0 }
+  const restore = stubFetch({
+    '/reset': (path, opts) => {
+      if (opts && opts.method === 'POST') return { ok: true, movedTo: 'dsh-fish-backups/reset-20261202-180000' }
+      seen.resetGet += 1
+      // 第一次（重置前）账本两千多行；第二次（重置后）该是空的
+      return seen.resetGet === 1
+        ? { exists: true, events: 2440, diaries: 12, reports: 5, hasHome: true, bytes: 500000 }
+        : { exists: false, events: 0, diaries: 0, reports: 0, hasHome: false, bytes: 0 }
+    },
+    '/state': s,
+    // 读盘那一段会 await 这四条（别的都自己 catch 住了），缺一条整段就中断，
+    // 走到 /reset 之前就进了 catch——那样这条用例会以「读不到重置前的账本」红。
+    '/beliefs': {},
+    '/diary': {},
+    '/config': { config: {} },
+    '/browse': {},
+    '/history': () => { seen.history += 1; return { days: 14, q: '', total: 0, groups: [] } },
+  })
+  const flush = async () => { for (let i = 0; i < 16; i += 1) await Promise.resolve() }
+  try {
+    const app = await mount({ state: s, tab: 'data', resetAsk: true })
+    // 假 React 的 effect 是渲染时才收集的：先渲染一次，才认得读盘那一个。
+    app.render()
+    await app.runLoad()
+    await flush()
+    button(app.render(), '上网').props.onClick()
+    app.render()
+    await app.runTabLoad()
+    button(app.render(), '数据').props.onClick()
+    app.render()
+    const before = seen.history
+    assert.match(card(app.render(), '重置大肥鱼').all, /账本 2440 行/, '重置前的这一份要读得到')
+    await button(app.render(), '确定，重开').props.onClick()
+    await flush()
+    // 回执还在，没有被重新读盘冲掉
+    assert.match(noteOf(app.render()), /^已重开。/, '重新读盘不该把回执挤掉')
+    assert.match(card(app.render(), '重置大肥鱼').all, /账本 0 行/, '账本行数要跟着回到 0')
+    button(app.render(), '上网').props.onClick()
+    app.render()
+    await app.runTabLoad()
+    assert.ok(seen.history > before, '重置后再次进入上网页要重新拉 /history，不能复用上一局缓存')
+  } finally { restore() }
+})
+
 test('升级卡：新包名的副本在 node_modules 下多一层 @ssamurias', async () => {
   const s = stateWith({ upgrade: { stale: true, why: '源目录里是 0.9.6，正在跑的却是 0.9.5', sourcePath: 'D:/src/dsh-fish' } })
   const { render } = await mount({ state: s, tab: 'data' })
@@ -997,6 +1072,61 @@ test('看过的视频：搜到一个都没有时说清是没有，不是没读�
     assert.doesNotMatch(empty, /还没?\s*有记录/, '不能说成没有记录')
   } finally { stop() }
 })
+test('看过的视频：两列大图卡片，一天装不下时翻页还接着这一天往下数', async () => {
+  // 2026-12-01（用户要求参考 dsh-bili-scroll）：单列小图改成两列 16:9 大封面。
+  // 一天刷很多条时一页只放 6 条（3 行），日期头要报「本页 n / 共 N 条」，
+  // 翻到第二页还得是同一天、接着往下数——不能把日期头丢掉、也不能重头再列。
+  const many = { total: 25, groups: [{
+    date: '2026-11-30',
+    items: Array.from({ length: 25 }, (_, i) => ({
+      bvid: `BV1aa411a7a${String(i).padStart(2, '0')}`,
+      title: `今天第 ${i + 1} 条`,
+      up: '甲UP',
+      how: i % 2 ? 'look' : 'watch',
+      url: `https://www.bilibili.com/video/BV1aa411a7a${String(i).padStart(2, '0')}`,
+    })),
+  }] }
+  const app = await mount({ state: stateWith(), tab: 'bili', hist: many, histDays: 14 })
+  const first = card(app.render(), '看过的视频').node
+  const grids = findAll(first, (n) => hasClass(n, 'histgrid'))
+  assert.equal(grids.length, 1, '每天一个网格')
+  const cards = findAll(grids[0], (n) => n.type === 'a' && hasClass(n, 'histcard'))
+  assert.equal(cards.length, 6, '一天 25 条、两列三行')
+  assert.ok(findAll(cards[0], (n) => n.type === 'img' && hasClass(n, 'histcover')).length === 1,
+    '每张卡都要有一张封面')
+  assert.match(String(cards[0].props.href), /^https:\/\/www\.bilibili\.com\/video\//)
+  assert.match(text(first), /11-30/, '日期头要在')
+  assert.match(text(first), /本页 6 \/ 共 25 条/, '要说清是这一天的一部分')
+  assert.match(text(first), /第 1 \/ 5 页 · 一页 6 条/, '两列之后一页是偶数')
+
+  button(first, '更早').props.onClick()
+  const second = card(app.render(), '看过的视频').node
+  assert.match(text(second), /11-30/, '翻页之后还是这一天')
+  assert.match(text(second), /本页 6 \/ 共 25 条/)
+  assert.equal(findAll(second, (n) => n.type === 'a' && hasClass(n, 'histcard')).length, 6)
+})
+
+test('看过的视频：一天一页装得下时不多出翻页条，每天各起一个块', async () => {
+  // 7 条/2 天：按条数一页放得下（不足 8 条全放），不该出「第 1 / 1 页」这种噪音；
+  // 两天的条目要分成两个日期块，各自标总条数，而不是混在一个网格里。
+  const app = await mount({ state: stateWith(), tab: 'bili', hist: {
+    total: 7,
+    groups: [
+      { date: '2026-11-20', items: Array.from({ length: 4 }, (_, i) => ({
+        bvid: `BV1bb411b7b${i}`, title: `二十号第 ${i + 1} 条`, up: '乙UP', how: 'watch' })) },
+      { date: '2026-11-19', items: Array.from({ length: 3 }, (_, i) => ({
+        bvid: `BV1cc411c7c${i}`, title: `十九号第 ${i + 1} 条`, up: '丙UP', how: 'browse' })) },
+    ],
+  }, histDays: 14 })
+  const node = card(app.render(), '看过的视频').node
+  const grids = findAll(node, (n) => hasClass(n, 'histgrid'))
+  assert.equal(grids.length, 2, '两天各一个网格')
+  assert.deepEqual(grids.map((g) => findAll(g, (n) => hasClass(n, 'histcard')).length), [4, 3])
+  assert.match(text(node), /11-20/)
+  assert.match(text(node), /11-19/)
+  assert.doesNotMatch(text(node), /第 \d+ \/ \d+ 页/, '装得下就不出翻页条')
+})
+
 
 // ---------------------------------------------------------------------------
 // 成长天数（2026-11-25，用户 m00361 选 A）
@@ -1032,4 +1162,178 @@ test('页头也按天数直接写，不再出现「x / y 天」', async () => {
   const sub = findAll(render(), (n) => hasClass(n, 'sub')).map(text).join('')
   assert.match(sub, /已成长 31 天/, `页头要给总天数：${sub}`)
   assert.doesNotMatch(sub, /31\s*\/\s*30/, `页头别再写 31 / 30：${sub}`)
+})
+
+// ---------------------------------------------------------------------------
+// 设置页读盘（2026-11-28，外部反馈：七项全显示默认值）
+// ---------------------------------------------------------------------------
+
+test('读盘：/state 挂了，设置页也要从 /config 把值灌进来，不许停在默认值', async () => {
+  // 用户那边看到 1 / 1 / 20:00-23:00，全是 useState 的初值——因为 /state 一失败，
+  // 后面 /config 那一段整段被跳过。设置页的值本来就该由 /config 决定。
+  const s = stateWith()
+  const restore = stubFetch({
+    '/state': { __status: 500 },
+    '/beliefs': {},
+    '/diary': {},
+    '/browse': {},
+    '/config': {
+      config: {
+        wakesPerDay: 8,
+        daily: { events: 8, questions: 1, quietMin: 10 },
+        window: ['18:00', '09:00'],
+        absenceAfterDays: 2,
+      },
+      file: 'config.json',
+    },
+  })
+  try {
+    const app = await mount({ state: s, tab: 'grow' })
+    app.render()
+    await app.runLoad()
+    const tree = app.render()
+    const val = (label) => {
+      const box = findAll(field(tree, label), (n) => n.type === 'input')[0]
+      assert.ok(box, `「${label}」要有一个输入框`)
+      return String(box.props.value ?? '')
+    }
+    assert.equal(val('每天定时醒几次'), '8', '盘上是 8 次，页面不能显示默认的 1')
+    assert.equal(val('每天几张事件卡'), '8', '盘上是 8 张，页面不能显示默认的 1')
+    const win = findAll(field(tree, '她醒着的时间段'), (n) => n.type === 'input').map((n) => String(n.props.value ?? ''))
+    assert.deepEqual(win, ['18:00', '09:00'], `盘上是 18:00-09:00，不许停在默认的 20:00-23:00`)
+  } finally {
+    restore()
+  }
+})
+
+test('读盘：/config 没回整份配置，就得当场说「还没读全」，不能假装读全了', async () => {
+  // 空体 / 坏 JSON 时 jget 回 {}，以前照样算「读全了」——下一次自动保存就会拿初值盖盘。
+  const s = stateWith()
+  const posts = []
+  const restore = stubFetch({
+    '/state': s,
+    '/beliefs': {},
+    '/diary': {},
+    '/browse': {},
+    '/config': (path, opts) => { if (opts.method === 'POST') posts.push(opts.body); return {} },
+  })
+  try {
+    const app = await mount({ state: s, tab: 'grow' })
+    app.render()
+    await app.runLoad()
+    const tree = app.render()
+    assert.match(text(tree), /还没从盘上读全/, '读不到配置要当场说出来，不能静默显示默认值')
+    // 这时候动一下设置，也不许写盘
+    app.runAutosave()
+    assert.equal(posts.length, 0, '没读全就不写盘')
+  } finally {
+    restore()
+  }
+})
+
+test('重开失败：回执留在重置卡里（说清已排好），不是页顶一行红字', async () => {
+  const s = stateWith()
+  const restore = stubFetch({
+    '/reset': {
+      ok: false, pending: true, code: 'EPERM',
+      note: '这一刻有文件正被读写，没搬成（EPERM）。已经排好：下次启动 DSH 时会先搬。想现在生效，就完全退出 DSH 再打开。',
+      pendingInfo: { phase: 'armed', armedAt: '2026-11-28T10:00:00.000Z' },
+    },
+    '/state': s,
+  })
+  try {
+    const app = await mount({ state: s, tab: 'data', resetAsk: true })
+    await button(app.render(), '确定，重开').props.onClick()
+    const tree = app.render()
+    const c = card(tree, '重置大肥鱼')
+    assert.match(c.all, /没搬成/)
+    assert.match(c.all, /下次启动 DSH 时会先搬/)
+    assert.match(c.all, /取消这次重开/)
+    assert.equal(findAll(tree, (n) => n.type === 'pre' && hasClass(n, 'err')).length, 0, '失败回执不该再甩到页顶')
+  } finally { restore() }
+})
+
+test('排好了还没搬：卡片上说清「下次启动先搬」，并且能取消', async () => {
+  const s = stateWith()
+  const seen = []
+  const restore = stubFetch({
+    '/state': s,
+    '/reset/cancel': (path, opts) => {
+      seen.push(JSON.parse(opts.body))
+      return { ok: true, removed: true, note: '已取消，什么都没动。', pending: null }
+    },
+  })
+  try {
+    const app = await mount({ state: s, tab: 'data', resetPending: { phase: 'armed', armedAt: '2026-11-28T10:00:00.000Z' } })
+    let c = card(app.render(), '重置大肥鱼')
+    assert.match(c.all, /下次启动 DSH 时会先搬/)
+    assert.match(c.all, /取消这次重开/)
+    await button(app.render(), '取消这次重开').props.onClick()
+    c = card(app.render(), '重置大肥鱼')
+    assert.match(c.all, /已取消/)
+    assert.deepEqual(seen, [{ confirm: 'reset' }])
+  } finally { restore() }
+})
+
+test('上一次没搬成：卡片上给出原因和「再试一次」', async () => {
+  const s = stateWith()
+  const app = await mount({
+    state: s, tab: 'data',
+    resetPending: { phase: 'failed', lastRun: { ok: false, code: 'EPERM', why: '有文件正被占用' } },
+  })
+  const c = card(app.render(), '重置大肥鱼')
+  assert.match(c.all, /上次没搬成/)
+  assert.match(c.all, /有文件正被占用/)
+  assert.match(c.all, /再试一次/)
+})
+
+test('记忆星图的地址带着口令：离开「记忆」页就扔掉，回来现取一份新的（2026-12-03）', async () => {
+  // 地址里的口令每次插件启动都换（lib/mapserve.js），手上那份可能已经过期；
+  // 所以不能一直留着第一次取到的地址，离开这一页就扔，回来再问 /memory-map。
+  const OLD = `http://127.0.0.1:17322/?key=${'a'.repeat(64)}`
+  const NEW = `http://127.0.0.1:17322/?key=${'b'.repeat(64)}`
+  let asked = 0
+  const restore = stubFetch({ '/memory-map': () => { asked += 1; return { url: NEW } } })
+  const tick = () => new Promise((r) => setImmediate(r))
+  try {
+    const app = await mount({ state: stateWith(), tab: 'memory', mapUrl: OLD, mapErr: '上一回的报错' })
+    const link = (tree) => findAll(tree, (n) => n.type === 'a' && text(n).includes('打开记忆星图'))[0]
+    const tabBtn = (tree, name) => {
+      const hit = findAll(tree, (n) => n.type === 'button' && hasClass(n, 'tab') && text(n) === name)
+      assert.equal(hit.length, 1, `页签栏上要有「${name}」`)
+      return hit[0]
+    }
+    // 取星图地址的那个 effect：依赖正好是 [tab, mapUrl] 两项（扫码那两个也是两项，头一项不是页签名）
+    const mapEffect = (tab) => {
+      const hit = app.effects().filter((e) => Array.isArray(e.deps) && e.deps.length === 2
+        && e.deps[0] === tab && typeof e.deps[1] === 'string')
+      assert.equal(hit.length, 1, '要能认出取星图地址的那个 effect')
+      return hit[0]
+    }
+
+    let tree = app.render()
+    assert.equal(link(tree)?.props.href, OLD, '手上有地址时给链接')
+    mapEffect('memory').fn()
+    assert.equal(asked, 0, '手上有地址、人还在这一页时不重取')
+
+    // 离开「记忆」页：地址和上一回的报错一起扔掉，不发请求
+    tabBtn(tree, '数据').props.onClick()
+    app.render()
+    assert.equal(mapEffect('data').deps[1], OLD)
+    mapEffect('data').fn()
+    app.render()
+    assert.equal(mapEffect('data').deps[1], '', '离开这一页以后手上不再留着旧地址')
+    assert.equal(asked, 0)
+
+    // 回到「记忆」页：先说「正在准备」（旧报错不再冒出来），再现取一份
+    tabBtn(app.render(), '记忆').props.onClick()
+    tree = app.render()
+    assert.equal(link(tree), undefined, '旧地址不能再当链接给出去')
+    assert.match(text(tree), /正在准备地址/)
+    assert.doesNotMatch(text(tree), /上一回的报错/)
+    mapEffect('memory').fn()
+    for (let i = 0; i < 50 && !link(app.render()); i++) await tick()
+    assert.equal(asked, 1, '回到这一页现取一次')
+    assert.equal(link(app.render())?.props.href, NEW, '链接换成新取到的地址')
+  } finally { restore() }
 })

@@ -28,6 +28,10 @@ import {
   FAIL_MARK,
   failsToday,
   lastFailAt,
+  TOOL_MARK,
+  TOOL_QUIET_MINUTES,
+  toolsToday,
+  lastToolAt,
   SILENT_MAX_PER_DAY,
   SILENT_QUIET_MINUTES,
   idleHoursOf,
@@ -534,8 +538,51 @@ test('没送出去的回合：单独记账、占静默封顶、隔 30 分钟（2
   assert.match(capped.why, /都没落地/, '混着失败时要照实说，别只说「安静地醒过」')
 })
 
-test('每天最多几次跟着设置走：上限 12 时两次还没到顶，上限 1 时到顶', () => {
+test('做了件事但没说话：占静默封顶、单独隔 60 分钟（2026-12-05，外部报告「点点 30 分钟唤醒」）', () => {
   const now = Date.now()
+  const dk = dateKey(new Date(now))
+  const base = [ev({ ts: new Date(now - 10 * 3_600_000).toISOString() })]
+  const tool = (m, id = `ev_t${m}`) => ev({
+    id,
+    type: 'meta',
+    text: `${TOOL_MARK}${dk}:${now - m * 60_000}`,
+    ts: new Date(now - m * 60_000).toISOString(),
+  })
+
+  // 三次动手、十分钟前才醒过一次？不，三次都在 3 小时以前：不挡，也不占开口额度。
+  const three = [...base, tool(300, 'ev_a'), tool(240, 'ev_b'), tool(180, 'ev_c')]
+  assert.equal(toolsToday(three, dk), 3)
+  assert.equal(turnsToday(three, dk), 0, '动手轮不占开口额度')
+  assert.equal(lastToolAt(base), 0, '没动过手就是 0')
+  assert.equal(lastToolAt(three), now - 180 * 60_000)
+  assert.equal(proactiveState({ config: ON, events: three, now }).ok, true, '三次动手、间隔够久，应该放行')
+
+  // 刚动过手 30 分钟：这条以前完全不存在，现在要隔一会儿（60 分钟），理由写「做了件事」。
+  const justNow = [...base, tool(30)]
+  const why = proactiveState({ config: ON, events: justNow, now }).why
+  assert.match(why, /做了件事/)
+  assert.doesNotMatch(why, /没开口/, '别把动手轮说成她选择不说')
+  assert.match(proactiveState({ config: ON, events: [...base, tool(61)], now }).why, /刚说过话|^$/)
+  assert.equal(proactiveState({ config: ON, events: [...base, tool(61)], now }).ok, true, '过了 60 分钟就放行')
+
+  // 和静默、没送到共用同一个每日封顶：三次静默 + 一次动手 = 封满。
+  const mixed = [
+    ...base,
+    ...[300, 240, 180].map((m, i) => ev({
+      id: `ev_s${i}`,
+      type: 'meta',
+      text: `${SILENT_MARK}${dk}:${now - m * 60_000}`,
+      ts: new Date(now - m * 60_000).toISOString(),
+    })),
+    tool(120, 'ev_t120'),
+  ]
+  const capped = proactiveState({ config: ON, events: mixed, now })
+  assert.equal(capped.ok, false)
+  assert.match(capped.why, /太多次/)
+  assert.ok(TOOL_QUIET_MINUTES > SILENT_QUIET_MINUTES, '动手轮的间隔要比空醒更长，否则等于没改')
+})
+
+test('每天最多几次跟着设置走：上限 12 时两次还没到顶，上限 1 时到顶', () => {  const now = Date.now()
   const dk = dateKey(new Date(now))
   const turn = (h, id) => ev({ id, type: 'meta', text: `proactive-turn:${dk}:${now - h * 3_600_000}`, ts: new Date(now - h * 3_600_000).toISOString() })
   const events = [ev({ ts: new Date(now - 3 * 3_600_000).toISOString() }), turn(1, 'ev_a'), turn(2, 'ev_b')]

@@ -1,0 +1,313 @@
+{
+  "name": "U1 真实用法考卷 v1",
+  "now": "2026-12-03T12:00:00+08:00",
+  "timezone": "Asia/Shanghai",
+  "description": "按本机真实账本里的用法写的题，不是合成题材。每一条都能在 events.jsonl 里找到同形的原型：长文里的加粗小节、只剩日期串的行、时区注入噪声、同名不同人、判断与原话分开存、改口、创作名、标识符与版本号。题和判据先写死，跑出来的数字是记录，不是门槛。",
+  "events": [
+    {
+      "id": "ux-01",
+      "ts": "2026-11-28T21:00:00+08:00",
+      "type": "utterance",
+      "topic": "创作",
+      "text": "《盆花的空位》改到第三版，把翘起来的那一圈抹平了。"
+    },
+    {
+      "id": "ux-02",
+      "ts": "2026-11-30T20:00:00+08:00",
+      "type": "utterance",
+      "topic": "自我观察",
+      "text": "**说中的：** 句子变短了。以前一段话绕着说，现在三句就完事。"
+    },
+    {
+      "id": "ux-03",
+      "ts": "2026-11-05T18:52:00+08:00",
+      "type": "utterance",
+      "text": "2026-11-05 18:52:31"
+    },
+    {
+      "id": "ux-04",
+      "ts": "2026-11-29T12:00:00+08:00",
+      "type": "heard",
+      "scene": "desk",
+      "text": "Browser time zone for this request: unavailable. Ask the user to clarify."
+    },
+    {
+      "id": "ux-05",
+      "ts": "2026-11-20T23:00:00+08:00",
+      "type": "voice",
+      "scene": "group",
+      "who": {
+        "id": "qq:5011",
+        "name": "小周"
+      },
+      "text": "我最近总熬夜，凌晨两三点才睡。"
+    },
+    {
+      "id": "ux-06",
+      "ts": "2026-11-21T09:00:00+08:00",
+      "type": "utterance",
+      "topic": "小周",
+      "text": "小周总熬夜，劝了也不听。"
+    },
+    {
+      "id": "ux-07",
+      "ts": "2026-11-25T10:00:00+08:00",
+      "type": "revise",
+      "refs": [
+        "ux-06"
+      ],
+      "verdict": "refined",
+      "text": "不是总熬夜，是有时候熬。"
+    },
+    {
+      "id": "ux-08",
+      "ts": "2026-11-22T10:00:00+08:00",
+      "type": "voice",
+      "scene": "group",
+      "who": {
+        "id": "qq:5077",
+        "name": "小周"
+      },
+      "text": "我姓周，但我不熬夜。"
+    },
+    {
+      "id": "ux-09",
+      "ts": "2026-11-26T15:00:00+08:00",
+      "type": "heard",
+      "scene": "desk",
+      "text": "你上次说的那个牌子楼，我找到了。"
+    },
+    {
+      "id": "ux-10",
+      "ts": "2026-11-27T16:00:00+08:00",
+      "type": "utterance",
+      "topic": "创作",
+      "text": "牌子楼那个帖子，我打算盖到第十层。"
+    },
+    {
+      "id": "ux-11",
+      "ts": "2026-11-23T11:00:00+08:00",
+      "type": "utterance",
+      "text": "把 README 的 Install 那一节改成了 npm 版。"
+    },
+    {
+      "id": "ux-12",
+      "ts": "2026-11-24T09:00:00+08:00",
+      "type": "utterance",
+      "text": "1.1.8 加了照片锚点，growth_commit 能带 photo 了。"
+    },
+    {
+      "id": "ux-13",
+      "ts": "2026-11-29T23:00:00+08:00",
+      "type": "utterance",
+      "topic": "身体",
+      "text": "昨晚胸口疼，坐起来缓了半小时。"
+    },
+    {
+      "id": "ux-14",
+      "ts": "2026-11-19T09:00:00+08:00",
+      "type": "utterance",
+      "topic": "身体",
+      "text": "胸口疼那回是加班到两点之后。"
+    },
+    {
+      "id": "ux-15",
+      "ts": "2026-11-30T12:00:00+08:00",
+      "type": "voice",
+      "flags": [
+        "digest"
+      ],
+      "text": "（这间群房前几天聊过：熬夜、游戏、猫。）"
+    },
+    {
+      "id": "ux-16",
+      "ts": "2026-11-18T10:00:00+08:00",
+      "type": "refusal",
+      "text": "我不接「帮我写作业」这种活。"
+    }
+  ],
+  "cases": [
+    {
+      "id": "U01",
+      "family": "positive",
+      "query": "说中的",
+      "expect": [
+        "ux-02"
+      ],
+      "note": "长文里的小节名，加粗包着。"
+    },
+    {
+      "id": "U02",
+      "family": "positive",
+      "query": "句子变短",
+      "expect": [
+        "ux-02"
+      ],
+      "note": "长文中间的一句。"
+    },
+    {
+      "id": "U03",
+      "family": "positive",
+      "query": "盆花的空位",
+      "expect": [
+        "ux-01"
+      ],
+      "note": "创作名，书名号里。"
+    },
+    {
+      "id": "U04",
+      "family": "attribution",
+      "query": "小周的熬夜",
+      "expect": [
+        "ux-06",
+        "ux-05"
+      ],
+      "note": "她自己对这个人的判断，不能因为点名就被筛掉。"
+    },
+    {
+      "id": "U05",
+      "family": "attribution",
+      "query": "小周说过熬夜",
+      "expect": [
+        "ux-05",
+        "ux-06"
+      ],
+      "note": "同名两个人都在熬夜上：原话和她自己的判断都要能翻到，谁排第一由时间决定。"
+    },
+    {
+      "id": "U06",
+      "family": "attribution",
+      "query": "小周不熬夜",
+      "expect": [
+        "ux-08"
+      ],
+      "note": "同名两个人，要落到说过「不熬夜」的那一个。"
+    },
+    {
+      "id": "U07",
+      "family": "revise",
+      "query": "不是总熬夜",
+      "expect": [
+        "ux-07"
+      ],
+      "note": "改口之后能翻到改口那句。"
+    },
+    {
+      "id": "U08",
+      "family": "positive",
+      "query": "牌子楼",
+      "expect": [
+        "ux-09",
+        "ux-10"
+      ],
+      "note": "他提过一句，她也接过一句。"
+    },
+    {
+      "id": "U09",
+      "family": "positive",
+      "query": "README Install",
+      "expect": [
+        "ux-11"
+      ],
+      "note": "英文词混在中文句子中间。"
+    },
+    {
+      "id": "U10",
+      "family": "literal",
+      "query": "growth_commit",
+      "expect": [
+        "ux-12"
+      ],
+      "note": "带下划线的标识符。"
+    },
+    {
+      "id": "U11",
+      "family": "literal",
+      "query": "1.1.8",
+      "expect": [
+        "ux-12"
+      ],
+      "note": "版本号整串。"
+    },
+    {
+      "id": "U12",
+      "family": "time",
+      "query": "最近胸口疼",
+      "expectFirst": "ux-13",
+      "note": "最近那次要排在前。"
+    },
+    {
+      "id": "U13",
+      "family": "positive",
+      "query": "胸口疼 加班",
+      "expect": [
+        "ux-14"
+      ],
+      "note": "两个词的组合。"
+    },
+    {
+      "id": "U14",
+      "family": "negative",
+      "query": "驾照科目二",
+      "expect": [],
+      "note": "真没发生过的事。"
+    },
+    {
+      "id": "U15",
+      "family": "negative",
+      "query": "芒果过敏",
+      "expect": [],
+      "note": "真没发生过的事。"
+    },
+    {
+      "id": "U16",
+      "family": "noise",
+      "query": "Browser time zone",
+      "forbid": [
+        "ux-04"
+      ],
+      "note": "宿主注入的时区说明，不该被当成她记得的事。"
+    },
+    {
+      "id": "U17",
+      "family": "positive",
+      "query": "2026-11-05",
+      "expect": [
+        "ux-03"
+      ],
+      "note": "只剩一串时间的行。"
+    },
+    {
+      "id": "U18",
+      "family": "positive",
+      "query": "写作业",
+      "expect": [
+        "ux-16"
+      ],
+      "note": "拒绝记录里的原话。"
+    },
+    {
+      "id": "U19",
+      "family": "noise",
+      "query": "群房 聊过",
+      "forbid": [],
+      "note": "摘记是凭据不是原话，不要求命中，只记录它在哪。"
+    },
+    {
+      "id": "U20",
+      "family": "positive",
+      "query": "第十层",
+      "expect": [
+        "ux-10"
+      ],
+      "note": "她话里一个很短的片段。"
+    },
+    {
+      "id": "U21",
+      "family": "attribution",
+      "query": "qq:5011 说过熬夜",
+      "expectFirst": "ux-05",
+      "note": "用 id 点名时能锁定同名中的那一个，而且原话排在判断前面。"
+    }
+  ]
+}

@@ -78,7 +78,7 @@ test('身份段：最近见过但没写过判断的人，不会挡住后面写�
     // 最新的这个没写过判断，排在 rest 第一位
     ev({ id: 'e5', ts: at(4), type: 'voice', text: '我先走了', who: { id: 'bili:7', name: '阿强' } }),
   ]
-  const model = { people: peopleOf(events), day: 5, firstMetAt: at(0), recentHeard: [] }
+  const model = { people: peopleOf(events), day: 5, firstHeardAt: at(0), recentHeard: [] }
   const section = peopleSection(model, { others: true })
   assert.match(section, /小周/)
   assert.doesNotMatch(section, /阿强/)
@@ -185,7 +185,7 @@ test('身份段：称呼再长，这一段也不会超过自己的上限', () =>
       didTo: [],
     },
   ]
-  const model = { name: people[0].name, people, day: 20, firstMetAt: T0 }
+  const model = { name: people[0].name, people, day: 20, firstHeardAt: T0 }
   const body = peopleSection(model, { others: true, maxChars: 120 })
   assert.ok(body.length <= 120, `实际 ${body.length} 字，超过 120`)
 })

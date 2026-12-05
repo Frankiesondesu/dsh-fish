@@ -82,6 +82,9 @@ const ALLOW_UPSTREAM_EXAMPLES = new Set([
   // README_en 鸣谢列表）：撞了 11 位手机号形态，但它是公开的 GitHub handle
   // 不是真人号码。只放精确整串——其余 11 位照样拦。
   '198' + '34584476',
+  // 1.1.9 并入的 CHANGELOG 里 @x13660864561-cmd（issue #182 复核报告人）：
+  // 同样是公开 GitHub handle 的数字段撞手机号形态。只放精确整串。
+  '136' + '60864561',
 ])
 
 /**

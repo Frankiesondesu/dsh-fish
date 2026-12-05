@@ -1,0 +1,20 @@
+{
+  "name": "C1 真实事件 v1",
+  "cases": [
+    { "id": "L01", "family": "positive", "query": "手里有一块，就当成全部", "expect": ["ev_01M66NCPQ3GZEYVAZ9FAM8M4V5", "ev_01M66NCGBNXTVH0Z5EZ6JNQXP4"] },
+    { "id": "L02", "family": "positive", "query": "屋子是专门搭的", "expect": ["ev_01M6KPG0M685AEB2SYKYDD1J99", "ev_01M6KPFXJ2NX51XX7MHTQHF7YJ"] },
+    { "id": "L03", "family": "positive", "query": "陈世锋案", "expect": ["ev_01M6GKW0QPC5ETBZBG8A8FYQE7"] },
+    { "id": "L04", "family": "positive", "query": "盖一个牌子楼", "expect": ["ev_01M6KBS7W7RC08Q9RDQNWWW09D", "ev_01M6XWS907NSYBHZFAAQXF5BFX"] },
+    { "id": "L05", "family": "positive", "query": "空耳填词", "expect": ["ev_01M6VCG676R5KQ9TE0HZAKH9WM"] },
+    { "id": "L06", "family": "positive", "query": "0.6.31", "expect": ["ev_01M62B7DV43BC3286C8VXAHSC5"] },
+    { "id": "L07", "family": "positive", "query": "时梦尘", "expect": ["ev_01M5WBQVN82CGCRJKQREQGW3NQ"] },
+    { "id": "L08", "family": "positive", "query": "盆花的空位", "expect": ["ev_01M89K87GXP5480YC1SB0KQCP0"] },
+    { "id": "L09", "family": "positive", "query": "这块是谁递给我的", "expect": ["ev_01M7G52XMWJ8914JB6KVN9WZP6"] },
+    { "id": "L10", "family": "positive", "query": "半夜那几个小时", "expect": ["ev_01M892RWWB03XYJ9FMNDEVJVXB", "ev_01M6KPFXJ2NX51XX7MHTQHF7YJ"] },
+
+    { "id": "L11", "family": "negative", "query": "驾照科目二", "expect": [] },
+    { "id": "L12", "family": "negative", "query": "芒果过敏", "expect": [] },
+
+    { "id": "L13", "family": "noise", "query": "Browser time zone", "forbid": ["ev_01M6K0K947R7EX788M6R8044XY", "ev_01M6M9VCM110FHPH21V5K7D1N3", "ev_01M6NSPN8V7C5M2GVPF4GAJ7BZ"], "note": "真实事件流里的时区注入，不该被当成她记得的事。" }
+  ]
+}

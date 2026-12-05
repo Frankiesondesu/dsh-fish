@@ -76,7 +76,7 @@ test('放大层只在原理页挂载，不会出现在别的页', () => {
 test('状态声明加在 useState 列表最后（不顶掉按下标注入的测试）', () => {
   const iAuto = CLIENT.indexOf("const [autoNote, setAutoNote] = useState('')")
   const iZoom = CLIENT.indexOf('const [zoom, setZoom] = useState(null)')
-  const iLoad = CLIENT.indexOf('const load = useCallback(async () => {')
+  const iLoad = CLIENT.indexOf('const load = useCallback(')
   assert.ok(iAuto > 0 && iZoom > iAuto && iLoad > iZoom, 'zoom 应插在 autoNote 之后、load 之前')
 })
 

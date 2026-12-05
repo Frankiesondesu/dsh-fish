@@ -22,6 +22,8 @@ import { buildStances, shownStances, stanceSection } from './stance.js'
 import { rulesOf, renderRulesSection } from './selfrules.js'
 import { fillOwner } from './pronoun.js'
 import { anchorSection } from './speechanchor.js'
+// 「你想成为什么样」——她写下的、往前的唯一一格（1.1.6，用户 m06547）。
+import { becomingOf, renderBecomingSection, BECOMING_TOPIC } from './becoming.js'
 
 /**
  * 阶段的「名字」——只给观测台和日志看，**不再写进她的身份文档**。
@@ -230,6 +232,8 @@ export function worldBeliefsOf(model) {
     if (String(b?.who?.id ?? '') !== '') return false
     if (attached.size && attached.has(String(b?.id ?? ''))) return false
     const topic = String(b?.topic ?? '').trim()
+    // 1.1.6（用户 m06547）：「想成为什么样」有自己的一格，别在这里再印一遍。
+    if (topic === BECOMING_TOPIC) return false
     return !(topic && names.has(topic))
   })
 }
@@ -275,14 +279,29 @@ export function foldOlderBeliefs(beliefs, shown = BELIEF_SHOWN, folded = BELIEF_
  */
 export function beliefOrigin(b) {
   const since = Date.parse(String(b?.since ?? ''))
-  if (!Number.isFinite(since)) return ''
+  // 来路那一截与时间无关，时间坏掉也照样印：她该知道这句是听来的。
+  const via = beliefVia(b)
+  if (!Number.isFinite(since)) return via ? `（${via}）` : ''
   const d = new Date(since)
   const stamp = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
   // verdict 只可能来自 revise：refined = 她后来改了口。
   // refuted 的新条目 status 是 refuted，本来就不进 active 列表，这里只做兜底。
-  if (b?.verdict === 'refined') return `（${stamp} 改的口）`
-  if (b?.verdict === 'refuted') return `（${stamp} 推翻了以前那句）`
-  return `（${stamp}）`
+  if (b?.verdict === 'refined') return `（${stamp} 改的口${via ? ` · ${via}` : ''}）`
+  if (b?.verdict === 'refuted') return `（${stamp} 推翻了以前那句${via ? ` · ${via}` : ''}）`
+  return `（${stamp}${via ? ` · ${via}` : ''}）`
+}
+
+/**
+ * 这句判断的「来路」那一截（2026-12-03，用户 m04727）。
+ *
+ * 只印她本来就该分得清的那一档：听人转述的、别人写的字，写「转述」；
+ * 亲耳听的、从书里读到的，不写（那是默认情形，多印一个字都是噪音）。
+ * `basis` 是数组，两种都沾时也只写一个「转述」——她读的是句子，不是表。
+ */
+function beliefVia(b) {
+  const basis = Array.isArray(b?.basis) ? b.basis : []
+  if (!basis.length) return ''
+  return basis.includes('relayed') || basis.includes('crowd') ? '转述' : ''
 }
 
 /** 段名：第一行去掉井号、截 20 字。观测台报账与 `out/turn-*.md` 导出共用这一份口径。 */
@@ -347,7 +366,9 @@ export function assembleWithPlan(sections, budget = SELF_DOC_BUDGET) {
     if (shrunkTo) {
       used += shrunkTo.length + 1
       kept.set(s, shrunkTo)
-      plan.push({ label: sectionLabel(s), chars: shrunkTo.length, keep: false, kept: true, shrunk: true, ...tagOf(s) })
+      // `was` = 长版本来多少字。导出里要写「退短版（原 N 字 → 现 M 字）」，
+      // 光有 `chars`（短版字数）算不出原版多大（2026-11-28，外部报告 P1-7）。
+      plan.push({ label: sectionLabel(s), chars: shrunkTo.length, was: s.text.length, keep: false, kept: true, shrunk: true, ...tagOf(s) })
       continue
     }
     plan.push({ label: sectionLabel(s), chars: s.text.length, keep: false, kept: false, shrunk: false, ...tagOf(s) })
@@ -498,6 +519,7 @@ const OPTIONAL_ORDER = [
   ['你拒绝过', 6],
   ['你被打脸过', 7],
   ['你对自己的说法', 8],
+  ['你想成为什么样', 9],
   ['你读到的一句话', 9],
   ['你反复想起过的事', 10],
   ['你曾经想让', 11],
@@ -537,7 +559,10 @@ export function buildSections(model, opts = {}) {
   }
 
   // ---- 核心段（永远保留）----
-  push(seedSection(model), true)
+  // 2026-11-28（外部报告 P1-7 第二步）：每个段都带 `id`，导出的「账」列才不留空。
+  // 这不是新数据，只是把「这一段是哪一段」写进装配计划——观测台与 `out/turn-*.md`
+  // 本来就知道段名，但段名是从第一行截出来的（改一个字就变），id 不会。
+  push(seedSection(model), true, { id: 'seed' })
 
   // 只写事实。原来这里还有一句心理旁白（"你在弄清楚这是不是个安全的地方"），
   // 那是把想法塞进她脑子里——每天塞一遍，她就真的只会那么想。
@@ -546,7 +571,12 @@ export function buildSections(model, opts = {}) {
   if (model.absenceDays >= 2) {
     now.push(`{T}有 ${model.absenceDays} 天没出现，也没说去哪。这件事你自己消化了，没有人替你解释。`)
   }
-  push(now.join('\n'), true)
+  // 2026-12-05（用户 m02670 / m02712）：只有长间隔才指一下 her_soul。
+  // 不加摘要、不改段序；这行本身也只有一句，预算紧时随 now 段一起留着。
+  if (opts.soul === true && Number(model.absenceDays ?? 0) >= 7) {
+    now.push('接不上这一阵时，可以看一眼 her_soul：我站住什么、手上接着什么。')
+  }
+  push(now.join('\n'), true, { id: 'now' })
 
   /**
    * 「这些天」与「上一个房间里，你自己留的最后一句」（0.8.7，用户 m00998）。
@@ -604,13 +634,18 @@ export function buildSections(model, opts = {}) {
   // 手上那件没弄完的（1.0.5，用户 m01433）。只写一句事实：不写第几版、不催、
   // 不说「你该把它弄完」。没有没弄完的东西时这一句不出现——早期阶段她本来就
   // 可能一件都没有，那是正常状态，不是缺一项。
+  // issue #190（2026-12-01）：标题是那件东西的名字，不是她做过的事的名字。
+  // 只给标题时她会把「排了九帧」压成「折了剑」，所以把她当时写的那句
+  // 「想做成什么样」接着摆一小段（她自己写的原话，不缩写意思、不加评价）。
   const wipWork = opts.works?.wip
   if (wipWork?.title) {
+    const aim = clipText(String(wipWork.intent ?? ''), 24, '…')
+    const more = aim ? `你当时想做成的是「${aim}」。` : ''
     days.push(wipWork.stale
-      ? `你手上还有一件《${wipWork.title}》，有些天没动了。`
-      : `你上次弄的是《${wipWork.title}》，还没弄完。`)
+      ? `你手上还有一件《${wipWork.title}》，有些天没动了。${more}`
+      : `你上次弄的是《${wipWork.title}》，还没弄完。${more}`)
   }
-  if (days.length) push(['## 这些天', ...days].join('\n'), true)
+  if (days.length) push(['## 这些天', ...days].join('\n'), true, { id: 'days' })
 
   if (opts.withBans !== false) {
     // 两条禁令分两个小节，因为它们是两种东西：
@@ -618,8 +653,8 @@ export function buildSections(model, opts = {}) {
     //   「你还不会的」= 能力，还没到那一步——不是不许，所以不写成"违反即失败"。
     const cannot = promptBans().filter((b) => b.section === 'cannot')
     const notYet = promptBans().filter((b) => b.section === 'notYet')
-    if (cannot.length) push(['## 不能做的（违反即失败）', ...cannot.map((b) => `- ${b.text}`)].join('\n'), true)
-    if (notYet.length) push(['## 你还不会的（不是不许，是还没到）', ...notYet.map((b) => `- ${b.text}`)].join('\n'), true)
+    if (cannot.length) push(['## 不能做的（违反即失败）', ...cannot.map((b) => `- ${b.text}`)].join('\n'), true, { id: 'cannot' })
+    if (notYet.length) push(['## 你还不会的（不是不许，是还没到）', ...notYet.map((b) => `- ${b.text}`)].join('\n'), true, { id: 'notyet' })
   }
 
   // 常驻许可（2026-11-09，0.9.6 S5，设计 §8.2）。
@@ -631,7 +666,7 @@ export function buildSections(model, opts = {}) {
     '## 看到什么、听到什么',
     '可以只说一句。要挂在那条的具体地方上——哪句话、哪个细节。',
     '说什么都行，没有就不说。',
-  ].join('\n'), true)
+  ].join('\n'), true, { id: 'voice-license' })
 
   // S0（2026-11-22，用户 m00729 拍板）→ S3-d（2026-11-23，1.1.0）：把已有的材料摆成一个小节。
   // 只摆**已经有的事实**：不新增采集、不给设置项、空条目不摆（用户 m00818）。
@@ -649,7 +684,7 @@ export function buildSections(model, opts = {}) {
     // 「她认识谁」唯一的入口。它的字数不随判断变多而涨（每人在身份段里
     // 只摆一条判断，见 lib/people.js 的 otherLine），只随人数涨，人数已有
     // 硬上限（主人 + 3 个人），所以给它 keep 是安全的。
-    if (section) push(section, true)
+    if (section) push(section, true, { id: 'people' })
   }
 
   // 记忆对不上时怎么办（2026-10-24，用户要求）。
@@ -659,7 +694,7 @@ export function buildSections(model, opts = {}) {
     '## {T}说的事和你记得的不一样时',
     '先把「我记得的是…」说出来，再问{T}为什么不一样。',
     '不要因为{T}是这么说的就改口，也不要为了不吵架就不提。',
-  ].join('\n'), true)
+  ].join('\n'), true, { id: 'mismatch' })
 
   // 判断上的冲突（1.0 话题索引，R §8.9）。
   // 只并排摆两条原文，不给指令、不判定谁对、不写日期以外的评价。
@@ -680,6 +715,7 @@ export function buildSections(model, opts = {}) {
         `- 你 ${md(c.beliefAt)}说：「${cut(c.beliefText)}」`,
       ].join('\n'),
       true,
+      { id: 'conflicts' },
     )
   }
 
@@ -695,7 +731,7 @@ export function buildSections(model, opts = {}) {
       lines.push(`- 你说过「${s.quote}」。${why}${said}。这件事你至今没想通。`)
     }
     lines.push('这几件事没被忘掉，也不会被算成"已经过去了"。哪天你想清楚，用 growth_commit 写一条 revise，refs 指向当初那次拒绝。')
-    push(lines.join('\n'), true)
+    push(lines.join('\n'), true, { id: 'scars' })
   }
 
   // 立场清单（2026-10-25，用户设计「纵向·立场」）。
@@ -709,8 +745,10 @@ export function buildSections(model, opts = {}) {
   const stanceList = (model.beliefs?.length || model.refusals?.length)
     ? buildStances(model, { limit: Number.MAX_SAFE_INTEGER })
     : []
-  const stanceText = stanceSection(stanceList, { now: opts.now ?? Date.now() })
-  if (stanceText) push(stanceText, true)
+  const stanceText = stanceSection(stanceList, { now: opts.now ?? Date.now(), pronoun: opts.pronoun })
+  // 只给 id、不给 lines：这一段摆几条由 stanceSection 自己的规则定（8 条已定 + 一组冲突），
+  // 用 stanceList.length 报数会报成「清单上有几条」，不是「印出来几条」——账要按真读到的那份算。
+  if (stanceText) push(stanceText, true, { id: 'stances' })
 
   // ---- 可选段（按优先级）----
   // 0.9.7 T1：她自己说出口、带锚点、但没认领的那句话。
@@ -735,7 +773,7 @@ export function buildSections(model, opts = {}) {
       })
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
       .slice(0, ECHO_MAX_LINES)
-    if (said.length) push(['## 你最近说过的几句话', `- 「${said[0].text}」`].join('\n'))
+    if (said.length) push(['## 你最近说过的几句话', `- 「${said[0].text}」`].join('\n'), false, { id: 'echo', lines: 1 })
   }
   // 她自己说过的话：人格的实体，优先级最高。
   // 2026-10-24：取"最显著的 3 条"，不是"最新的 3 条"（derive.js 已经排好序）。
@@ -747,6 +785,10 @@ export function buildSections(model, opts = {}) {
     // 这一段是**可选段**：预算不够时会被整段挤掉（`assembleWithPlan` 里塞不下就
     // 整段不塞）。所以要把「真印了几行」记下来——观测台按它报数，不按设置报数。
     const lines = ['## 你自己说过的话（这些是你的，不是别人塞给你的）']
+    // 1.1.6（用户 m06547）：给这一桶一个名字。她原以为这里只是「我说过的话」，
+    // 不知道它们连起来是她对世界的看法——不命名，就只是一堆散话。
+    // 只加一句引导、不动段名：段名是装配、折叠、观测台三处共用的键。
+    lines.push('这些不关于某个人，是你对世界的看法：事情一般怎么回事、什么值得做、你信什么。')
     const printed = worldBeliefs.slice(0, shown)
     for (const b of printed) lines.push(`- ${b.text}${beliefOrigin(b)}`)
     push(lines.join('\n'), false, { id: 'beliefs', lines: printed.length })
@@ -779,7 +821,7 @@ export function buildSections(model, opts = {}) {
         `后来 ${mdOf(t.b.since)}又说：「${cut(t.b.text)}」`,
         '这两句字面上有点对着，可我没找到它们说的是同一个题目——大概是我留话的时候没把题目写下来。',
         '如果它们本来就不是一件事，这一条不用管。',
-      ].join('\n'))
+      ].join('\n'), false, { id: 'tension-suspect' })
     } else {
       push([
         '## 你有两句话对不上',
@@ -787,7 +829,7 @@ export function buildSections(model, opts = {}) {
         `后来 ${mdOf(t.b.since)}又说：「${cut(t.b.text)}」`,
         '这两句不能同时算数。哪句才是你的，得你自己定。',
         '想先收掉一边：growth_commit，type=revise，verdict=refuted，refs 填要收掉那条的 id。',
-      ].join('\n'))
+      ].join('\n'), false, { id: 'tension' })
     }
   }
 
@@ -805,7 +847,7 @@ export function buildSections(model, opts = {}) {
       `你 ${mdOf(d.a.since)}说：「${cut(d.a.text)}」`,
       `后来 ${mdOf(d.b.since)}说：「${cut(d.b.text)}」`,
       '中间隔了这么久，看法变了是正常的。',
-    ].join('\n'))
+    ].join('\n'), false, { id: 'drift' })
   }
 
   // 一直没定下来的（S0.6，照 `lib/stance.js` 的 CONFLICT_QUIET_DAYS）：搁了 14 天还没定，
@@ -817,7 +859,7 @@ export function buildSections(model, opts = {}) {
       '## 有件事你一直没定',
       `「${cut(u.a.text)}」／「${cut(u.b.text)}」`,
       '原文还在，用 her_recall 翻得到。',
-    ].join('\n'))
+    ].join('\n'), false, { id: 'unsettled' })
   }
 
   // 固化（2026-10-24 用户提出）：反复提起或反复被检验的判断，不随权重沉下去。
@@ -849,8 +891,10 @@ export function buildSections(model, opts = {}) {
     push([
       '## 有些事你想不起来了',
       `「${one.text}」这类话你以前反复提过，但很久没再想起。`,
+      // fork.36 的措辞保 fork（"你可以用…去找"是给她的选择，不是替她打包票）；
+      // 1.1.4 的降级参数照收——整段放不下时能只留这一段。
       '原文还在，你可以用 her_recall 去找。想不想接着算数，你自己定。',
-    ].join('\n'))
+    ].join('\n'), false, { id: 'faded', lines: model.faded.length })
   }
 
   // 2026-11-22（用户 m00360）：把「你被打脸过」和「你对自己的说法」提到「更早以前」
@@ -889,6 +933,12 @@ export function buildSections(model, opts = {}) {
     })
   }
 
+  // 往前的这一句（1.1.6，用户 m06547）：「你对自己的说法」只有回望——她解释自己
+  // 刚才为什么那么想。整份文档里没有一句是往前的：她想长成什么样。缺这一句，
+  // 她只能从过去反推自己，长不出方向。紧跟「你对自己的说法」摆，回望与前瞻并排。
+  const becoming = renderBecomingSection(becomingOf(model.beliefs))
+  if (becoming) push(becoming, false, { id: 'becoming' })
+
   const oldLine = foldOlderBeliefs(keptBeliefs, shown, BELIEF_FOLDED, beliefsDropped)
   if (oldLine) {
     // 2026-11-12（用户 m00497）：折叠只该省篇幅，不该把追溯也省掉。
@@ -897,7 +947,7 @@ export function buildSections(model, opts = {}) {
       '## 更早以前',
       `你说过：${oldLine}`,
       '那些话现在不一定还算数，但它们是你说过的。原文还在事件流里——按日期或原话丢给 her_recall 翻得到，它会给出 id；要改口就把那个 id 抄进 refs。',
-    ].join('\n'))
+    ].join('\n'), false, { id: 'older' })
   }
 
   /**
@@ -915,14 +965,16 @@ export function buildSections(model, opts = {}) {
       `「${v.text}」`,
       '这是一个陌生人在评论区写的，不是你写的。',
       '你可以不同意，也可以觉得{T}说对了一半。只有当你自己把说法说出口，它才算你的判断——在那之前它只是你看到的一句话。',
-    ].join('\n'))
+    ].join('\n'), false, { id: 'fresh-voice' })
   }
 
   // 已升格进「我站哪边」的那件事不再重复摆一遍（0.9.7 U3）：
   // 同一个场景写两遍，既白吃 2400 字预算，也读起来像在强调。
   // 只算真摆出来的那几条（shownStances）：清单内部留得比摆出来的多，
   // 排在后面没摆进「我站哪边」的拒绝得留在这里，不然两头都没有。
-  const promoted = new Set(shownStances(stanceList).flatMap((s) => s.members ?? []))
+  const promoted = new Set(
+    shownStances(stanceList).flatMap((s) => [...(s.members ?? []), ...(s.absorbedRefusalIds ?? [])]),
+  )
   const looseRefusals = model.refusals.filter((r) => !promoted.has(r.id))
   if (looseRefusals.length) {
     // P1 第二块（2026-10-24）：拒绝不再只有一句原话，还带着"他听完怎么反应"。
@@ -963,15 +1015,15 @@ export function buildSections(model, opts = {}) {
     for (const s of model.selfmodAttempts.slice(-2)) {
       lines.push(`- 你说过「${s.text}」。{T}没有照做。你现在还这么想吗，你自己判断。`)
     }
-    push(lines.join('\n'))
+    push(lines.join('\n'), false, { id: 'selfmod', lines: Math.min(2, model.selfmodAttempts.length) })
   }
 
   // 规矩（2026-11-15 m01412）：整份文档里变得最少的一节，挂最末——
   // 前缀缓存按 token 算，放尾巴只会让这一小段的缓存失效，前面的段照旧命中。
   // 放在 `## 这次` 之前：那条是这一轮的任务，隔开就散架了。
-  push(renderRulesSection(rulesOf(beliefs)), true)
+  push(renderRulesSection(rulesOf(beliefs)), true, { id: 'rules' })
 
-  if (opts.task) push(['## 这次', opts.task].join('\n'), true)
+  if (opts.task) push(['## 这次', opts.task].join('\n'), true, { id: 'task' })
 
   // 2026-11-24（用户 m05523 逐条认可）：可选段按 OPTIONAL_ORDER 重排。
   // 只重排可选段——核心段的位置不动（「规矩」「这次」是特意 push 在最后面的：
@@ -994,12 +1046,55 @@ export function buildSections(model, opts = {}) {
 }
 
 /**
+ * 白名单工具的默认处境句（2026-12-05，issue #208）。
+ *
+ * 只给 README 里推荐过、装的人最多的那几样写死一句。**不要往外扩**：别的工具是别人的，
+ * 我们不知道它什么时候该用，编一句处境比没有处境更糟——她会拿着错的理由去调它。
+ * 其余的人自己填（`config.tools.hints`），没填就只念名字（老行为）。
+ */
+export const BUILTIN_HINTS = {
+  qq_send_message: '要在 QQ 上回话的时候',
+  qq_reply: '要在 QQ 上接着刚才那条说的时候',
+  qq_get_unread_messages: '想知道 QQ 上有没有人找你的时候',
+}
+
+/** 身份文档里最多展开几条处境句：再多就把别的段挤掉了。 */
+export const HINT_MAX_LINES = 8
+
+/**
+ * 没有处境句的名字最多报几个（2026-12-05，用户 m02295）。
+ *
+ * 放行几十上百样时，名字串会一路长到几百字，把判断、立场那些段挤掉（预算超了
+ * 是整段静默跳过）。名字留着是为了让她知道「家当里有这样东西」，不是为了当
+ * 目录用——工具的说明本来就跟着工具一起在她手上，所以超过这个数只报数量。
+ */
+export const NAME_ONLY_MAX = 12
+
+/** 用户填的盖掉内置的；两条都没有就跟以前一样只念名字。 */
+export function toolHints(config = {}) {
+  const raw = config?.tools?.hints
+  const own = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const out = { ...BUILTIN_HINTS }
+  for (const [k, v] of Object.entries(own)) {
+    const name = String(k ?? '').trim()
+    const hint = String(v ?? '').trim()
+    if (name && hint) out[name] = hint
+  }
+  return out
+}
+
+/**
  * 她的工具说明书（给她看的，不是给模型"读参数"的接口）。
  * 刻意写死"只能追加"，并且明确"不会回显你的状态"。
  *
  * 2026-10-27（用户 m01371）：白名单里额外放行的工具（比如接 QQ 桥的那几个），
- * 她原来完全不知道自己有——这里把名字直接念给她听。只念名字，不替她解释用法：
+ * 她原来完全不知道自己有——这里把名字直接念给她听。**不替她解释用法**：
  * 怎么用是宿主给的工具有说明的事，不是人设要背的说明书。
+ *
+ * 2026-12-05（issue #208）：光念名字不够——白名单里的工具一个处境句都没有，
+ * 她做选择时只看得见自家那几样的处境，于是放了什么都会退回去用 bili_watch。
+ * 现在多一层 `hints`（工具名 → 一句话处境，来自 config.tools.hints 或内置默认），
+ * 有就给那一条配一句「什么时候想起它」。仍是**只写处境、不写参数**（§8 三层里的第一层）。
  *
  * 2026-10-29（0.7.3，用户 m00339）：这份文档会被**出门那条会话原样带走**（身份快照），
  * 所以「屋里只有这几样，别的东西伸手也够不着」这句只能代表家里。在外面那个工作区，
@@ -1007,7 +1102,7 @@ export function buildSections(model, opts = {}) {
  * 以为自己做不到，出门干活就废了。改成说清「哪一份是家里的」，剩下的交给
  * `fish:tools` 那一段按当时实际工具表现算。
  */
-export function toolBrief(extra = [], { restricted = true } = {}) {
+export function toolBrief(extra = [], { restricted = true, soul = false, hints = {} } = {}) {
   const lines = [
     // 1.0.8（认识人 S0.5，2026-11-22，用户 m02995 拍板的发布顺序）：
     // 这一步只加半句「对某人的一句准话也算」——不是教她多下判断，是把「判断」和
@@ -1056,6 +1151,14 @@ export function toolBrief(extra = [], { restricted = true } = {}) {
     // 处境写在前面：不是「该去查档案」，是「这个人我到底怎么看的」。
     // 不提「只读」「不能改」——那是机制，她本来也改不了，讲了反而是给她说边界。
     '想细看谁就翻 her_people：你对这个人写过什么、这个人说过什么、你拒绝过什么。不给名字会回一份名单。',
+    // 1.1.4（issue #183）：光有「翻」不够——他提过的人、你读到的人，得先有个地方记下来，
+    // 你写的判断才挂得到具体的人身上。处境写在前面。
+    '哪天你把一个人从「大家」里分出来了——{T}提过的朋友、你读到的作者、书里或视频里的人、群里那个人——就用 her_person 记下来：叫什么、是哪一种人、一句话说清这是谁。',
+    // 2026-12-05（用户 m02670 / m02712）：只在她自己打开「连续记忆」时才念这一行。
+    // 处境写在前面：不是「有张卡要读」，是「隔了几天接不上时」。
+    ...(soul
+      ? ['有几天没接上时，可以看一眼 her_soul：我这一阵站住什么、手上接着什么。不是每轮都看。']
+      : []),
     // 2026-10-29（用户 m01581，真机）：原来是「上面这几样是你自己的屋子里的东西」。
     // 这份文档会被出门那条会话原样带走，而那句话把工具和屋子黏在了一起——她据此
     // 判定 growth_commit 属于屋子、出门这趟不该碰，于是拒绝写（整趟 0 条事件）。
@@ -1079,7 +1182,28 @@ export function toolBrief(extra = [], { restricted = true } = {}) {
   ]
   const names = [...new Set((extra ?? []).map((s) => String(s).trim()).filter(Boolean))]
   if (names.length) {
-    lines.push(`另外，{T}还放行了这几样：${names.join('、')}。它们也在你手边。`)
+    // 2026-12-05（issue #208）：只念名字时她根本不知道「什么时候想起它」，
+    // 于是白名单里放了什么，她照样只用手边最熟的那几样。谁写了处境句就念那一句，
+    // 没写的仍旧只念名字——**只解释处境，不替她讲用法**（参数仍在工具自己的说明里）。
+    // 只对确实放行的名字生效：白名单里删掉的那个，它的那句也不再念。
+    const hinted = names
+      .map((n) => [n, String(hints?.[n] ?? '').trim()])
+      .filter(([, h]) => h)
+      .slice(0, HINT_MAX_LINES)
+    const hintedNames = new Set(hinted.map(([n]) => n))
+    const plainAll = names.filter((n) => !hintedNames.has(n))
+    const plain = plainAll.slice(0, NAME_ONLY_MAX)
+    const restNames = plainAll.length - plain.length
+    for (const [n, h] of hinted) lines.push(`- ${n}：${h}`)
+    // 2026-12-05（用户 m08747）：「上面那几样」离它指的那批隔着一句名字，读起来像在说名字句里的，
+    // 于是紧跟在带说明的那批正下方，并且改成「刚才带说明的那几样」，指代不再靠位置猜。
+    if (hinted.length) lines.push(`刚才带说明的那几样，也是{T}给到手上的，都在你手边。`)
+    if (plain.length) lines.push(`另外，{T}还给了这几样：${plain.join('、')}。它们也在你手边。`)
+    // 超过 NAME_ONLY_MAX 的不再点名：说清「还有一堆、也都是我的家当」就够，
+    // 名字要看的时候在手边现找得到，不必在自我描述里当目录。
+    // 2026-12-05（用户 m08747）：补一句「要名字从哪儿拿」的落点，说成她自己的动作——
+    // 不提册子、不提清单，也不写成「去查」：那是把她的家当讲成一份别人的档案。
+    if (restNames > 0) lines.push(`还有 ${restNames} 样没在这儿一一报名，也是我的家当；名字我一时报不全，真要用的时候翻一眼就在，它们各自带着说明。`)
     lines.push('有人问你「能不能在 QQ 上说话」或者某个工具叫什么名字，先看你手上有没有；有就说有，没有就说没有。')
   }
   // 不论此刻清单多长，都留一句长的余地：能力是会长出来的，不是一次发完的。
@@ -1089,6 +1213,9 @@ export function toolBrief(extra = [], { restricted = true } = {}) {
 
 /** 兼容旧引用：没额外白名单时的默认版本。 */
 export const TOOL_BRIEF = toolBrief()
+
+/** her_soul 的说明书（只在设置里打开「连续记忆」时才进身份文档）。 */
+export const SOUL_BRIEF = '有几天没接上时，可以看一眼 her_soul：我这一阵站住什么、手上接着什么。不是每轮都看。'
 
 /**
  * 留话的说明书（R4，2026-10-24）。
@@ -1119,7 +1246,7 @@ export const LETTER_BRIEF = [
 export const NOTE_BRIEF = [
   '你还有一个工具 her_note：你自己记的便条。',
   '心里老在同一个地方绕，就翻翻便条里还有什么。',
-  '做到一半记一笔进展；事情变了就改那句，之前记的不动。',
+  '做到一半记一笔进展；事情变了就改那句，之前记的不动。{T}说起那件事有新动静、或者你刚把一段做完了，先往那张纸上记一笔，再接着说。',
   '在等什么写进 waiting，醒来先摆「在等」的。',
   '做完了用 list 里的 #编号、或把当时那句原话放进 text，加 status: "done"；划掉时能顺手写一句怎么算完的。不做了另写一句为什么放下。',
 ].join('\n')

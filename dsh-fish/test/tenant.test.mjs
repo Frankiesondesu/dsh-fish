@@ -290,11 +290,45 @@ test('withFileLock：fn 抛错也要把锁收掉', async () => {
   await assert.rejects(fs.stat(lock), /ENOENT/)
 })
 
+test('withFileLock：陈旧锁无法删除或无法检查时，仍受超时约束且不进入临界区', async (t) => {
+  const root = await tmpRoot()
+  const lock = join(root, '.lock')
+  await fs.writeFile(lock, 'existing owner')
+  const realStat = fs.stat.bind(fs)
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => { clock += 20; return clock })
+  for (const unreadable of [false, true]) {
+    let attempts = 0
+    const open = t.mock.method(fs, 'open', async () => {
+      if (++attempts > 8) throw new Error('unbounded lock retry')
+      throw Object.assign(new Error('exists'), { code: 'EEXIST' })
+    })
+    const stat = t.mock.method(fs, 'stat', async (file, ...args) => {
+      if (file !== lock) return realStat(file, ...args)
+      if (unreadable) throw Object.assign(new Error('denied'), { code: 'EACCES' })
+      return { mtimeMs: 0 }
+    })
+    const unlink = t.mock.method(fs, 'unlink', async () => {
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    try {
+      const result = await withFileLock(lock, () => assert.fail('must not acquire the lock'), { timeout: 60, wait: 1 })
+      assert.equal(result.locked, false)
+      assert.ok(attempts <= 4, '超时后必须停止文件操作')
+      assert.equal(await fs.readFile(lock, 'utf8'), 'existing owner')
+      if (unreadable) assert.equal(unlink.mock.callCount(), 0, '检查失败不能作为锁已陈旧的证据')
+    } finally {
+      open.mock.restore()
+      stat.mock.restore()
+      unlink.mock.restore()
+    }
+  }
+})
+
 // ---- issue #37：Windows 上 open(...,'wx') 会在文件正被删除时抛 EPERM ----
 // 真机表现：换会话时 `ensureTalkSession` 偶尔直接返回「建会话的锁没拿到：EPERM…」，
 // 这次轮换就此失败；tenant.test.mjs 那条并发用例也是时好时坏（25 次里红 2 次）。
-// 修法是 EPERM 走一条**独立的、受 timeout 约束**的重试分支（不能并进 EEXIST：
-// 那里 stat 失败判 stale 后 continue 不看 timeout，真权限错误会死循环）。
+// EPERM 只在 Windows 上限时重试，不据此判断锁文件陈旧；POSIX 上仍原样抛出。
 test('withFileLock：Windows 的 EPERM 是暂时性的，要重试而不是直接抛', async () => {
   const root = await tmpRoot()
   const lock = join(root, '.lock')

@@ -128,6 +128,15 @@ window.__ModuleLoader__.load({
       '.dfish h2{margin:0;font-size:16px;font-weight:500;line-height:24px}',
       '.dfish .sub{color:var(--dsw-alias-label-tertiary);font-size:12.5px;line-height:19px;margin:0}',
       '.dfish .card{border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;padding:12px 14px}',
+      '.dfish .webui-entry{display:flex;align-items:center;gap:12px;min-height:78px;padding:14px 16px;border:1px solid var(--dsw-alias-border-l2,#d9dee5);border-radius:8px;color:var(--dsw-alias-label-primary,#222);text-decoration:none;background:var(--dsw-alias-background-primary,transparent);transition:border-color .15s,background .15s}',
+      '.dfish .webui-entry:hover{border-color:#6b9997;background:rgba(15,143,142,.045);text-decoration:none}',
+      '.dfish .webui-entry:focus-visible{outline:2px solid #0f8f8e;outline-offset:3px}',
+      '.dfish .webui-entry-icon{display:grid;place-items:center;flex:0 0 42px;width:42px;height:42px;border-radius:8px;background:rgba(15,143,142,.09);color:#188583}',
+      '.dfish .webui-entry-icon svg{width:24px;height:24px}',
+      '.dfish .webui-entry-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:4px}',
+      '.dfish .webui-entry-title{font-size:14px;font-weight:600;line-height:20px}',
+      '.dfish .webui-entry-detail{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#777);overflow-wrap:anywhere}',
+      '.dfish .webui-entry-arrow{flex:none;font-size:21px;line-height:24px;color:var(--dsw-alias-label-tertiary,#777)}',
       '.dfish details.adv{grid-column:1/-1;margin-top:6px}',
       '.dfish details.adv>summary{cursor:pointer;font-size:12.5px;color:var(--dsw-alias-label-tertiary);list-style:none}',
       '.dfish details.adv>summary::-webkit-details-marker{display:none}',
@@ -159,6 +168,9 @@ window.__ModuleLoader__.load({
       '.dfish .famhd .famname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}',
       '.dfish .famhd .famcnt{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
       '.dfish .famhd.open .famname{color:var(--dsw-alias-label-primary)}',
+      // 族标题右边那颗「补齐」（issue #191 方案 C）：小、克制，跟族标题同一行。
+      '.dfish .famfill{flex:none;height:22px;padding:0 7px;font-size:11px;line-height:20px;border-radius:6px;border:1px solid rgba(128,128,128,.35);background:transparent;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary));cursor:pointer;white-space:nowrap}',
+      '.dfish .famfill:hover{background:rgba(128,128,128,.12);color:var(--dsw-alias-label-primary)}',
       '.dfish .chipsnote{font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary);background:rgba(128,128,128,.07);border-radius:6px;padding:6px 8px;margin:0 0 4px}',
       '.dfish pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,inherit);font-family:ui-monospace,Consolas,monospace}',
       '.dfish .empty{color:var(--dsw-alias-label-tertiary);font-size:13px;margin:0}',
@@ -293,7 +305,87 @@ window.__ModuleLoader__.load({
       '.dfish .qrbtns button{height:30px;padding:0 14px;font-size:13px;border-radius:8px}',
       '.dfish .qrbtns button.go{background:var(--dsw-alias-state-business-primary);border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-label-primary-inverted,#fff)}',
       '.dfish .qrbtns button.go:hover:not(:disabled){opacity:.9;color:var(--dsw-alias-label-primary-inverted,#fff);border-color:var(--dsw-alias-state-business-primary)}',
+      // 看过的视频：两列大图卡片（2026-12-01，用户要求参考 dsh-bili-scroll）。
+      // 按天分块，每块内部是 16:9 封面 + 两行标题 + 来路/UP 的网格。
+      // 封面用 aspect-ratio 撑住高度，取不到图时那一格留灰底——不会把整行拽塌。
+      '.dfish .histdays{display:flex;flex-direction:column;gap:16px;margin:2px 0}',
+      '.dfish .histday{min-width:0}',
+      '.dfish .histdayhd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 7px;padding:0 0 5px;border-bottom:.5px solid var(--dsw-alias-border-l2);font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary)}',
+      '.dfish .histdayhd b{font-weight:600;font-size:12.5px;letter-spacing:.02em;font-variant-numeric:tabular-nums}',
+      '.dfish .histgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}',
+      '.dfish .histcard{display:flex;flex-direction:column;min-width:0;overflow:hidden;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:rgba(128,128,128,.04);color:inherit;text-decoration:none;transition:border-color .15s,background .15s}',
+      '.dfish .histcard:hover{border-color:var(--dsw-alias-state-business-primary);background:rgba(128,128,128,.08);color:inherit;text-decoration:none}',
+      '.dfish .histcard:hover .histtitle{text-decoration:underline}',
+      '.dfish .histcoverwrap{display:block;position:relative;aspect-ratio:16/9;background:rgba(128,128,128,.14);overflow:hidden}',
+      '.dfish .histcover{display:block;width:100%;height:100%;object-fit:cover}',
+      '.dfish .histbody{display:flex;flex-direction:column;gap:6px;padding:8px 10px 10px;min-width:0}',
+      '.dfish .histtitle{font-size:13px;line-height:19px;font-weight:500;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}',
+      '.dfish .histsub{display:flex;align-items:center;gap:6px;min-width:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.dfish .histsub .tag{margin-left:0;flex:0 0 auto}',
+      '.dfish .histup{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      // 「看过画面」是三种来路里最实的一种，卡片上给它一点颜色；另两种保持灰。
+      '.dfish .histhow.watch{color:var(--dsw-alias-state-business-primary);border-color:var(--dsw-alias-state-business-primary)}',
+      // 手机窄屏（2026-12-01，用户要求：只在手机尺寸下变，电脑端一模一样）。
+      // 走 @media 而不是 container：dsh-Go 的网页版就是把官方 UI 铺在整个 WebView 里，
+      // 视口宽就是内容宽；桌面端超过 600 一行都不命中，样式与原来逐字相同。
+      // 触控尺寸：宿主在「手机布局 + 粗指针」下会给 button/select/input 兜 44×44，
+      // 这里自己先抬到 38–40，普通手机浏览器里也不至于太小；开关单独退出那条规则
+      // （data-dsh-adapt="off"，见 03-widgets-header.js），否则 40×22 的胶囊会被撑成方块。
+      '@media (max-width: 600px){' + [
+        '.dfish{gap:12px}',
+        '.dfish .page{grid-template-columns:minmax(0,1fr);gap:12px}',
+        '.dfish .card{padding:11px 12px}',
+        '.dfish .tabs{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch}',
+        '.dfish .tabs::-webkit-scrollbar{display:none}',
+        '.dfish .tabs .grow{display:none}',
+        '.dfish .tab{flex:0 0 auto;height:36px;padding:0 13px;font-size:13px}',
+        '.dfish .grid2{grid-template-columns:minmax(0,1fr)}',
+        '.dfish .kv{grid-template-columns:auto minmax(0,1fr);gap:4px 10px}',
+        '.dfish .form label{flex-direction:column;align-items:flex-start;gap:5px}',
+        // 输入框的 width:100% 要配 border-box，否则 padding 和描边会把它顶出卡片右边。
+        '.dfish input[type=text],.dfish input[type=number],.dfish input[type=time],.dfish input[type=date],.dfish select{box-sizing:border-box}',
+        '.dfish input[type=text]{min-width:0;width:100%;height:38px;font-size:16px}',
+        '.dfish input[type=number]{width:76px;height:38px;font-size:16px}',
+        '.dfish input[type=time]{height:38px;font-size:16px}',
+        '.dfish input[type=date]{height:38px;font-size:16px;max-width:100%}',
+        '.dfish select{height:38px;font-size:16px;max-width:100%}',
+        '.dfish textarea{min-height:88px;font-size:16px;line-height:22px}',
+        '.dfish button{height:38px;padding:0 12px}',
+        '.dfish .sw{width:46px;height:28px}',
+        '.dfish .sw .knob{width:22px;height:22px}',
+        '.dfish .sw.on .knob{left:20px}',
+        '.dfish .step{width:38px;height:38px;font-size:16px}',
+        '.dfish .chip{height:32px;padding:0 11px;font-size:12.5px}',
+        '.dfish .pager button{height:32px}',
+        '.dfish .seg>button{height:32px}',
+        '.dfish .go{height:38px}',
+        '.dfish .faq-btn{height:40px}',
+        '.dfish details.adv>summary{min-height:36px;line-height:36px}',
+        // 看过的视频：两列在 390 宽时每张只剩 ~170px，标题和来路标签挤成一团，回落单列。
+        '.dfish .histgrid{grid-template-columns:minmax(0,1fr);gap:10px}',
+        '.dfish .histtitle{font-size:13.5px;line-height:20px}',
+        // 日期头那颗「只看这天」写的是行内 style（22px），要 !important 才抬得动。
+        '.dfish .histdayhd button{height:32px!important;padding:0 10px!important;font-size:12px!important}',
+        // 六列固定表：不缩字，改成整表横向滑动（外层就是 overflowX:auto 的盒子）。
+        '.dfish .pressure-table{min-width:520px;table-layout:auto}',
+        // 图表的 viewBox 是 680–750 宽，硬缩到 390 时轴字只剩 6–7px；给一条横向滑动的地板。
+        '.dfish .chartscroll{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch}',
+        '.dfish .chartscroll>svg{min-width:620px}',
+        // 月历：30px 格子排成 222px 宽在手机上够用但难点；窄屏撑满一行、格子抬到 34。
+        '.dfish .calwrap{display:block!important;width:100%;box-sizing:border-box}',
+        '.dfish .cal{grid-template-columns:repeat(7,minmax(0,1fr))!important;width:100%}',
+        '.dfish .cal>button{height:34px!important;line-height:34px!important}',
+        '.dfish .qrovl{padding:12px}',
+        '.dfish .qrcard{padding:16px 14px 12px}',
+        '.dfish .qrbtns button{height:40px}',
+      ].join('') + '}',
     ].join('\n')
+
+    // 图表在窄屏下不缩字，改成一条可横向滑动的画布（2026-12-01，手机适配）。
+    // 包一层 div 而不是给 svg 加 overflow：svg 自己的 overflow 不产生滚动条。
+    function chartBox(svg) {
+      return h('div', { className: 'chartscroll' }, svg)
+    }
 
     function useStyleOnce() {
       useEffect(() => {
@@ -396,6 +488,7 @@ window.__ModuleLoader__.load({
         }, String(d)))
       }
       return h('div', {
+        className: 'calwrap',
         style: {
           display: 'inline-block', marginTop: '6px', padding: '8px 10px',
           border: '1px solid rgba(128,128,128,.28)', borderRadius: '8px',
@@ -433,6 +526,7 @@ window.__ModuleLoader__.load({
           h('button', { disabled: o.busy || !month, title: o.nextTitle, onClick: () => o.setMonth(calShiftMonth(month, 1)) }, '›'),
           h('button', { disabled: o.busy || !days.length, title: o.recentTitle, onClick: () => o.setMonth(calMonthOf(days[0])) }, '最近')),
         h('div', {
+          className: 'cal',
           style: {
             display: 'grid', gridTemplateColumns: 'repeat(7, 30px)',
             gap: '2px', marginTop: '6px', alignItems: 'center',
@@ -471,6 +565,10 @@ window.__ModuleLoader__.load({
     }
     function qStability(v) {
       if (!v) return '—'
+      // 2026-11-30（外部反馈「设置页还是 18 秒」）：稳定要跑 24 次全量派生，
+      // 现在不在请求里现算了——先给上一份，或者让后台算完再回来。
+      // 那两种情况都不是「样本不够」，不能印成「还没攒到判断」。
+      if (v.pending) return '正在量（后台算，不挡页面；过一会儿再打开就有数）'
       const band = bandOf(v && v.band)
       // 2026-10-27（用户 m06350）：能测出来的时候，数字和判读一起给——只印那句
       // 「长在这些事上，抽掉一条少一块」，用户看不出到底是多少，以为没测。

@@ -11,6 +11,8 @@
  */
 
 import { HER_TYPES, Reject } from './schema.js'
+import { BASIS_VALUES } from './basis.js'
+import { peopleOf } from './people.js'
 
 // defineTool 由宿主提供（profile 的 node_modules 里解析不到，插件不装这个依赖）。
 // 这里带兜底：本地跑单测/冒烟时没有宿主，退回一个同形状的薄封装，
@@ -28,6 +30,11 @@ import { guardWrite } from './tenant.js'
 import { activeOf, activePossessionOf, readOutings, readPossessions } from './outing.js'
 import { readChannels } from './channels.js'
 import { tripKey } from './keepsake.js'
+import { keepPhoto } from './photoanchor.js'
+import { logLine } from './log.js'
+import { borrowedFrom, foreignLineOf } from './foreignline.js'
+import { stripSystemNote } from './scrub.js'
+import { cutOpenParamLead } from './markup.js'
 
 /**
  * 防注入：把不可信的第三方文本包成"素材"。
@@ -130,6 +137,51 @@ export function registerCapture(ctx, deps = {}) {
             '给了以后，再说同一标签的话，回执里会摆出你上一次说的那句原话和日期，不判对错。' +
             '只有你真打算长期照做、并且愿意被它约束的，才标「规矩」——一时想到的不算；' +
             '规矩最多 6 条，立满要先用 revise 撤掉一条。',
+        },
+        about: {
+          type: 'string',
+          required: false,
+          description:
+            '这句话是关于谁的：填 her_people 里那个 p_ 开头的 id，或者那个人的名字。' +
+            '只在「这句话说的是这个人」时才填；写事情、写你自己、写世界的判断都不要填——填错会挂到那个人名下。' +
+            '给了就按这个人挂，不再靠 topic 猜；名字对不上或对上不止一个时会退回来，' +
+            '把可选的列给你。不给就照老样子按 topic 认。',
+        },
+        basis: {
+          type: 'array',
+          required: false,
+          items: { type: 'string', enum: [...BASIS_VALUES] },
+          description:
+            '什么时候想起它：这句话其实不是你亲耳听来的——别人转述的、评论里看来的、书里读到的——' +
+            '就顺手标一下。标了以后你翻回去、别人看报告，才知道它的来路。' +
+            '这条判断的凭据是从哪来的（可以多选）：told=你亲耳听到{T}说的；relayed=别人转述{T}的话；' +
+            'work=你从书、视频、文章里读到的；crowd=评论区、弹幕、群里别人写的字。' +
+            '改口时不写就沿用旧那句的来源；写空数组表示「这一条不知道来源」。' +
+            '它只说明凭据，不说明对错。',
+        },
+        stand: {
+          type: 'string',
+          required: false,
+          enum: ['view', 'hold', 'guess'],
+          description:
+            '你有多站这句话：view=我现在的看法（还没当尺子）；hold=我认下了（以后同类事按这个来，必须用 refs 指回具体的事）；' +
+            'guess=我猜的/还没验（没有出处，先放着）。不写就按 view 算；' +
+            '拿不准的时候宁可写 guess，不要把一句顺口的话升成「我认下」。',
+        },
+        why: {
+          type: 'string',
+          required: false,
+          description:
+            '为什么这么想：一两句就够，写清「依据哪句原话/哪件事」「我原来怎么想、为什么改」「下次遇到类似的事我先做什么」。' +
+            '最多 160 字；一句话说得清就不写，不要为了填满而写。',
+        },
+        photo: {
+          type: 'string',
+          required: false,
+          description:
+            '写这条判断的时候，你正看着哪张图：填那条消息里给的图片路径。' +
+            '只在你确实是因为这张图写下这句话时才填——随手写的「我饿了」别填，' +
+            '填错了以后翻旧事会把场景记成错的。不填就是没有图。',
         },
       }),
       output: {
@@ -265,7 +317,7 @@ export function registerCapture(ctx, deps = {}) {
         // 进程刚起来还没派生过时，就地派生一次——只发生在重启后的第一条写入。
         let gate = gateStageOf(root)
         if (gate === null) {
-          const model = deriveSelf(events, { growthDays: config.growthDays })
+          const model = deriveSelf(events, { growthDays: config.growthDays, owner: config.owner })
           gate = rememberGateStage(root, model.stageGate?.gateStage) || null
         }
         const stamp = envelopeOf(events, { growthDays: config.growthDays, gateStage: gate })
@@ -276,7 +328,7 @@ export function registerCapture(ctx, deps = {}) {
           // 一旦进事件流，观测台的 /events 就直接把它泄出去了，
           // 那 diary.visible=false 就形同虚设。
           if (args?.type === 'diary') {
-            const text = String(args?.text ?? '').trim()
+            const text = herWords(args?.text, root, who.sessionId).trim()
             if (!text) return { ok: false, id: '', note: '日记是空的，没写。' }
             if (text.length > 8000) return { ok: false, id: '', note: '太长了，今天写短一点。' }
             if (!config.diary.enabled) return { ok: false, id: '', note: '今天不写日记。' }
@@ -347,7 +399,7 @@ export function registerCapture(ctx, deps = {}) {
           // 上限不是抠字数，是逼取舍：什么算长期规矩，得她自己回答一次。
           if (args?.type === 'utterance' && String(args?.topic ?? '').trim() === RULE_TOPIC) {
             try {
-              const model = deriveSelf(events, { growthDays: config.growthDays })
+              const model = deriveSelf(events, { growthDays: config.growthDays, owner: config.owner })
               if (rulesOf(model.beliefs).length >= RULES_SHOWN) {
                 return {
                   ok: false,
@@ -360,16 +412,151 @@ export function registerCapture(ctx, deps = {}) {
             }
           }
 
+          // ---- 这条是在哪说的、说的是谁（2026-11-27，外部报告）----
+          // 现场：她在群房那轮对群友起了心思，调 growth_commit 记下来，落的是一条
+          // 一丝场景标记都没有的 utterance。于是三处各说各话——体检的「她在群里
+          // 说过的话」数不到它、`/say` 的落盘额度反被它悄悄占掉、事后也分不出
+          // 这条是在哪儿说的。这里跟下面 issue #34 的 seen 判据复用同一份
+          // channels.json：这条会话是群房，就按群聊场次落。
+          const inGroupRoom = (await readChannels(root).catch(() => []))
+            .some((r) => who.sessionId && r.sessionId === who.sessionId && r.scene === 'group')
+
+          // 挂人（同类缺口的另一半）：`topic` 填的恰好是一个**已经出现过的**
+          // `who.name`，就把 who 一并写上。
+          // 不这么做的话，她写「老王这人嘴硬心软」而老王自己从没说过话时，
+          // 这句既挂不上人（people.js 只按 who 建人），又留在
+          // 「## 你自己说过的话」里（worldBeliefsOf 的人名集合来自同一批人）——
+          // 一句关于人的判断被当成她对世界的判断。
+          // 只认已经出现过的名字，**不按 topic 凭空建人**：「熬夜」「规矩」
+          // 这类短标签不是人（规矩自己那条另有上限，见上面）。
+          //
+          // 1.1.4（issue #183）：同名**不猜**。先把命中的 id 收齐，只有一个才挂；
+          // 两个以上就什么都不挂——挂错一次她永远看不见，漏挂一次还能用 about 补。
+          const topicName = String(args?.topic ?? '').trim()
+          let topicWho = null
+          if (args?.type === 'utterance' && topicName && topicName !== RULE_TOPIC) {
+            const hits = new Map()
+            for (const e of events ?? []) {
+              const name = String(e?.who?.name ?? '').trim()
+              if (name && name === topicName) hits.set(String(e?.who?.id ?? '').trim(), name)
+            }
+            if (hits.size === 1) {
+              const [id, name] = [...hits][0]
+              topicWho = { id, name }
+            }
+          }
+
+          // `about`：她点名的那个（1.1.4，issue #183）。id 或名字都收。
+          // 解析不唯一就拒绝、把可选的列出来——这一层拒绝比事后猜错便宜得多。
+          const aboutArg = String(args?.about ?? '').trim()
+          let aboutId = ''
+          if (aboutArg && (args?.type === 'utterance' || args?.type === 'revise')) {
+            const people = peopleOf(events ?? [], { ownerNames: [] })
+            const byPid = people.find((p) => p.id === aboutArg)
+            if (byPid) {
+              aboutId = byPid.id
+            } else {
+              const named = people.filter((p) => String(p.name ?? '').trim() === aboutArg)
+              if (named.length === 1) {
+                aboutId = named[0].id
+              } else if (named.length > 1) {
+                const list = named.map((p) => `${p.id}（${p.name || '没名字'}）`).join('、')
+                throw new Reject('ABOUT_AMBIGUOUS', `叫「${aboutArg}」的不止一个人：${list}。用 id 说是哪一个。`)
+              } else {
+                const list = people
+                  .filter((p) => p.name && p.id !== 'owner')
+                  .slice(0, 8)
+                  .map((p) => `${p.name}（${p.id}）`)
+                  .join('、')
+                throw new Reject(
+                  'ABOUT_NOT_FOUND',
+                  list ? `没有叫「${aboutArg}」的人。现在认识的有：${list}。` : '还没有记录过谁——先用 her_person 记下一个名字。',
+                )
+              }
+            }
+          }
+
+          // 当时看着的一张图（2026-12-03，issue #194 评估后自写）：只认她点名的路径。
+          // 收不进来就算了——判断本身比一张图重要，日志留一行方便排查。
+          let see = null
+          const photoArg = String(args?.photo ?? '').trim()
+          if (photoArg && (args?.type === 'utterance' || args?.type === 'revise')) {
+            const kept = await keepPhoto(root, { path: photoArg })
+            if (kept.ok) see = kept.see
+            else logLine('info', ['图没挂上：', kept.why, `path=${photoArg}`], root)
+          }
+
+          // 2026-12-03（用户 m04597）：别人的字不许落成她的判断。
+          // 群友的话经桥进来之后，模型可能把那段原话当成「她说的」交给这里——
+          // 那不是缺来源，是冒充：写进去就进判断、进立场、进人物档案，还删不掉。
+          // 只拦字面重合（见 foreignline.js），不做语义判断；拦的是「原话」，
+          // 不是「她不能提到别人说过什么」——写她自己的看法照常放行。
+          // 她的话先过一道「系统层残留」清洗（2026-12-04，issue #205）。她是照自己
+          // 眼前那段上下文写下来的，那段里夹着上下文层的压缩确认（`📦 [ACP] … folded at …`）、
+          // 也可能带着未闭合的工具调用标记——原样落盘以后账本就再也分不清哪句是她的。
+          // 只清这两类认得出的残留，判断本身一个字不动；清过就留一行日志。
+          const words = herWords(args?.text, root, who.sessionId)
+          // 原文有字、清洗完却什么都不剩：那一整段就是系统层的流水账（她照抄了一句压缩
+          // 确认，或者只抄了个开标签）。`meta` / `absence` 本来就不需要正文，别的类型
+          // 交给 `validateEvent` 会报一句「text 不能为空」，听起来像她没填参数，所以先拦。
+          const needsWords = args?.type !== 'meta' && args?.type !== 'absence'
+          if (needsWords && String(args?.text ?? '').trim() && !words.trim()) {
+            return { ok: false, id: '', note: '这段话里只有系统层的标记，没记（再说一遍你自己的想法就记下了）。' }
+          }
+
+          if (args?.type === 'utterance' || args?.type === 'revise') {
+            const borrowed = borrowedFrom(words, foreignLineOf(who.sessionId))
+            if (borrowed) {
+              logLine('info', ['别人的话没有落成她的判断：', `session=${who.sessionId || '空'}`], root)
+              return {
+                ok: false,
+                id: '',
+                note:
+                  '这句话是别人说的，不是你自己的判断，所以没记。' +
+                  '要记你怎么看它，就写你自己怎么想；别人的原话留在它该在的那条记录里。',
+              }
+            }
+          }
+
+          const standArg = ['view', 'hold', 'guess'].includes(String(args?.stand ?? ''))
+            ? String(args.stand)
+            : ''
+          // 没有具体事件可指的「我认下」不能算 hold：那是把一句顺口的话升成锚。
+          // 这里降成 guess 并把原因带在回执里；schema 还有最后一道校验，直接 appendEvent 也绕不过。
+          const heldRef = refIds.some((id) => /^ev_[0-9A-Z]{26}$/.test(id))
+          const stand = standArg === 'hold' && !heldRef ? 'guess' : standArg
+          const standNote = standArg === 'hold' && !heldRef
+            ? '这条没有指回具体的事，先按「我猜的」放；要认下，下次带上 refs。'
+            : ''
+          const whyArg = typeof args?.why === 'string'
+            ? args.why.replace(/\s+/g, ' ').trim().slice(0, 160)
+            : ''
+
           const ev = await appendEvent(
             {
               type: args?.type,
-              text: args?.text,
+              text: words,
               refs: refIds.length ? refIds : undefined,
               verdict: args?.verdict,
               confidence: args?.confidence == null ? undefined : Number(args.confidence),
+              // 承诺档位与理由（2026-12-05，用户 m02670 / m02712）：只在判断上记。
+              ...(stand ? { stand } : {}),
+              ...(whyArg ? { why: whyArg } : {}),
               // 话题标签（1.0 话题索引）：她自己给的一个短词，可选。
               // 不给她回显、不校验语义——分类错了是她的分类错了。
               topic: args?.topic,
+              // 她点名的那个人（1.1.4，issue #183）：优先于 topic 反查，见上。
+              ...(aboutId ? { about: aboutId } : {}),
+              // 凭据（1.1.4，issue #183 评论）：只记形状，不参与计分。
+              // 空数组照落——那是她明确说过「这条不知道来源」。
+              ...(Array.isArray(args?.basis) ? { basis: args.basis } : {}),
+              // 当时看着的一张图（2026-12-03，issue #194 评估后自写）：
+              // 只收她点名的路径；收不进来就当作没有图，绝不因为一张图把判断判失败。
+              ...(see ? { see } : {}),
+              // 群房里写的，标上群聊场次（事件流只追加，老事件不补写）。
+              ...(inGroupRoom ? { scene: 'group' } : {}),
+              // topic 命中一个认识的人，就把这句判断挂到那个人名下。
+              ...(topicWho ? { who: topicWho } : {}),
               // 「谁写的」：这一条是她这条会话说的，不是别的屋子里那一位。
               sessionId: who.sessionId,
             },
@@ -404,9 +591,8 @@ export function registerCapture(ctx, deps = {}) {
           // 换房前问她上一间还有没有话（home.js:753）、定时任务与 goal——
           // 一个通常是在应他上一轮的话，一个分不出是不是在回他，所以照记。
           // 要再收紧得先给每种叫醒打标记，不在 #34 这一刀里做。
+          // `inGroupRoom` 在上面标场次时已经算过一次，这里不再读一遍盘。
           const outsideWake = !inWake()
-          const inGroupRoom = outsideWake && (await readChannels(root).catch(() => []))
-            .some((r) => who.sessionId && r.sessionId === who.sessionId && r.scene === 'group')
           if (outsideWake && !inGroupRoom) {
             await appendEvent(
               { type: 'meta', text: `seen:${new Date().toISOString()}` },
@@ -440,7 +626,7 @@ export function registerCapture(ctx, deps = {}) {
           return {
             ok: true,
             id: ev.id,
-            note: '已记下。',
+            note: standNote || '已记下。',
             ...(sameTopic ? { sameTopic } : {}),
             ...(near.length ? { near } : {}),
             ...(refIds.length ? { refs: refIds } : {}),
@@ -460,4 +646,31 @@ export function registerCapture(ctx, deps = {}) {
       },
     }),
   )
+}
+
+/**
+ * 落盘前先把她的话过一遍「系统层残留」清洗（2026-12-04，issue #205）。
+ *
+ * 两条都由她眼前那段上下文带进来，不是她写的：① 上下文层的压缩确认
+ * （`📦 [ACP] … folded at …`）；② 收尾漏了的工具调用标记（`<parameter name="…">`）。
+ * 只清这两类认得出的形状，判断本身一个字不动；清过留一行日志——账本里少一截
+ * 得能查出是哪一步少的。
+ *
+ * 这里用的是**窄刀** `cutOpenParamLead()`，不是对话出口那把 `stripToolMarkup()`：
+ * 后者会把正文中间成对出现的参数段整段吃掉（issue #166 的口径），可她要是在写
+ * 「这个标签漏了收尾会怎样」这类判断，被吃掉的正是真话，账本不该跟着丢。
+ *
+ * @param {string} text
+ * @param {string} root
+ * @param {string} sessionId
+ * @returns {string}
+ */
+function herWords(text, root, sessionId) {
+  const raw = String(text ?? '')
+  if (!raw) return raw
+  const clean = cutOpenParamLead(stripSystemNote(raw))
+  if (clean !== raw) {
+    logLine('info', ['她的话里带着系统层的残留，落盘前切掉了：', `session=${sessionId || '空'}`, `${raw.length} → ${clean.length} 字`], root)
+  }
+  return clean
 }

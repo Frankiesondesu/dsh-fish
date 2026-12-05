@@ -9,6 +9,27 @@ import { analyzePressureEvents } from '../lib/session-pressure-analysis.js'
 import { pressureScore, registerSessionPressure, summarizePressure } from '../lib/session-pressure.js'
 import { pressureDefaults, scoreDiagnostic, sameRoundDiagnostic } from '../lib/session-pressure-formulas.js'
 
+test('pressure summary handles 150000 samples and distinguishes missing scores from zero', () => {
+  const rows = Array.from({ length: 150_000 }, (_, seq) => ({
+    seq, turn: seq + 1, tokens: 50 + seq % 10, contextWindow: 1000,
+  }))
+  rows[12_345].tokens = 1500
+  rows.at(-1).tokens = 0
+  const result = summarizePressure({
+    long: rows,
+    missing: [{ seq: 1, tokens: null, contextWindow: 1000 }, { seq: 2, tokens: 1, contextWindow: null }],
+    zero: [{ seq: 1, tokens: 0, contextWindow: 1000 }],
+    empty: [],
+  }, { sessionId: 'active' }, 123)
+  const history = Object.fromEntries(result.history.map((row) => [row.id, row]))
+  assert.equal(history.long.peak, 100)
+  assert.equal(history.long.count, 150_000)
+  assert.equal(history.missing.peak, null)
+  assert.equal(history.zero.peak, 0)
+  assert.equal(history.empty.peak, null)
+  assert.equal(rows[12_345].tokens, 1500)
+})
+
 test('composite history replays the exact completed round and saves versioned diagnostics', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fish-pressure-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -373,7 +394,7 @@ test('pressure deduplicates concurrent discovery and reuses archived checkpoints
   assert.equal(reads.at(-1), 'live')
 })
 
-test('T checkpoint upgrade rebuilds v9, reuses v10 and preserves the original log', async t => {
+test('T checkpoint upgrade rebuilds older caches to v11 and preserves the original log', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fish-t-cache-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const ids = ['current', 'archived']
@@ -409,7 +430,7 @@ test('T checkpoint upgrade rebuilds v9, reuses v10 and preserves the original lo
   await observer.view(true)
   await observer.waitForIdle()
   const cache = JSON.parse(await readFile(oldPath, 'utf8'))
-  assert.equal(cache.version, 10)
+  assert.equal(cache.version, 11)
   assert.equal(cache.result.legacyT, undefined)
   assert.ok(reads.includes('archived'))
   const comparison = (await observer.view(true)).usage.comparison
@@ -450,6 +471,88 @@ test('diagnostics distinguish missing headers, zero cache coverage, and compacti
   assert.equal(read('K', '未命中比例'), null)
   assert.equal(read('E', '匹配到后续成功的失败尝试用量'), 25)
   assert.deepEqual(analysis.compactionEvents, { started: 1, succeeded: 0, failed: 1, summaries: 0, prunes: 1 })
+})
+
+test('记住最近一次压缩的条数、时间与手动标记（1.1.4，外部报告 B8）', () => {
+  const ev = (seq, type, data, time) => ({ seq, type, data, time })
+  const manual = analyzePressureEvents([
+    ev(0, 'compaction/start', { compactionId: 'c1', sourceCommandId: 'cmd-1', turn: null }, '2026-11-29T05:00:00.000Z'),
+    ev(1, 'compaction/summary', { compactionId: 'c1', shadowedSeqs: [1, 2, 3], shadowedTokenCount: 900,
+      usage: { inputTokens: 100, outputTokens: 20 } }, '2026-11-29T05:00:09.000Z'),
+    ev(2, 'compaction/end', { compactionId: 'c1' }, '2026-11-29T05:00:10.000Z'),
+  ])
+  assert.equal(manual.compaction.id, 'c1')
+  assert.equal(manual.compaction.seq, 1)
+  assert.equal(manual.compaction.at, '2026-11-29T05:00:09.000Z')
+  assert.equal(manual.compaction.manual, true)
+  assert.equal(manual.compaction.shadowed, 900)
+  assert.equal(manual.compaction.shadowedCount, 3)
+  const auto = analyzePressureEvents([
+    ev(0, 'compaction/start', { compactionId: 'c2' }),
+    ev(1, 'compaction/summary', { compactionId: 'c2', shadowedSeqs: [1], shadowedTokenCount: 10 }),
+  ])
+  assert.equal(auto.compaction.manual, false)
+  // 摘要事件不一定带 sourceCommandId，手动标记要能从 start 穿过 checkpoint 续跑带过来。
+  const opening = analyzePressureEvents([
+    ev(0, 'compaction/start', { compactionId: 'c3', sourceCommandId: 'cmd-3' }),
+  ], null, true)
+  const resumed = analyzePressureEvents([
+    ev(1, 'compaction/summary', { compactionId: 'c3', shadowedSeqs: [1], shadowedTokenCount: 10 }),
+  ], JSON.parse(JSON.stringify(opening.checkpoint)))
+  assert.equal(resumed.compaction.manual, true)
+})
+
+test('view 给最近一次压缩的条数、前后占用与「压完下一轮」代理值（1.1.4，外部报告 B8）', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'fish-pressure-compaction-'))
+  t.after(async () => {
+    for (let i = 0; i < 8; i += 1) {
+      try { await rm(root, { recursive: true, force: true }); return } catch { await new Promise(resolve => setTimeout(resolve, 50)) }
+    }
+  })
+  await writeFile(join(root, 'home.json'), JSON.stringify({ sessionId: 'active', pressureRoomIds: ['active'] }))
+  const events = [
+    { seq: 0, type: 'request/context', data: { provider: 'demo', model: 'small', contextWindow: 1000 } },
+    { seq: 1, type: 'compaction/start', data: { compactionId: 'c1', sourceCommandId: 'cmd-1' }, time: '2026-11-29T05:00:00.000Z' },
+    { seq: 2, type: 'compaction/summary', time: '2026-11-29T05:00:09.000Z',
+      data: { compactionId: 'c1', shadowedSeqs: [10, 11, 12], shadowedTokenCount: 900 } },
+    { seq: 3, type: 'compaction/end', data: { compactionId: 'c1' } },
+    { seq: 4, type: 'user/message', surfaceOp: 'append', data: { content: [{ type: 'text', text: '接着聊' }] } },
+    { seq: 5, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '在' }] },
+      usage: { inputTokens: 400, outputTokens: 20 } } },
+    { seq: 6, type: 'turn/end', time: 200, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const dir = join(root, 'logs', 'session-pressure')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'samples.json'), JSON.stringify({
+    observedSince: 0, records: {},
+    compactionPairs: { active: { 3: { before: 4000, after: 1000, id: 'c1' } } },
+  }))
+  const services = {
+    sessionQuery: {
+      listSessions: async () => [{ header: { id: 'active', cwd: join(root, 'home') } }],
+      observeSession: async () => ({ header: {}, cursor: events.length, events }),
+    },
+  }
+  const observer = registerSessionPressure({ get: (name) => services[name] }, root)
+  t.after(observer.dispose)
+  await observer.view()
+  await observer.waitForIdle()
+  const data = await observer.view()
+  assert.equal(data.compactionCount, 1)
+  assert.deepEqual(data.lastCompaction, {
+    id: 'c1', at: '2026-11-29T05:00:09.000Z', manual: true, count: 3, shadowed: 900,
+    before: 4000, after: 1000, retained: 0.25, nextInput: { turn: 1, tokens: 400 },
+  })
+  // 配对认 id，不认「最新一对」：pair 属于别的 compactionId 时不能拿来当这次的压缩后占用。
+  await writeFile(join(dir, 'samples.json'), JSON.stringify({
+    observedSince: 0, records: {},
+    compactionPairs: { active: { 3: { before: 4000, after: 1000, id: 'other' } } },
+  }))
+  const unmatched = await observer.view()
+  assert.equal(unmatched.lastCompaction.before, null)
+  assert.equal(unmatched.lastCompaction.after, null)
+  assert.equal(unmatched.lastCompaction.retained, null)
+  assert.deepEqual(unmatched.lastCompaction.nextInput, { turn: 1, tokens: 400 })
 })
 
 test('view 只认她这间房的会话：房外请求返回 not-fish（2026-11-17 用户 m02719）', async (t) => {

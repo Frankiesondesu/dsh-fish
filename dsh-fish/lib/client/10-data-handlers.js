@@ -489,7 +489,7 @@
       }
 
       const moveHint = moveInfo
-        ? `现在住在 ${moveInfo.root}（${moveInfo.files} 个文件，约 ${Math.max(1, Math.round((moveInfo.bytes || 0) / 1024))}KB）${moveInfo.moved ? '——已经搬过一次了' : ''}。`
+        ? `现在住在 ${moveInfo.root}（${moveInfo.files} 个文件${moveInfo.sizing ? '，正在量大小…' : `，约 ${Math.max(1, Math.round((moveInfo.bytes || 0) / 1024))}KB`}）${moveInfo.moved ? '——已经搬过一次了' : ''}。`
         : ''
 
       const moveCard = h('div', { style: { marginTop: '14px' } },

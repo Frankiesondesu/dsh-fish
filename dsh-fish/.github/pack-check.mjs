@@ -33,20 +33,41 @@ const REQUIRED = [
   'CHANGELOG.md',
   'cordis.patch.yml',
   'lib/',
+  'lib/memorymap-html.js',
+  'lib/webui/server.js',
+  'lib/webui/data.js',
+  'lib/webui/settings-store.js',
+  'lib/webui/config-view.js',
+  'lib/webui/ui/index.html',
+  'lib/webui/ui/app.js',
+  'lib/webui/ui/app.css',
+  'lib/webui/ui/icons.svg',
+  'lib/webui/ui/settings-schema.js',
   'media/',
   'scripts/',
   'tools/',
   // 1.0.2 起文档随包发出：README 里教人打开 docs/，装到本机的人就得真有这几篇。
   'docs/',
+  // 1.1.8 起逐版发布说明搬进 docs/releases/，README 也指过去；包里必须有这一层和索引。
+  'docs/releases/',
+  'docs/releases/README.md',
+  'docs/releases/CHANGELOG.md',
 ];
 
 // 包里不该有的：测试、仓库维护者的东西。
 // （docs/ 从 1.0.2 起进包，理由见上；README 仍然用 GitHub 绝对地址，npm 页面上也能点。）
-const FORBIDDEN = ['test/', '.github/', 'SECURITY.md', 'CONTRIBUTING.md', 'RELEASE.md'];
+// 前端分片（lib/client/*.js）只是 lib/client.js 的源码，包里已经有拼好的那份；
+// 两份一起发等于把前端带两遍。两个拼接脚本离开分片也跑不了，跟着一起不进包。
+const FORBIDDEN = ['test/', '.github/', 'SECURITY.md', 'CONTRIBUTING.md', 'RELEASE.md',
+  'lib/client/', 'scripts/build-client.mjs', 'scripts/sync-pressure-formulas.mjs',
+  'lib/memorymap-page.html', 'scripts/build-map-html.mjs'];
 
 const bad = [];
 for (const p of REQUIRED) if (!has(p)) bad.push('缺了 ' + p);
-if (!files.some((f) => /^RELEASE-NOTES-[^/]+\.md$/.test(f))) bad.push('缺了 RELEASE-NOTES-*.md');
+// 浏览器那半边只认拼好的这一个文件：它一漏，装上的人打开设置页就是空白。
+// 只查 `lib/` 目录在不在不够——白名单改细之后漏掉一个文件，测试和 CI 都看不出来。
+if (!files.includes('lib/client.js')) bad.push('缺了 lib/client.js');
+if (!files.some((f) => /^docs\/releases\/RELEASE-NOTES-[^/]+\.md$/.test(f))) bad.push('缺了 docs/releases/RELEASE-NOTES-*.md');
 for (const p of FORBIDDEN) if (has(p)) bad.push('不该有 ' + p);
 
 if (bad.length) {

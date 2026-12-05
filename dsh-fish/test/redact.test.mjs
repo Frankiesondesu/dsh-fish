@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { redactOwner, redactOutgoing } from '../lib/redact.js'
+import { redactOwner, redactOwnerAll, redactOutgoing } from '../lib/redact.js'
 
 test('redactOwner：两字及以上，出现即替换', () => {
   assert.equal(redactOwner('时梦尘跟我说的', '时梦尘'), '对方跟我说的')
@@ -35,4 +35,21 @@ test('redactOwner：名字里的正则字符按字面处理', () => {
 test('redactOutgoing：@ 前缀原样保留', () => {
   assert.equal(redactOutgoing('时梦尘说你好', '时梦尘', '@时梦染 '), '@时梦染 对方说你好')
   assert.equal(redactOutgoing('猫说你好', '猫', '@猫 '), '@猫 对方说你好')
+})
+
+test('redactOwnerAll：改口之后，旧称呼也一起换掉', () => {
+  // 2026-12-02：她改口之后 model.name 是新称呼，旧名字（往往是写错的那个）
+  // 还留在她要发的文字里——只换新名字会把它漏到公开评论区。
+  const names = ['阿辰', '林汐']
+  assert.equal(redactOwnerAll('林汐说今晚不来了', names), '对方说今晚不来了')
+  assert.equal(redactOwnerAll('阿辰和我说好了', names), '对方和我说好了')
+  assert.equal(redactOwnerAll('林汐跟阿辰是两个人吗', names), '对方跟对方是两个人吗')
+  // 长的先换，别把「阿辰哥」拆成「对方哥」
+  assert.equal(redactOwnerAll('阿辰哥来了', ['阿辰', '阿辰哥']), '对方来了')
+  // 单个名字的旧调用写法仍然可用
+  assert.equal(redactOwnerAll('时梦尘说的', '时梦尘'), '对方说的')
+  // 空输入原样返回
+  assert.equal(redactOwnerAll('', names), '')
+  assert.equal(redactOwnerAll('随便说点什么', []), '随便说点什么')
+  assert.equal(redactOwnerAll('随便说点什么', ['', null]), '随便说点什么')
 })

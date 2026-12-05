@@ -526,8 +526,9 @@ test('「查多久的记录」：首屏那次晚回来，不盖掉刚选的天�
   const held = { 14: gate() }
   const app = await mount({ routes: histRoutes(held) })
   try {
-    assert.deepEqual(app.gets('/history').map((c) => c.path), ['/history?days=14'])
+    assert.deepEqual(app.gets('/history'), [], '历史记录在打开上网页前不取')
     await app.tab('上网')
+    assert.deepEqual(app.gets('/history').map((c) => c.path), ['/history?days=14'])
     inputOf(app.field('查多久的记录'), 'select').props.onChange({ target: { value: '90' } })
     await app.settle()
     assert.ok(app.text().includes('共 1 天 · 90 条'))
@@ -628,12 +629,100 @@ test('「查多久的记录」：新选的天数没读到，就说没读到，�
 
 // ---------------------------------------------------------------- 打开页面时设置没读全
 
-test('打开页面时 /beliefs 失败、/config 没灌进来：改一项也不整表写盘，说清楚为什么没存；读全以后照常存', async () => {
+test('辅助页签失败或 /state 挂起，都不阻止 /config 应用；未打开页签不预取', async () => {
+  const held = gate()
+  const cfg = normalizeConfig({ wakesPerDay: 7 })
+  const app = await mount({ cfg, routes: (m, p) => {
+    if (p === '/state') return held.wait({ body: stateOf(cfg) })
+    if (p === '/beliefs' || p === '/diary') return { status: 500, body: { error: 'auxiliary unavailable' } }
+  } })
+  try {
+    for (const route of ['/beliefs', '/diary', '/cloud', '/move', '/comment', '/works', '/history']) assert.deepEqual(app.gets(route), [])
+    await app.tab('成长')
+    assert.equal(Number(inputOf(app.field('每天定时醒几次'), 'input').props.value), 7, '/state 挂起也已应用整份配置')
+    held.open()
+    await app.settle()
+    await app.tab('住所')
+    assert.equal(app.gets('/works').length, 1)
+    await app.tab('成长')
+    assert.equal(Number(inputOf(app.field('每天定时醒几次'), 'input').props.value), 7)
+    await app.advance(1000)
+    assert.deepEqual(app.posts(), [], '独立加载配置也不能触发首屏整表回写')
+  } finally { held.open(); app.unmount() }
+})
+
+test('辅助页签按需读取，短期重访复用', async () => {
+  const app = await mount({ routes: (_m, p) => p === '/memory' ? { body: {} } : undefined })
+  try {
+    assert.deepEqual(app.gets('/memory'), [])
+    await app.tab('记忆')
+    assert.equal(app.gets('/memory').filter((r) => r.path === '/memory').length, 1)
+    await app.tab('成长')
+    await app.tab('记忆')
+    assert.equal(app.gets('/memory').filter((r) => r.path === '/memory').length, 1)
+  } finally { app.unmount() }
+})
+
+test('重置清理页签与日记缓存，旧请求晚到不能灌回上一局', async () => {
+  const oldDay = gate()
+  const oldList = gate()
+  const oldHistory = gate()
+  const day = '2026-12-03'
+  let reset = false
+  let lists = 0
+  const app = await mount({ routes: (m, p) => {
+    if (p === '/reset') {
+      if (m === 'POST') { reset = true; return { body: { ok: true, movedTo: 'old' } } }
+      return { body: { events: reset ? 0 : 10, diaries: 1, reports: 0 } }
+    }
+    if (p === '/diary') {
+      lists++
+      const body = { enabled: true, visible: true, dates: [day], items: [] }
+      if (!reset && lists > 1) return oldList.wait({ body: { ...body, items: [{ date: day, text: '上一局的清单正文' }] } })
+      return { body }
+    }
+    if (p.startsWith('/diary?day=')) return reset
+      ? { body: { text: '这一局的日记' } }
+      : oldDay.wait({ body: { text: '上一局的日记' } })
+    if (p.startsWith('/history')) return reset
+      ? { body: { days: 14, total: 0, groups: [] } }
+      : oldHistory.wait({ body: { days: 14, total: 1, groups: [{ date: day, items: [{ bvid: 'BV1xx411c700', title: '上一局的视频', how: 'look' }] }] } })
+  } })
+  const click = async (label) => {
+    const btn = findAll(app.tree, (n) => n.type === 'button' && textOf(n).join('') === label)[0]
+    assert.ok(btn, `要能点「${label}」`)
+    btn.props.onClick()
+    await app.settle()
+  }
+  try {
+    await app.tab('住所')
+    await app.tab('上网')
+    await app.tab('住所')
+    await app.tab('数据')
+    await click('重开一局…')
+    await click('确定，重开')
+    assert.equal(reset, true)
+    assert.ok(app.text().includes('账本 0 行'))
+    await app.tab('住所')
+    assert.ok(app.text().includes('这一局的日记'))
+    oldDay.open(); oldList.open()
+    await app.settle()
+    assert.ok(app.text().includes('这一局的日记'))
+    assert.ok(!app.text().includes('上一局'))
+    await app.tab('上网')
+    oldHistory.open()
+    await app.settle()
+    assert.ok(!app.text().includes('上一局的视频'))
+    assert.equal(app.gets('/history').length, 2, '进入上网页后要读新一局，不能复用旧的在途请求')
+  } finally { oldDay.open(); oldList.open(); oldHistory.open(); app.unmount() }
+})
+
+test('打开页面时 /config 没读到：不整表写盘；读全以后照常存', async () => {
   const cfg = normalizeConfig({ comment: { atOwner: false } })
-  let beliefsOk = false
+  let configOk = false
   const app = await mount({
     cfg,
-    routes: (m, p) => (m === 'GET' && p === '/beliefs' && !beliefsOk ? { status: 500, body: { error: 'boom' } } : undefined),
+    routes: (m, p) => (m === 'GET' && p === '/config' && !configOk ? { status: 500, body: { error: 'boom' } } : undefined),
   })
   try {
     await app.advance(1000)
@@ -646,7 +735,7 @@ test('打开页面时 /beliefs 失败、/config 没灌进来：改一项也不�
     assert.ok(app.text().includes('设置还没从盘上读全'), '要说清这次为什么没存')
 
     // 之后整页重读成功：那句收起来，再改一项照常停手 700ms 存，带的是盘上的值
-    beliefsOk = true
+    configOk = true
     await reloadByWake(app, '成长')
     assert.ok(!app.text().includes('设置还没从盘上读全'), '读全了，那句不再成立')
     await app.advance(1000)

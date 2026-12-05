@@ -382,6 +382,14 @@
           showReport && reports.md ? h('pre', { style: { marginTop: '8px', maxHeight: '320px', overflow: 'auto' } }, reports.md) : null)
       }
 
+      // 判决账里的时间：给人看的短格式（月-日 时:分），坏时间就给空。
+      const decisionWhen = (iso) => {
+        const t = new Date(iso)
+        if (Number.isNaN(t.getTime())) return ''
+        const p = (n) => String(n).padStart(2, '0')
+        return `${p(t.getMonth() + 1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}`
+      }
+
       const dataPage = h('div', { className: 'page' },
         group('数据在哪',
           '一个文件夹装全部。想备份、想搬走、想看原始记录，都在这一格里。',
@@ -625,6 +633,55 @@
             }, '清空日志')),
           h('p', { className: 'hint' }, S('导出的是纯文本：版本、自检结果、脱敏后的配置、日志末尾。没有 cookie，没有她说过的话。'))),
 
+        // ---- 判决账（2026-11-29，用户 m00311）----
+        // 单独一张卡：它回答的是「她为什么醒 / 为什么没醒」，不是「插件运行时报了什么错」。
+        // 只读，不参与任何判定，也不进她的提示词。放在数据列，不和运行日志混。
+        group('判决账',
+          S('她每一次醒来、没醒，为什么，回没回。只记账，不参与她的判断，也不进她的提示词。'),
+          !decisions
+            ? h('p', { className: 'empty' }, decisionsBusy ? '读取中…' : '还没读。')
+            : h('div', null,
+                h('p', { className: 'hint' },
+                  `近 ${decisions.days} 天一共 ${decisions.total} 条。`),
+                decisions.groups?.length
+                  ? h('div', { style: { marginTop: '8px' } },
+                      h('div', {
+                        className: 'row',
+                        style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', padding: '3px 0' },
+                      },
+                        h('span', { style: { flex: '1' } }, '原因'),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, '次数'),
+                        h('span', { style: { width: '40px', textAlign: 'right' } }, '醒'),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, '开口')),
+                      ...decisions.groups.map((g) => h('div', {
+                        key: g.code,
+                        className: 'row',
+                        style: { padding: '3px 0', borderTop: '0.5px solid var(--dsw-alias-border-l2)' },
+                      },
+                        h('span', { style: { flex: '1' } }, g.label || g.code),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, String(g.count)),
+                        h('span', { style: { width: '40px', textAlign: 'right' } }, String(g.woke || 0)),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, String(g.replied || 0)))))
+                  : h('p', { className: 'empty' }, S('近七天还没有账。')),
+                decisions.recent?.length
+                  ? h('details', { style: { marginTop: '10px' } },
+                      h('summary', { style: { cursor: 'pointer', fontSize: '12px' } },
+                        `最近 ${Math.min(20, decisions.recent.length)} 条`),
+                      h('div', { style: { maxHeight: '180px', overflow: 'auto', marginTop: '6px' } },
+                        ...decisions.recent.slice(0, 20).map((d, i) => h('p', {
+                          key: `${d.at || ''}-${i}`,
+                          className: 'hint',
+                          style: { margin: '2px 0' },
+                        }, `${decisionWhen(d.at)}　${d.woke ? (d.replied ? '开口' : '醒了没说') : '没醒'}　${d.why || ''}`))))
+                  : null),
+          h('div', { className: 'row' },
+            h('button', {
+              onClick: () => {
+                setDecisionsBusy(true)
+                jget('/decisions?days=7').then(setDecisions).catch(() => {}).finally(() => setDecisionsBusy(false))
+              },
+            }, decisionsBusy ? '读取中…' : '刷新判决账'))),
+
         importCard,
 
         // 宿主旧了（0.8.1）：比升级自检更基础——先告诉它为什么有个功能没反应。
@@ -658,6 +715,42 @@
 
       return h('div', { className: 'dfish', ref: (el) => { topEl = el } },
         h('h2', null, '大肥鱼'),
+        // 观测站入口（2026-12-04）：本地 beta，默认关。只有 /state 说它开着才摆这条——
+        // 关着时后端连 /dsh-fish-webui 都没注册，摆出来就是一个点开 404 的按钮。
+        state?.webui?.enabled === true
+          ? h('a', { href: API.replace(/\/dsh-fish$/, '/dsh-fish-webui/'), onClick: (event) => {
+          event.preventDefault()
+          const link = event.currentTarget
+          const existing = document.querySelector('dialog[data-fish-webui]')
+          if (existing) { existing.focus(); return }
+          const dialog = document.createElement('dialog')
+          dialog.setAttribute('data-fish-webui', '')
+          dialog.setAttribute('aria-label', '大肥鱼观测站')
+          dialog.style.cssText = 'width:96vw;height:94vh;max-width:none;max-height:none;padding:0;border:1px solid #b8c3d0;border-radius:8px;overflow:hidden'
+          const close = document.createElement('button')
+          close.type = 'button'
+          close.textContent = '×'
+          close.title = '关闭观测站'
+          close.setAttribute('aria-label', '关闭观测站')
+          close.style.cssText = 'position:absolute;right:12px;top:12px;width:32px;height:32px;z-index:1;border:1px solid #b8c3d0;background:white;color:#243041;border-radius:6px;font-size:22px;cursor:pointer'
+          close.onclick = () => dialog.close()
+          const frame = document.createElement('iframe')
+          frame.src = API.replace(/\/dsh-fish$/, '/dsh-fish-webui/')
+          frame.title = '大肥鱼观测站'
+          frame.style.cssText = 'width:100%;height:calc(100% - 44px);margin-top:44px;border:0'
+          dialog.append(close, frame)
+          dialog.addEventListener('close', () => { dialog.remove(); link?.focus?.() }, { once: true })
+          document.body.appendChild(dialog)
+          dialog.showModal()
+        },
+          className: 'webui-entry' },
+          h('span', { className: 'webui-entry-icon', 'aria-hidden': true },
+            h('svg', { viewBox: '0 0 24 24' }, h('use', { href: API.replace(/\/dsh-fish$/, '/dsh-fish-webui/icons.svg#i-map') }))),
+          h('span', { className: 'webui-entry-copy' },
+            h('span', { className: 'webui-entry-title' }, '打开观测站'),
+            h('span', { className: 'webui-entry-detail' }, '总览 · 记忆星图 · 日记 · 事件流')),
+          h('span', { className: 'webui-entry-arrow', 'aria-hidden': true }, '→'))
+          : null,
         h('p', {
           className: 'sub',
           // issue #32：这个数字（counts.total = countEvents().real）从来不只是「她写的」——
@@ -699,9 +792,11 @@
           ? h('div', { className: 'err', style: { margin: '0 0 10px' } },
               // 数字框只在失焦时才收回范围内；打字打到一半越界，也会落到这个框里。那时确实是数填错了。
               // 看的是这一次失败的原因（saveFailRange），不是渲染这一刻输入框里的数。
-              h('div', null, saveFailRange
-                ? '这个数超出了允许的范围，所以没存。改回下面括号里的范围就会自动再存；已经保存的内容没丢。'
-                : '这一项没存上。不是你填错了——已经保存的内容没丢，调整之后再改一次就会重试；实在不行重启 DSH 看看。'),
+              h('div', null, saveFail === CFG_MISSING
+                ? '设置没从盘上读全：页面上的数字是初值，不是你的设置。这时候改哪一项都不会写盘（盘上的东西没丢）。刷新这一页，或者重启 DSH 再看。'
+                : saveFailRange
+                  ? '这个数超出了允许的范围，所以没存。改回下面括号里的范围就会自动再存；已经保存的内容没丢。'
+                  : '这一项没存上。不是你填错了——已经保存的内容没丢，调整之后再改一次就会重试；实在不行重启 DSH 看看。'),
               h('div', { className: 'dim', style: { marginTop: '4px' } }, `技术信息：${saveFail}`),
               h('div', { className: 'row', style: { marginTop: '6px' } },
                 h('button', { onClick: () => setSaveFail('') }, '知道了')))
@@ -731,6 +826,7 @@
             }, '重新检测'))
           : null,
 
+        noticeBanner,
         showTab('now') ? nowPage : null,
         showTab('grow') ? growPage : null,
         showTab('home') ? homePage : null,
@@ -748,4 +844,5 @@
         qrOverlay,
       )
     }
+
 

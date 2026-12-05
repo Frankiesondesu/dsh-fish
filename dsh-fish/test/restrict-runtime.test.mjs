@@ -31,7 +31,9 @@ import { runChecks } from '../lib/selfcheck.js'
 
 const DREAM_LINE = DREAM_BRIEF.split('\n')[0]
 const SCHEDULE_LINE = scheduleBrief(['schedule_create']).split('\n')[0]
-const EXTRA_HEAD = '还放行了这几样：'
+// 2026-12-05（用户 m08747）：措辞从「{T}放行了这几样」改成「{T}还给了这几样」——
+// 她要读的是「这是她的家当」，不是「谁批准了一项权限」。
+const EXTRA_HEAD = '还给了这几样：'
 
 /** 能 on / emit 的假插件 ctx（registerToolRestrict 只用这两样）。 */
 function busCtx() {

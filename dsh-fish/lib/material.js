@@ -128,14 +128,14 @@ export function toMaterial(pack = {}, o = {}) {
   }
 
   // 走一遍同一份校验：B 站不是特例，和外面的来源受同样的约束。
-  // 校验不过（极少见，通常是没 bvid）就按原样交出去——不让一条素材
-  // 因为校验器变严而凭空消失。
+  // 校验不过只留给当轮展示，不可绕过契约写进引句索引。
   const checked = coerceMaterial(raw, { source: raw.source, kind: 'fact' })
-  return checked.ok ? checked.material : raw
+  return checked.ok ? checked.material : { ...raw, accepted: false, canVerify: false }
 }
 
 /** 一条素材里、某一级的所有原话（供将来按级别挑引文用，不在渲染里直接暴露级别） */
 export function quotesOf(material, grade) {
+  if (material?.accepted === false) return []
   const list = material?.quotes ?? []
   return grade === undefined ? list : list.filter((q) => q.grade === grade)
 }
@@ -158,7 +158,7 @@ export const MAT_QUOTES = 3
  */
 export function materialIndexLine(pack, { date = '' } = {}) {
   const m = toMaterial(pack)
-  if (!m) return null
+  if (!m || m.accepted === false) return null
   const bvid = String(pack?.video?.bvid ?? '').trim()
   if (!bvid) return null
   const q = []

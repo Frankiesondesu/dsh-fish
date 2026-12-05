@@ -63,6 +63,28 @@ function deepFreeze(v, seen = new Set()) {
   return Object.freeze(v)
 }
 
+/**
+ * 1.1.4 起 deriveSelf 自己也有 deriveMemo：它返回的对象会被上游复用。
+ * fork 这一层再 deepFreeze 同一个对象，就会把上游 memo 里的那份冻上——
+ * 之后任何直接调 deriveSelf 的地方拿到的都是只读对象（test 2524 撞过）。
+ * 所以先拷一份再冻：两层缓存各管各的对象，语义仍逐字一致。
+ */
+function deepClone(v, seen = new Map()) {
+  if (!v || typeof v !== 'object') return v
+  if (v instanceof Date) return new Date(v.getTime())
+  if (seen.has(v)) return seen.get(v)
+  if (Array.isArray(v)) {
+    const out = []
+    seen.set(v, out)
+    for (const x of v) out.push(deepClone(x, seen))
+    return out
+  }
+  const out = {}
+  seen.set(v, out)
+  for (const [k, x] of Object.entries(v)) out[k] = deepClone(x, seen)
+  return out
+}
+
 /** 让整个缓存作废（测试用；正常路径靠键自己失效） */
 export function forgetDerived() {
   deriveCache.clear()
@@ -77,10 +99,19 @@ export function deriveSelfCached(events = [], opts = {}) {
   const now = Number(opts.now ?? Date.now())
   // 显式 now = 调用方要一个确定的结果（测试），原样进键；否则按分钟分桶。
   const stamp = opts.now === undefined ? `m${Math.floor(now / 60000)}` : `n${now}`
-  const key = `${events.length}.${ledgerFingerprint(events)}.${growthDays}.${stamp}`
+  // 1.1.4（PR #185）：owner.pronoun 现在也影响派生结果（认称呼时「她 / TA」算不算主人）。
+  // 上游已把 pronoun 加进它自己的 deriveKey；fork 这一层也得带，否则改了配置还会
+  // 命中按旧代称算的那一份。口径跟 derive.js 的 ownerPronoun() 完全一致。
+  const rawPronoun = String(opts.owner?.pronoun ?? '').trim()
+  const pronoun = rawPronoun.toUpperCase() === 'TA' ? 'TA' : rawPronoun === '她' ? '她' : '他'
+  // 1.1.9（上游 sharedSession）：deriveSelf 现在按隐私档决定要不要把 heard 等人称内容
+  // 收进派生结果，opts.sharedSession 会改变输出。缓存键必须带上它，否则同一本账本
+  // 同一分钟里「群聊档」那次算完，私聊档会直接命中那份收紧过的模型（或反过来）。
+  const shared = opts.sharedSession === true ? 's' : '-'
+  const key = `${events.length}.${ledgerFingerprint(events)}.${growthDays}.${stamp}.${pronoun}.${shared}`
   const hit = deriveCache.get(key)
   if (hit) return hit
-  const model = deepFreeze(deriveSelf(events, opts))
+  const model = deepFreeze(deepClone(deriveSelf(events, opts)))
   if (deriveCache.size >= DERIVE_CACHE_MAX) deriveCache.delete(deriveCache.keys().next().value)
   deriveCache.set(key, model)
   return model

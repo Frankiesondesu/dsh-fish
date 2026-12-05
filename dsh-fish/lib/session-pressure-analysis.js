@@ -47,8 +47,15 @@ export function analyzePressureEvents(events, checkpoint = null, saveCheckpoint 
   let envelope = checkpoint?.envelope ?? null
   let toolSnapshot = checkpoint?.toolSnapshot ?? null
   let requestEnvelope = checkpoint?.requestEnvelope ?? null
-  const compaction = checkpoint?.compaction ?? { summaries: 0, reported: 0, tokens: 0, shadowed: null }
+  // 最近一次压缩的完整身份（1.1.4，外部报告 B8）：除了「压掉多少」，还要记住是哪一次、
+  // 是不是手动 `/compact`、压掉几条历史、摘要事件落在哪个 seq——后面「压完剩多少」
+  // 只能从这次压缩之后的第一次请求反推，没有 seq 就对不上号。
+  const compaction = checkpoint?.compaction ?? { summaries: 0, reported: 0, tokens: 0, shadowed: null,
+    shadowedCount: null, id: null, seq: null, at: null, manual: false }
   const compactionEvents = checkpoint?.compactionEvents ?? { started: 0, succeeded: 0, failed: 0, summaries: 0, prunes: 0 }
+  // 手动 /compact 的标记落在 `compaction/start` 上，摘要事件不一定带 `sourceCommandId`；
+  // 按 compactionId 先记下，等摘要到了再认领，end 时清掉（失败的压缩不该改标签）。
+  const manualStarts = new Map(checkpoint?.manualStarts ?? [])
   const toolResults = new Map(checkpoint?.toolResults)
   let surfaceKnown = checkpoint?.surfaceKnown ?? true
   function measureRequest(turn, step, seq) {
@@ -84,8 +91,16 @@ export function analyzePressureEvents(events, checkpoint = null, saveCheckpoint 
         toolTokens: toolChars == null ? null : toolChars ? Math.ceil(toolChars / 4) + 4 : 0 }
     }
     if (event.type === 'assistant/message' && usageOf(data.usage).comparable) requestEnvelope = envelope
-    if (event.type === 'compaction/start') compactionEvents.started++
-    if (event.type === 'compaction/end') compactionEvents[data.error ? 'failed' : 'succeeded']++
+    if (event.type === 'compaction/start') {
+      compactionEvents.started++
+      const cid = String(data.compactionId ?? '')
+      if (cid && data.sourceCommandId) manualStarts.set(cid, true)
+      if (manualStarts.size > 64) manualStarts.delete(manualStarts.keys().next().value)
+    }
+    if (event.type === 'compaction/end') {
+      compactionEvents[data.error ? 'failed' : 'succeeded']++
+      manualStarts.delete(String(data.compactionId ?? ''))
+    }
     if (event.type === 'compaction/prune') compactionEvents.prunes++
     if (event.type === 'compaction/summary') {
       compactionEvents.summaries++
@@ -93,6 +108,11 @@ export function analyzePressureEvents(events, checkpoint = null, saveCheckpoint 
       compaction.summaries++
       if (usage.total != null) { compaction.reported++; compaction.tokens += usage.total }
       compaction.shadowed = count(data.shadowedTokenCount)
+      compaction.shadowedCount = Array.isArray(data.shadowedSeqs) ? data.shadowedSeqs.length : null
+      compaction.id = typeof data.compactionId === 'string' && data.compactionId ? data.compactionId : null
+      compaction.seq = Number.isSafeInteger(event.seq) ? event.seq : null
+      compaction.at = typeof event.time === 'string' ? event.time : null
+      compaction.manual = Boolean(data.sourceCommandId) || (compaction.id != null && manualStarts.get(compaction.id) === true)
     }
     const turnId = count(data.turn)
     if (event.type === 'assistant/chunk' && turnId != null && (dispatch?.turn !== turnId || dispatch?.step !== data.step)) {
@@ -291,6 +311,6 @@ export function analyzePressureEvents(events, checkpoint = null, saveCheckpoint 
       turns: [...turns.values()].map(turn => ({ ...turn, steps: [...turn.steps], routes: [...turn.routes],
         attemptsByStep: [...turn.attemptsByStep] })),
       callNames: [...callNames], surface, activeTools: [...activeTools], surfacePrices: [...surfacePrices], surfaceTokens, dispatch,
-      burden: [...burden], route, surfaceKnown, envelope, requestEnvelope, toolSnapshot, compaction, compactionEvents, toolResults: [...toolResults],
+      burden: [...burden], route, surfaceKnown, envelope, requestEnvelope, toolSnapshot, compaction, compactionEvents, manualStarts: [...manualStarts], toolResults: [...toolResults],
     } } : {}) }
 }

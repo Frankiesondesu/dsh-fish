@@ -149,3 +149,39 @@ test('她怎么称呼{T}，这一页就怎么写：判断挂得上、名单里�
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   }
 })
+
+test('名字对上好几个人时摆候选，不替她挑（2026-11-29，用户 m03353）', async () => {
+  const events = [
+    { id: 'ev_01PLAIN00000000000000000A', type: 'person_add', ts: T1, pid: 'p_xiao01', name: '小周', nature: 'real', text: '楼下那个小周，做木工的' },
+    { id: 'ev_01PLAIN00000000000000000B', type: 'person_add', ts: T1, pid: 'p_xiao02', name: '小周明', nature: 'real', text: '公司里的小周明，爱讲冷笑话' },
+  ]
+  const root = await tmpRoot(events, { people: { others: { enabled: true } } })
+  try {
+    const tool = toolFor(root)
+    const one = await tool.execute({ name: '小周' })
+    assert.equal(one.found, true)
+    assert.match(one.text, /## 小周/, '全名说清了就是那一个人')
+    const two = await tool.execute({ name: '小' })
+    assert.equal(two.found, true)
+    assert.match(two.text, /都对得上/)
+    assert.match(two.text, /p_xiao01/)
+    assert.match(two.text, /p_xiao02/)
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('登记过的人就算还没写过判断，也要在名单里（2026-11-29）', async () => {
+  const events = [
+    { id: 'ev_01PLAIN00000000000000000C', type: 'person_add', ts: T1, pid: 'p_only01', name: '只登记过的人', nature: 'author', text: '一本她读过的书的作者' },
+  ]
+  const root = await tmpRoot(events, { people: { others: { enabled: true } } })
+  try {
+    const tool = toolFor(root)
+    const list = await tool.execute({ list: true })
+    assert.equal(list.found, true)
+    assert.match(list.text, /只登记过的人/)
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})

@@ -133,10 +133,9 @@ export async function writeAtomic(file, text, mode) {
  *
  * writeAtomic 只保证盘上那份不是半截；两次读-改-写并发时，两边读到的是同一份
  * 旧快照，后落盘的那份照样把先落盘的整个盖掉，而两边都回 ok、没有任何痕迹。
- * home.json（home.js 的 mutateHome）和 channels.json（channels.js）早就各有一条
- * 进程内的 promise 链；便条、约定、最近几轮对话、排队的交接句、config.json、
- * 当天的日记以前没有，这里给它们一条共用的：同一个文件的 fn 一个接一个跑，
- * 不同文件互不等待。
+ * home.json / channels.json 原先各有一条进程内的 promise 链；便条、约定、
+ * 最近对话、交接句、config.json 与日记使用此处的共用队列。
+ * 现在这些台账统一按文件排队：同一个文件的 fn 顺序执行，不同文件互不等待。
  *
  * 用法：把「读 + 改 + 写」整段放进 fn。fn 抛错只让这一次调用失败，不堵后面的。
  * **fn 里不要再对同一个文件调 mutateJson**（会等自己，永远不返回）。
@@ -170,14 +169,14 @@ function stripBom(text) {
   return typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
 }
 
-export async function readJson(file, fallback = null) {
+export async function readJson(file, fallback = null, { repair = true } = {}) {
   try {
     return JSON.parse(stripBom(await fs.readFile(file, 'utf8')))
   } catch (err) {
     if (err.code === 'ENOENT') return fallback
     // 坏文件不静默吞：留证据，返回 fallback 让上层能用
     if (err instanceof SyntaxError) {
-      await fs.rename(file, `${file}.corrupt.${Date.now()}`).catch(() => {})
+      if (repair) await fs.rename(file, `${file}.corrupt.${Date.now()}`).catch(() => {})
       return fallback
     }
     throw err
@@ -185,39 +184,15 @@ export async function readJson(file, fallback = null) {
 }
 
 /**
- * 账本读取缓存（fork.26，2026-11-03）。
- *
- * 为什么：`readEvents` 有 ~60 个调用点，每次都把整个 events.jsonl 读进来重新
- * JSON.parse 一遍。一次聊天回合至少 3 次全读（say/turns/derive），调度器每分钟
- * 2–3 次，`appendEvent` 写 revise/narration 时还要在写路径里再读一次。
- * 账本只增不改，读的结果只跟「文件内容」有关——这正是可以缓存的形状。
- *
- * 怎么认版本：events.jsonl 的 mtime+size 签名。追加会让 size 变，外部改写会让
- * mtime 变，两种都能认出来。
- *
- * 命中返回**浅拷贝的数组**：事件对象本身共享。这是安全的，因为账本只增不改，
- * 事件记录在内存里从不被改写（全仓 grep 过：没有任何地方给 e.text/e.ts/... 赋值，
- * 也没有对 events 数组做 sort/push/splice）。数组本身必须拷贝——调用方可能
- * 自己 filter/concat，个别地方还会 `events.push` 到自己的副本里。
- *
- * 失效：`appendEvent` 写成功后直接删缓存，下一次读重新解析一遍（追加是低频操作，
- * 一次重读换「绝不会读到旧账本」是划算的）。
+ * 账本读取缓存（fork.26 2026-11-03 → 1.1.4 上游接替）：
+ * 上游 1.1.4（issue #184）把同一套 mtime+size 缓存搬进 readEvents 并加了 LRU、
+ * 「只缓存读成功的结果」。fork.26 那份（eventsStamp / EVENTS_CACHE_MAX）已退役，
+ * 别再保留两份缓存——双缓存最容易在某一条路径上读到旧账本。
+ * fork 只留老名字 forgetEvents()（测试与外部调用方在用），键与上游一致。
  */
-const EVENTS_CACHE_MAX = 8
-const eventsCache = new Map() // root -> { key, events, skipped, legacy }
-
-async function eventsStamp(file) {
-  try {
-    const st = await fs.stat(file)
-    return `${st.mtimeMs}:${st.size}`
-  } catch {
-    return ''
-  }
-}
-
-/** 让某个 root 的账本缓存立刻失效（测试与外部改写用） */
+/** 让某个 root 的账本缓存立刻失效（fork.26 的老名字，测试与外部改写用）。 */
 export function forgetEvents(root = rootDir()) {
-  eventsCache.delete(root)
+  eventsCache.delete(String(root ?? ''))
 }
 
 /** 读全量事件流。坏行跳过但计数（不阻塞启动）。 */
@@ -239,22 +214,83 @@ const cleanStrings = (v) => {
   return v
 }
 
+/**
+ * 读全量事件流的进程内缓存（2026-11-29，issue #184）。
+ *
+ * 为什么要有它：设置页首屏一次打开会并发十几条请求，其中 `/state`、`/beliefs`、
+ * `/memory`、`/rules`、`/status`、`/templates` 每条都要一份**同一份**事件流。
+ * 以前每次都重读整个 events.jsonl 再逐行 JSON.parse、再过一遍 cleanStrings——
+ * 两千多条时一次几十毫秒，六条加起来就上百毫秒，全花在把同样的字解析六遍。
+ *
+ * 失效判据是 `(mtimeMs, size)` 而不是自己记账：写入口只有一个（appendLine），
+ * 但还原备份、导入、迁移、别的进程都可能换掉这个文件，只有 stat 看得见。
+ * 事件流只追加，所以 size 变了 mtime 一定也变了；反过来某些文件系统 mtime 粒度粗，
+ * 同一秒内两次追加靠 size 才分得开——两个一起比才不漏。
+ *
+ * 缓存**按 root 分开**：同一个进程里测试会开一堆临时 root，串味比慢严重得多。
+ * 上限 32 个 root，超了丢最久没读的那个（正常只有一两个）。
+ *
+ * @type {Map<string, { version: string, result: { events: any[], skipped: number, legacy?: number } }>}
+ */
+const eventsCache = new Map()
+const eventsFlights = new Map()
+const EVENTS_CACHE_ROOTS = 32
+const eventVersion = (st) => `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`
+
+/** 测试用：清掉缓存（改完文件又想让下一次读真的回盘）。 */
+export function resetEventsCache() {
+  eventsCache.clear()
+  eventsFlights.clear()
+}
+
 export async function readEvents(root = rootDir()) {
   const p = paths(root).events
-  const key = await eventsStamp(p)
-  if (key) {
-    const hit = eventsCache.get(root)
-    if (hit && hit.key === key) {
-      return { events: [...hit.events], skipped: hit.skipped, legacy: hit.legacy }
-    }
-  }
-  let raw = ''
+  const key = queueKey(p)
+  let stat = null
   try {
-    raw = await fs.readFile(p, 'utf8')
+    stat = await fs.stat(p)
   } catch (err) {
-    if (err.code === 'ENOENT') return { events: [], skipped: 0 }
-    throw err
+    if (err.code !== 'ENOENT') throw err
   }
+  if (!stat) {
+    const empty = { events: [], skipped: 0 }
+    eventsCache.delete(key)
+    eventsFlights.delete(key)
+    return empty
+  }
+  const version = eventVersion(stat)
+  const hit = eventsCache.get(key)
+  if (hit && hit.version === version) {
+    // 命中就把它挪到队尾（Map 保插入序，等于 LRU）
+    eventsCache.delete(key)
+    eventsCache.set(key, hit)
+    return hit.result
+  }
+  const active = eventsFlights.get(key)
+  if (active?.version === version) return active.promise
+  const flight = { version, promise: null }
+  flight.promise = readEventFile(p).then(async (result) => {
+    const after = await fs.stat(p).catch(() => null)
+    // 读盘途中换过文件，或 reset 过缓存，就不把旧结果挂到新版本上。
+    if (eventsFlights.get(key) === flight && after && eventVersion(after) === version) {
+      eventsCache.delete(key)
+      eventsCache.set(key, { version, result })
+      while (eventsCache.size > EVENTS_CACHE_ROOTS) {
+        const oldest = eventsCache.keys().next()
+        if (oldest.done) break
+        eventsCache.delete(oldest.value)
+      }
+    }
+    return result
+  }).finally(() => {
+    if (eventsFlights.get(key) === flight) eventsFlights.delete(key)
+  })
+  eventsFlights.set(key, flight)
+  return flight.promise
+}
+
+async function readEventFile(p) {
+  const raw = await fs.readFile(p, 'utf8')
   const events = []
   let skipped = 0
   let legacy = 0
@@ -277,14 +313,18 @@ export async function readEvents(root = rootDir()) {
     }
   }
   // legacy：这批事件里有多少条是「加版本号之前」写的。备份与自检会显示它。
-  if (key) {
-    if (!eventsCache.has(root) && eventsCache.size >= EVENTS_CACHE_MAX) {
-      eventsCache.delete(eventsCache.keys().next().value)
-    }
-    eventsCache.set(root, { key, events, skipped, legacy })
-  }
-  // 首次解析也要给拷贝：缓存里那份数组不能被调用方掏空（它下次还要用）。
-  return { events: [...events], skipped, legacy }
+  // fork.26：调用方可能 push 到 .events（历史上有过污染缓存的事故），而上游 1.1.7 起
+  // 缓存搬到了 readEvents 那一层、缓存的是这同一个结果对象。所以要在这里把 events 做成
+  // getter、每次给一份新数组（事件对象本身仍共享，账本只增不改）。这样缓存在上层的
+  // result 仍是同一个对象当命中证据，fork 的拷贝语义也不丢。
+  // 注意别把 fork 老版的 eventsCache.set(key,...) 搬回来——上游 readEventFile 已收窄成
+  // 单参数纯函数，没有 key/stat，搬回来就是 ReferenceError，且与上层缓存写两遍。
+  const result = { skipped, legacy }
+  Object.defineProperty(result, 'events', {
+    enumerable: true,
+    get: () => [...events],
+  })
+  return result
 }
 
 /**
@@ -321,6 +361,10 @@ async function appendLine(file, line, root) {
  * @param {object} ctx { day, stage, source }
  */
 export async function appendEvent(raw, ctx = {}, root = rootDir()) {
+  return mutateJson(paths(root).events, () => appendEventUnlocked(raw, ctx, root))
+}
+
+async function appendEventUnlocked(raw, ctx, root) {
   // 迁移写完指针之后、重启之前：这个 root 已经搬走了（老目录改名封存）。
   // 以前这里照写——ensureDir 把老位置重新建出来，写出一份只有新事件的 events.jsonl，
   // 重启后走指针去新位置，这几条就丢了。现在直接拒：没写成要让调用方知道。
@@ -374,8 +418,8 @@ export async function appendEvent(raw, ctx = {}, root = rootDir()) {
     // 放进 try，和 appendLine 共用同一个「事件没写进去」出口；错误继续往上抛。
     await ensureDir(p.root)
     await appendLine(p.events, JSON.stringify(ev), root)
-    // fork.26：账本变了，缓存立刻作废——下次读重新解析，绝不返回旧账本。
-    eventsCache.delete(root)
+    // fork.26 → 1.1.4：账本变了，缓存立刻作废（键空间跟上游统一成字符串 root）。
+    eventsCache.delete(String(root ?? ''))
   } catch (err) {
     // 2026-10-29（用户 m02241）：写失败以前是**完全静默**的——磁盘满、权限、文件被独占，
     // 调用方普遍写成 `.catch(() => {})`，于是「她说了但没落盘」这种最典型的故障

@@ -1,45 +1,27 @@
 /**
- * backup.js —— 把她整个装进一个文件，再整个放回去
+ * backup.js —— 单文件 JSON 备份与恢复。
  *
- * 用户要的不是「导出数据」这种半成品，而是**换台机器还能接着养**：
- * 事件流、配置、日记、她的房间、头像，全都要走。
+ * 包含事件流、配置、日记、工作目录及头像。自动备份默认清除凭据，
+ * `backup.withSecrets` 可覆盖该默认值；手动全量导出保留凭据。
+ * 恢复先校验并写入暂存目录，再封存旧数据并切换目录；切换失败时回滚。
+ * 不支持的 format 或高于当前版本的 schema 拒绝恢复，旧 schema 按读事件规则兼容。
  *
- * 三条设计约束：
- *   ① 单文件。一个 `.json`，双击能看、能发微信、能塞进网盘。不做 zip——
- *      不引依赖，也省掉「你解压到哪了」这类问题。
- *      凭据默认**不进包**（2026-11-16，用户 m00605）：`owner.json` 的 B 站 cookie、
- *      `config.json` 里云端目标的令牌 / 密码 / 请求头会被擦成空值。开关 `backup.withSecrets`
- *      只管自动备份与云端（用户 m00712）；手动「备份成一份文件」是当场按下的一次性动作，仍然是全量。
- *      设置页的备份卡要照实说。
- *   ② 恢复不是「覆盖」而是「先封存再放回」。现在的档一律改名搬到
- *      `dsh-fish-backups/pre-restore-<时间戳>/`（一个字节都不删），
- *      再把备份写进原位置。这样恢复错了还能再换回来。
- *   ③ 版本对不上要说人话。备份里带 `format` 与 `schema`：
- *      format 不是本版本认识的 → 直接拒；schema 比程序新 → 拒（旧程序读新事件会静默丢字段）；
- *      schema 比程序旧 → 放行，读的时候按旧版兼容（见 `store.readEvents`）。
+ * 溯源：凭据默认不进包（2026-11-16，用户 m00605）；`withSecrets` 一个开关管两条无人值守渠道（用户 m00712）；
+ * 恢复失败必须留一行日志，因为那是最让人慌的一类事（2026-11-20，用户 m03134）。
  *
- * 不搬的东西：`logs/`（会话压力观测文件除外）、
- * `backups/`（备份里再套备份，体积会炸）。这两类列在 `excluded` 里，不静默丢；
- * 目录名在任何一层都认（她房间里叫 backups、node_modules 的文件夹也不带），
- * 所以设置页的导出回执要把顶层以外的那几个单独说出来。
- * 自动备份另外还会跳过 `out/covers/`（见 collectBackup 的 alsoSkip）：B 站封面缓存，
- * 实测占包体六成，丢了下次打开那条视频会重新下。手动备份仍按全量走，口径不变。
- * `skipped` 只放真没装进去的文件（超限、读不到），设置页要把它们一个个说出来。
- * 0.9.5 及以前的包把这两类也写进了 `skipped`（「…（不搬：logs）」），恢复时认得出来、不当成丢了。
+ * excluded 记录按策略排除的目录，skipped 记录超限或读取失败的文件。
+ * logs/ 仅保留压力观测样本；备份目录、node_modules 和实例临时文件不进入包。
+ * 自动备份还排除可重新下载的封面缓存。恢复兼容 0.9.5 及以前的 skipped 排除记录。
  *
- * 包有多大（issue #65）：事件流不设上限、第一个进包；别的文件守两条线——原始字节合计
- * 不过 64MB，整份包按「从备份恢复」POST 回来的样子（JSON，二进制按 base64）不过恢复上限。
- * 后一条只看事件流（连同包的外壳，外壳按最长的写法算）装不装得下：装得下，整份包就装得下，
- * 被挑出去的是放不下的文件，不是整份包作废；装不下，只守 64MB，包至少还是一份完整的存档。
- * 挑的顺序看丢了能不能找回来（packRank）：顶层的 owner.json、config.json、头像、台账先，
- * 再是 diary/、home/、keepsakes/，再是别的子目录，state.json（能由事件流重算）和 .log 最后；
- * 同一档里小的先，不看 readdir 的顺序。没装进去的每个都在 skipped 里写一行；
- * 事件流顶到上限附近、连这些说明行都写不下时，写不下的只记个数（skippedUnlisted）。
+ * 体积策略（issue #65）：事件流优先且不截断，其他文件受 64MB 原始字节预算约束。
+ * 事件流及包头可容纳于恢复请求时，同时限制序列化后的体积；否则仍导出完整事件流。
+ * packRank 优先配置和台账，其次日记、工作目录和纪念品，派生快照与日志最后；
+ * 同优先级按文件大小排序。无法逐项列出 skipped 时，以 skippedUnlisted 记录数量。
  */
 
-import { promises as fs } from 'node:fs'
-import { dirname, extname, join, relative, resolve, sep } from 'node:path'
-import { rootDir, writeAtomic } from './store.js'
+import { promises as fs, renameSync } from 'node:fs'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { rootDir, writeAtomic, readEvents, appendEvent, mutateJson, resetEventsCache } from './store.js'
 import { EVENT_SCHEMA_VERSION } from './schema.js'
 import { logLine } from './log.js'
 
@@ -133,11 +115,13 @@ const MAX_TOTAL_BYTES = 64 * 1024 * 1024
  * 的共同点是**拿得回来**：图片是别人发来的，电子书本来就在别处；它们不是她长出来的
  * 东西。手动「备份成一份文件」仍然是全量：那是用户主动要带走的一整份，宁可大也不能缺。
  *
- * 判定分三层：目录（桥的收件箱、媒体、更新包）、扩展名（图片 / 电子书 / 压缩包 /
- * 音视频 / 办公文档），外加 4MB 以上的单文件兜底（有些桥自己起名，不看扩展名）。
+ * 判定分三层：目录（桥的收件箱、媒体、更新包、她当时看着的那些图）、扩展名（图片 /
+ * 电子书 / 压缩包 / 音视频 / 办公文档），外加 4MB 以上的单文件兜底（有些桥自己起名，
+ * 不看扩展名）。`home/seen/` 是 2026-12-03 加的：那些图是判断的凭据附件（只留路径在
+ * 事件里），不是记忆本体；自动备份跳掉它们，事件里的那一行照样能翻到。
  * `collectBackup` 默认不带这些，只有自动备份传 `skipAttachments: true` 才生效。
  */
-const ATTACHMENT_DIRS = ['media', 'updates', 'home/.dsh-im']
+const ATTACHMENT_DIRS = ['media', 'updates', 'home/.dsh-im', 'home/seen']
 const ATTACHMENT_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.heic', '.tiff',
   '.epub', '.mobi', '.azw3', '.pdf',
@@ -597,6 +581,7 @@ export function checkBundle(bundle) {
   if (!Array.isArray(bundle.files) || bundle.files.length === 0) {
     return { ok: false, why: '备份里一个文件都没有' }
   }
+  const entries = new Map()
   for (const f of bundle.files) {
     if (!f || typeof f.path !== 'string' || !f.path || typeof f.data !== 'string') {
       return { ok: false, why: '备份里有文件记录缺 path / data' }
@@ -607,8 +592,18 @@ export function checkBundle(bundle) {
     // 目录穿越守门：备份可能被人改过，也见过有人在路径里塞反斜杠。
     // 注意不能先用 resolve() 判——它会把 `..` 规范化掉，等于把证据擦了。
     const segs = f.path.split('/')
-    if (f.path.includes(String.fromCharCode(92)) || segs.some((x) => x === '..' || x === '.' || x === '')) {
+    if (f.path.includes(String.fromCharCode(92)) || segs.some((x) => x === '..' || x === '.' || x === '' || /[:<>"|?*\x00-\x1f]|[. ]$/.test(x) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(x))) {
       return { ok: false, why: `文件路径可疑：${f.path}` }
+    }
+    for (let i = 1; i <= segs.length; i++) {
+      const path = segs.slice(0, i).join('/')
+      const key = path.toLowerCase()
+      const file = i === segs.length
+      const prev = entries.get(key)
+      if (prev && (prev.path !== path || prev.file || file)) {
+        return { ok: false, why: `备份路径重复或文件与目录冲突：${f.path}` }
+      }
+      entries.set(key, { path, file })
     }
   }
   // issue #65：没有事件流的备份装回去就是空档，不能默默恢复成功。
@@ -708,6 +703,46 @@ async function preservePressureObservations(quarantined, root) {
  *   skipped 是导出时就没装进包的文件，最多带前 200 条；skippedUnlisted 是包里只记了个数、没写名字的；
  *   skippedCount 是真实条数（两样加起来）。skippedBad 是这次因为坏字被跳过的文件。
  */
+const DAY_MS = 86_400_000
+
+/**
+ * 恢复之后把「起点」钉住（2026-11-29，用户 m03875 第③条）。
+ *
+ * 恢复回来的是另一台机器（或更早）的账本：里面可能已经活过 40 天，而按它的 seed 算
+ * 今天只有第 32 天。天数与日期必须同一个来源（`lib/derive.js` 的 `startAtOf()`），
+ * 所以这里往前挪起点、写一条 `meta start:<ms>`——只追加，不碰旧事件。天数不回退。
+ * 钉不住（写盘失败等）不算恢复失败：只在日志里留一行，让人知道天数可能回退。
+ */
+async function pinStartAt(root, now) {
+  try {
+    const { events } = await readEvents(root)
+    const lastDay = events.reduce((m, e) => Math.max(m, Number(e?.day) || 0), 0)
+    if (!(lastDay > 1)) return 0
+    let t0 = 0
+    for (const e of events) {
+      if (e?.type !== 'meta') continue
+      const text = String(e?.text ?? '')
+      if (!text.startsWith('start:')) continue
+      const n = Number(text.slice('start:'.length))
+      if (Number.isFinite(n) && n > 0) t0 = n
+    }
+    if (!t0) {
+      const seed = events.find((e) => e.type === 'seed' && e.source === 'import') ?? events.find((e) => e.type === 'seed')
+      const t = Date.parse(String(seed?.ts ?? ''))
+      t0 = Number.isFinite(t) ? t : 0
+    }
+    const live = t0 ? Math.floor((now.getTime() - t0) / DAY_MS) + 1 : 1
+    if (lastDay <= live) return 0
+    const pinned = now.getTime() - (lastDay - 1) * DAY_MS
+    await appendEvent({ type: 'meta', text: `start:${pinned}` }, { day: lastDay, source: 'system' }, root)
+    logLine('info', ['恢复：起点钉住了，天数不回退', `day=${lastDay}`, `live=${live}`], root)
+    return pinned
+  } catch (err) {
+    logLine('warn', ['恢复：起点没钉住（天数可能回退）', String(err?.code ?? err)], root)
+    return 0
+  }
+}
+
 export async function restoreBackup(bundle, root = rootDir(), { now = new Date(), skipBad = false } = {}) {
   const chk = checkBundle(bundle)
   if (!chk.ok) return { ok: false, why: chk.why }
@@ -730,45 +765,67 @@ export async function restoreBackup(bundle, root = rootDir(), { now = new Date()
   // 0.9.8 及以前的包带着导出那次运行的占用声明和会话锁：不放回（见 SKIP_FILES）。
   const stale = bundle.files.filter((f) => SKIP_FILES.has(f.path)).length
 
-  const quarantined = await quarantineDirFor(root, now)
+  root = resolve(root)
+  const parent = dirname(root)
+  let staged = ''
+  let quarantined = ''
   let hadOld = false
+  let startPinned = 0
   try {
-    await fs.stat(root)
-    hadOld = true
-  } catch {}
-
-  if (hadOld) {
-    await fs.mkdir(dirname(quarantined), { recursive: true })
-    try {
-      await fs.rename(root, quarantined)
-    } catch (err) {
-      // 跨盘 / 被占用：不部分搬走，直接如实报错
-      // 2026-11-20（用户 m03134）：恢复失败是用户最慌的一类事，日志里必须留一行。
-      logLine('warn', ['恢复：旧档搬不动，这次恢复中止', root, '→', quarantined, String(err?.code ?? err)], root)
-      return {
-        ok: false,
-        why: `旧档搬不动（${String(err?.code ?? err)}），这次恢复什么都没改`,
-      }
-    }
-  }
-
-  try {
-    await fs.mkdir(root, { recursive: true })
+    await fs.mkdir(parent, { recursive: true })
+    staged = await fs.mkdtemp(join(parent, `.${basename(root)}-restore-`))
     for (const f of bundle.files) {
       if (badSet.has(f.path) || SKIP_FILES.has(f.path)) continue
-      const dest = join(root, ...f.path.split('/'))
+      const dest = join(staged, ...f.path.split('/'))
       await fs.mkdir(dirname(dest), { recursive: true })
       await fs.writeFile(dest, f.enc === 'base64' ? Buffer.from(f.data, 'base64') : f.data, {
         encoding: f.enc === 'base64' ? undefined : 'utf8',
       })
     }
-    if (hadOld) await preservePressureObservations(quarantined, root)
+    startPinned = await pinStartAt(staged, now)
+    // 与事件唯一写入口共用队列：已有追加先完成，切换后才允许下一条追加。
+    await mutateJson(join(root, 'events.jsonl'), async () => {
+      quarantined = await quarantineDirFor(root, now)
+      try {
+        await fs.stat(root)
+        hadOld = true
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err
+      }
+      if (hadOld) {
+        await preservePressureObservations(root, staged)
+        await fs.mkdir(dirname(quarantined), { recursive: true })
+      }
+      // 两次改名之间不让出事件循环，避免其它入口在空位重建目录。
+      if (hadOld) renameSync(root, quarantined)
+      try {
+        renameSync(staged, root)
+      } catch (err) {
+        if (hadOld) renameSync(quarantined, root)
+        throw err
+      }
+      staged = ''
+      resetEventsCache()
+    })
   } catch (err) {
-    logLine('warn', ['恢复：写到一半失败，旧档还完好', '旧档', quarantined, '写不动的是', root, String(err?.message ?? err).slice(0, 160)], root)
+    // 只向仍然存在的库写失败日志，不能为了记日志重建切换中的空目录。
+    // 恢复失败是用户最慌的一类事，日志里必须留一行（2026-11-20，用户 m03134）。
+    for (const kept of [root, quarantined]) {
+      if (!kept) continue
+      const st = await fs.stat(kept).catch(() => null)
+      if (!st?.isDirectory()) continue
+      logLine('warn', ['恢复失败，旧档保留', String(err?.message ?? err).slice(0, 160)], kept)
+      break
+    }
     return {
       ok: false,
-      why: `写到一半失败：${String(err?.message ?? err)}。旧档完好，在 ${quarantined}（如果它不是空的）`,
+      why: `恢复失败：${String(err?.message ?? err)}。旧档保留在原位置或 ${quarantined || root}`,
       quarantined,
+    }
+  } finally {
+    // 只清理本次 mkdtemp 创建的同盘暂存目录，绝不删除正式库或封存库。
+    if (staged && dirname(staged) === parent && basename(staged).startsWith(`.${basename(root)}-restore-`)) {
+      await fs.rm(staged, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
     }
   }
 
@@ -784,6 +841,8 @@ export async function restoreBackup(bundle, root = rootDir(), { now = new Date()
     skippedUnlisted: unlisted,
     // issue #65：这次因为「读出来是碎字」被跳过的文件（人选的）。为空表示一个都没跳。
     skippedBad: [...badSet].sort(byPath),
+    // 2026-11-29（用户 m03875）：恢复后把起点钉住时写进了哪一刻；0 = 没写（天数本来就没回退）。
+    startPinned,
   }
 }
 

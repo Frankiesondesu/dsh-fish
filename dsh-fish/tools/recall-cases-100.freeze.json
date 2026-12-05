@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "frozenOn": "2026-12-03",
+  "hashes": {
+    "original": "02622d0e0f0711c677da8e1697a13ac9c8510d94bf66769a747c264e0329d104",
+    "expanded": "875ca2560eed6da4ae5680f571f6648886a713b8d60ed2297fbb7c9f8d984d09"
+  },
+  "originalCases": 32,
+  "expandedCases": 68,
+  "development": 70,
+  "holdout": 30,
+  "officialCommit": "9fcee9a0793b97c8aa2a5f997af8bf3d5211a91a",
+  "protocol": "Diagnostic suite, not a threshold. Freeze only guards against silent edits to questions/events/gold. Author-created cases, not independent validation.",
+  "note": "expanded 的摘要与上游冻结版逐字节一致；original 的摘要按本仓库口径重算，因为 A01 多了一个 knownGap 标记（见 tools/recall-cases.json 与 CHANGELOG 1.1.8）。题目、事件、判据一个字都没动。"
+}

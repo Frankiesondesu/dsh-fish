@@ -205,7 +205,7 @@ export async function runCloudBackup(root = rootDir(), opts = {}) {
   const results = []
   for (const t of targets) {
     const r = await pushTo(root, t, newest.name, config, { log })
-    results.push({ id: t.id, kind: t.kind, name: t.name, ...r })
+    results.push({ id: t.id, kind: t.kind, name: t.name, ...r, targetName: t.name, backupName: newest.name })
   }
 
   // 兜底那份要不要一起上云（默认关，理由见文件头）。
@@ -240,7 +240,7 @@ async function noteFailures(root, results, now) {
     else {
       const prev = q.items[r.id] ?? { tries: 0 }
       const tries = Number(prev.tries || 0) + 1
-      q.items[r.id] = { tries, why: r.why ?? '', at: now.toISOString(), nextAt: new Date(now.getTime() + backoffFor(tries)).toISOString(), name: r.name ?? '' }
+      q.items[r.id] = { tries, why: r.why ?? '', at: now.toISOString(), nextAt: new Date(now.getTime() + backoffFor(tries)).toISOString(), name: r.backupName, backupName: r.backupName }
     }
   }
   writeQueue(root, q)
@@ -268,14 +268,17 @@ export async function drainQueue(root = rootDir(), opts = {}) {
     if (Date.parse(String(item.nextAt ?? '')) > now.getTime()) continue
     const t = byId.get(id)
     if (!t || t.enabled === false || targetProblem(t)) { delete q.items[id]; continue }
-    const name = item.name || (await newestLocal(root))?.name
+    // 老队列曾把目标显示名当文件名；只为这种坏记录退回最近一份，
+    // 合法但已被清理的历史档仍照实报缺失。
+    const legacyName = isOurs(item.name) ? String(item.name).replace(/\.enc$/, '') : ''
+    const name = item.backupName || legacyName || (await newestLocal(root))?.name
     if (!name) { delete q.items[id]; continue }
     tried++
     const r = await pushTo(root, t, name, config, { log })
     if (r.ok) { delete q.items[id]; ok++ }
     else {
       const tries = Number(item.tries || 0) + 1
-      q.items[id] = { tries, why: r.why ?? '', at: now.toISOString(), nextAt: new Date(now.getTime() + backoffFor(tries)).toISOString(), name }
+      q.items[id] = { tries, why: r.why ?? '', at: now.toISOString(), nextAt: new Date(now.getTime() + backoffFor(tries)).toISOString(), name, backupName: name }
     }
   }
   writeQueue(root, q)

@@ -22,7 +22,7 @@ import { dshSessionsDir, fishRoot } from '../shared/root.mjs'
 import { intercomStatus, talk } from './intercom.mjs'
 import { readUsage } from './usage.mjs'
 import { observeData, settleAsk, decideOffer, markInboxRead, clearBiliRisk, backupBundle, restoreBundle, wakeHer, reportFor } from './observe.mjs'
-import { qqSaidOf, mergeSaid } from './said.mjs'
+import { qqSaidOf, mergeSaid, userSaidOfLedger } from './said.mjs'
 import { ensurePass, isLocal, authed, loginPage, samePass, readBody, passFile, COOKIE } from './auth.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -286,7 +286,15 @@ async function buildData() {
     // （它只活在 Node 侧的 said.mjs），以前页面直接调它 → 一点「她说的话」就
     // ReferenceError 白屏。合并只留一份实现，页面只渲染。
     said: mergeSaid(spoke, qq),
-    userSaid: userSaidOf(recs),
+    // 2026-12-02（用户定案）：「你说的话」以账本里的 QQ 聊天记录为准。
+    // 会话日志的 user/message 实测 105/106 是宿主拼给她的 prompt（「## 这次 /
+    // 他跟你说话了 / 先把话回给他」），不是他打的那句——拿它当聊天记录是错的。
+    // 账本 talk: 行每轮记一条「他说「原话」／我答「窗口正文」」，剥掉 QQ 来源标记
+    // 就是原文（1178 条，1153 条能解析）。窗口那条路只在账本还没长出来时兜底。
+    userSaid: (() => {
+      const fromQQ = userSaidOfLedger(events)
+      return fromQQ.length ? fromQQ : userSaidOf(recs)
+    })(),
   }
 }
 
@@ -347,7 +355,7 @@ async function buildStatus() {
   const ts = ms => ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : ''
   return {
     at: Date.now(),
-    plugin: { version: pkg.version || '?', processVersion: inst.version || '', upstream: 'v1.1.2（94 提交，11-28 合入）' },
+    plugin: { version: pkg.version || '?', processVersion: inst.version || '', upstream: 'v1.1.6（26 提交，12-01 合入）' },
     dsh: { bootAt: ts(bootAt), running: !!bootAt },
     restartNeeded,
     restartWhy: restartNeeded
@@ -641,8 +649,8 @@ function render(){
             stat('固化', (m.solid||[]).length, '条', '反复想起的', 'solid')+
             stat('张力', (m.tensions||[]).length, '条', '', 'tension')+
             stat('会话轮数', D.home.turns??0, '轮')+
-            stat('近25条均长', HM ? HM.avg : '—', '字', HM ? ('样本 '+HM.n+' 条') : '她还没说过话')+
-            stat('问句率', HM ? HM.qRate : '—', '%', '她的话里有几个问号')+
+            stat('近25条均长', HM ? HM.avg : '—', '字', HM ? ('QQ 最近 '+HM.n+' 条'+(HM.from==='窗口'?'（窗口兜底）':'')) : '她还没说过话')+
+            stat('问句率', HM ? HM.qRate : '—', '%', HM ? ('QQ '+HM.qn+' 条里 '+HM.qHits+' 句带问号'+(HM.from==='窗口'?'（窗口兜底）':'')) : '她的话里有几个问号')+
           '</div></div>'+
         sec('三种需要')+
         '<div class="card needs">'+need('自主',needs.autonomy,'a')+need('胜任',needs.competence,'b')+need('关联',needs.relatedness,'c')+'</div>'+
@@ -702,9 +710,7 @@ function render(){
 
   if(tab==='events'){ renderEvents(el); return }
 
-  document.getElementById('sub').textContent = pulledAt
-    ? '更新于 '+new Date(pulledAt).toLocaleTimeString('zh-CN',{hour12:false})
-    : '读取中';
+  document.getElementById('sub').textContent = stampText();
 }
 
 const bkGo = async (tier, btn) => {
@@ -1218,12 +1224,32 @@ function toast(text){
 // 11-05 那次诊断（25 条回复 0 问号、平均 137 字、三段式报告腔）常驻化。
 // 只从她在这个会话里说过的原话算，不做打分、不改她的东西。
 function humanMetrics(){
-  const a = (D.spoken||[]).slice(-25).map(x=>String(x.text||'').trim()).filter(Boolean);
-  if(!a.length) return null;
-  const chars = a.map(s=>s.replace(/\s/g,'').length);
-  const avg = chars.reduce((x,y)=>x+y,0)/chars.length;
-  const q = a.filter(s=>/[?？]/.test(s)).length;
-  return { n:a.length, avg:avg.toFixed(1), qRate:Math.round(q/a.length*100) };
+  // 2026-12-02（用户定案）：**以 QQ 聊天记录为准**——她平时主要在 QQ 上说话，
+  // 窗口正文里大量的「说完了。」只是回合收尾，不是对他说的话，算进均长/问句率
+  // 会把这两个指标整体拉歪（实测窗口 151 条里只有 1 个问号）。
+  // 所以只取 her_say（D.qqSaid）；只有她从没发过 QQ 话时才退回窗口正文。
+  // 窗口仍留 25 条/QQ 留 100 条：前者是卡片名，后者太短会被几句陈述句压成 0。
+  const desk = (D.spoken||[]).map(x=>({at:Number(x.at)||0, text:String(x.text||''), where:'desk'}));
+  const qq = (D.qqSaid||[]).map(x=>({at:Number(x.at)||0, text:String(x.text||''), where:'qq'}));
+  const source = qq.length ? qq : desk;
+  const all = source.filter(x=>x.text.trim()).sort((a,b)=>a.at-b.at);
+  if(!all.length) return null;
+  const tail = (n) => all.slice(-n);
+  const avgOf = (arr) => {
+    const chars = arr.map(x=>x.text.trim().replace(/\s/g,'').length);
+    return chars.reduce((a,b)=>a+b,0)/chars.length;
+  };
+  const w25 = tail(25);
+  const w100 = tail(100);
+  const q = w100.filter(x=>/[?？]/.test(x.text)).length;
+  return {
+    n: w25.length,
+    avg: avgOf(w25).toFixed(1),
+    from: qq.length ? 'QQ' : '窗口',
+    qRate: Math.round(q/w100.length*100),
+    qn: w100.length,
+    qHits: q,
+  };
 }
 
 // 只读聚合：插件版本 / 进程跑的是不是新代码 / 各本地服务探活 / 账本。
@@ -1597,17 +1623,27 @@ document.addEventListener('keydown', ev => { if(ev.key==='Escape'){ closeDetail(
 // 用户对着它看「自主为什么是 0」，其实账本早变了。
 // 15 秒问一次；**数据没变就不重画**（否则滚动条每 15 秒跳回顶部）；
 // 标签页在后台时不拉，省掉没人看的 200ms 服务端开销。
-let lastKey = '', pulledAt = 0
+let lastKey = '', pulledAt = 0, changedAt = 0
 function stampOf(d){
   return [d.eventsCount, d.actions?.length, d.home?.turns,
     d.model?.beliefCount, d.model?.narrative?.at, d.model?.stage].join('|')
 }
+// 2026-12-01：原来只有一个「更新于」，而它只在**重画**时刷新（指纹没变就不重画），
+// 于是看上去像卡住了——数据其实每 15 秒都在拉。拆成两个时间：
+//   刷新于 = 最近一次成功拉到 /api/data；数据变动 = 指纹变了、页面重画的那一次。
+function stampText(){
+  const t = ms => new Date(ms).toLocaleTimeString('zh-CN',{hour12:false});
+  if(!pulledAt) return '读取中';
+  return '刷新于 '+t(pulledAt)+(changedAt?' · 数据变动 '+t(changedAt):'');
+}
+function stampOnly(){ const e=document.getElementById('sub'); if(e) e.textContent = stampText(); }
 function pull(force){
   return fetch('/api/data', { cache: 'no-store' }).then(r=>r.json()).then(d=>{
     const key = stampOf(d)
     pulledAt = Date.now()
-    if(!force && key === lastKey) return
+    if(!force && key === lastKey){ stampOnly(); return }
     lastKey = key
+    changedAt = pulledAt
     D = d
     if(force){ render(); return }
     const y = window.scrollY

@@ -31,6 +31,7 @@ import {
   SPEAK_BRIEF,
   DIARY_BRIEF,
   SLEEP_BRIEF,
+  SOUL_BRIEF,
 } from '../lib/persona.js'
 import { LOOK_BRIEF } from '../lib/browse.js'
 import { PRONOUN_ASK_BRIEF } from '../lib/pronounask.js'
@@ -88,11 +89,10 @@ test('说明书的字数：长不等于有用', () => {
   const briefs = [TOOL_BRIEF, RECALL_BRIEF, LETTER_BRIEF, NOTE_BRIEF, ASK_BRIEF,
     DREAM_BRIEF, SCHEDULE_BRIEF, SPEAK_BRIEF, DIARY_BRIEF, SLEEP_BRIEF]
   const total = briefs.reduce((n, s) => n + s.length, 0)
-  // fork：上限随真话的累计一路挪（2400→2450→2600），不为凑上游的数删真话（fork 一贯口径）。
-  // 1.1.2 合并后：上游 1.0.9 S0.6 的三种形状 + her_people 段进来、重复的两句摘走，
-  // fork 侧 bili_zoom/her_stance 等处境句保留——实际合计见测试输出，余量不够就再挪上限，
-  // 不删 fork 那几段真话。
-  assert.ok(total <= 2600, `全部说明书合计 ${total} 字，超过 2600 就该想想是不是又在写产品手册`)
+  // fork：上限随真话的累计一路挪（2400→2450→2600→2650→2660），不为凑上游的数删真话（fork 一贯口径）。
+  // 1.1.3 合并后：her_person 的说明进 toolguide（名册四动作 + about 挂判断），合计 2604；
+  // 1.1.9 并入后：toolBrief 多了 her_soul 那句真话，合计 2652——挪到 2660，不删真话。
+  assert.ok(total <= 2660, `全部说明书合计 ${total} 字，超过 2660 就该想想是不是又在写产品手册`)
   assert.ok(NOTE_BRIEF.length <= 240, `her_note 的说明书 ${NOTE_BRIEF.length} 字，太长了`)
 })
 
@@ -140,7 +140,11 @@ const MAP = [
   ['her_stance', TOOL_BRIEF, /没底时/],
   // 1.1.0（S3-c）：身份段只摆三个人、每人一行，想细看得有地方翻。
   ['her_people', TOOL_BRIEF, /想细看谁/],
+  // 1.1.4（issue #183）：人得先被记下来，判断才挂得到具体的人身上。
+  ['her_person', TOOL_BRIEF, /把一个人从「大家」里分出来/],
   ['her_recall', RECALL_BRIEF, /我记得有一次/],
+  // 1.1.9（用户 m02670 / m02712）：长间隔接不上时，按需看一眼这一阵。
+  ['her_soul', SOUL_BRIEF, /接不上|没接上/],
   ['her_leave', LETTER_BRIEF, /什么时候想起它/],
   ['her_note', NOTE_BRIEF, /老在同一个地方绕/],
   ['her_appoint', APPOINT_BRIEF, /什么时候想起它/],
@@ -232,6 +236,7 @@ test('身份文档：家里能用的一个不少，场景工具一个不提', ()
     proactive: true,
     schedule: true,
     restricted: false,
+    soul: true,
   })
   for (const [tool] of MAP) {
     assert.ok(doc.includes(tool), `身份文档里少了 ${tool}：她手里有、文档却不说，伸手就会以为工具坏了`)

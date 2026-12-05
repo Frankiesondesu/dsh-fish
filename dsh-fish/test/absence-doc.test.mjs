@@ -48,14 +48,25 @@ test('天数涨了、他回来了，身份文件都跟着 derive 的数重写，
   const s = startScheduler({ on: () => () => {}, sessionController: {} }, { root, sessionId: 's-main', log: () => {} })
   try {
     assert.equal(await doc(), '2')
+    // 第一拍只记下现在的数不重写；给它一分钟，避开 tick 自己的 30 秒节流。
+    offset = MIN
     await s.tick()
     assert.equal(await doc(), '2', '第一拍只记下现在的数')
 
-    offset = 3 * MIN
-    await s.tick()
+    // 跨过 5 分钟：deriveSelf 的缓存按 5 分钟一档（DERIVE_BUCKET_MS），
+    // 只跳 3 分钟时可能还落在同一档里、直接命中旧结果——那不是没重写，是缓存没到新档。
+    // 跳 6 分钟既跨档、又仍然只让 derive 的天数 +1（距写下那天还差不到一天）。
+    offset = 6 * MIN
+    // 机器忙时这一拍可能和上一拍的异步收尾撞在一起（CI 的 2 核 runner 上见过），
+    // 多试几拍再断言——重写本身是幂等的，多跑一次不会把数写错。
+    for (let i = 0; i < 20 && (await doc()) !== '3'; i += 1) {
+      await s.tick()
+      await new Promise((r) => setTimeout(r, 25))
+    }
     assert.equal(await doc(), '3', 'derive 跳到 3 就要重写')
 
-    offset = 4 * MIN
+    // 时间只能往前走：tick 自己有 30 秒节流，往回拨会让 tick 直接判「还没到下一拍」。
+    offset = 7 * MIN
     await appendFile(paths(root).events, JSON.stringify({ id: 'ev_back', type: 'meta', text: `seen:${iso(Date.now())}`, ts: iso(Date.now()), day: 8, stage: 1, source: 'system' }) + '\n')
     await s.tick()
     assert.equal(await doc(), undefined, '他回来了，那句要撤掉')

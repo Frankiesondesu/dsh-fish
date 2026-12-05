@@ -39,16 +39,16 @@ test('封面：lazyCover 从 view() 的 data 里取 pic', async () => {
 test('观看历史：条目全部摊平后再分页，没有「只给前 8 条」', async () => {
   const src = await readFile(CLIENT, 'utf8')
   // 2026-10-28（用户 m00416）：从「按天分组、一天只给前 8 条」改成
-  // 「所有天的条目摊平 → 按条翻页，一页 12 条」。所以不许再有 slice(0, 8)，
-  // 并且必须把每组的 items 全部摊进来（不是取第一条、也不是截前几条）。
+  // 「所有天的条目摊平 → 按条翻页」；2026-12-01 改成两列大图卡片后，一页最多 8 条（四行）。
+  // 所以不许再有 slice(0, 8)，并且必须把每组的 items 全部摊进来（不是取第一条、也不是截前几条）。
   assert.ok(!src.includes('g.items.slice(0, 8)'), '旧的 slice(0, 8) 已经拿掉')
   assert.ok(src.includes('const histFlat = (hist?.groups || []).flatMap('), '要先按天摊平全部条目')
   assert.ok(src.includes('(g.items || []).map((it) => ({ ...it, date: g.date }))'), '一天里的每条都要进摊平结果')
   assert.ok(src.includes('const histPageSize = histTotal === 0 ? HIST_PAGE_MAX'), '每页条数按实际量算，不是死数')
   assert.ok(src.includes('histPerDay > 20 ? 6'), '刷得越密每页越短')
   // 翻页条要真的能点：两个方向各一个按钮，并且到头会禁用
-  assert.ok(src.includes("onClick: () => setHistPage(histAt - 1) }, '较新')"), '要有「较新」按钮')
-  assert.ok(src.includes("onClick: () => setHistPage(histAt + 1) }, '更早')"), '要有「更早」按钮')
+  assert.ok(src.includes("onClick: () => histGo(histAt - 1) }, '较新')"), '要有「较新」按钮')
+  assert.ok(src.includes("onClick: () => histGo(histAt + 1) }, '更早')"), '要有「更早」按钮')
   assert.ok(src.includes('`第 ${histAt + 1} / ${histPages} 页 · 一页 ${histPageSize} 条`'), '要显示第几页 / 共几页，以及这一页几条')
   assert.ok(!/const histAt = histPage\\b/.test(src), '页码要收敛在有效范围内（Math.min）')
 })
@@ -84,7 +84,7 @@ test('关于卡：检查更新按钮只在点击时查，不自动轮询', async
   const src = await readFile(CLIENT, 'utf8')
   assert.ok(src.includes("jget('/update?ms=8000')"), '检查更新走 /update 路由')
   // 关键：不能放进 load() 的 Promise.all（那样一打开设置就天天往 GitHub 发请求）
-  const loadBody = src.match(/const load = useCallback\(async \(\) => \{([\s\S]*?)\n {6}\}, \[\]\)/)
+  const loadBody = src.match(/const load = useCallback\(async \([^)]*\) => \{([\s\S]*?)\n {6}\}, \[\]\)/)
   assert.ok(loadBody, '要能定位到 load()')
   assert.ok(!loadBody[1].includes('/update'), 'load() 里不该自动查更新')
   // 也不能有定时器
@@ -131,10 +131,12 @@ test('反馈页：开发者 QQ + 群二维码都自带，不引外链（2026-10-
   // 二维码必须走插件自己的 /media 路由。群图挂在第三方图床上，图挂了这页就没用了。
   assert.ok(src.includes("src: `${API}/media/feedback-qr.jpg`"), '二维码要走 /media 路由')
   assert.ok(src.includes('1264518494'), '开发者 QQ 号要在页面上')
-  // 2026-11-17：换到 3 群。这个群没开「搜群号进群」，页面上就不能再写群号
-  // （写了等于让人去搜一个搜不到的东西），只能提示扫码。
+  // 2026-12-01：换回 1 群（615628177）。这个群开着「搜群号进群」，
+  // 所以页面要同时给两种进法：扫码，或者复制群号去搜。
   assert.ok(!src.includes('781084960'), '页面上不许再写旧的 2 群群号')
-  assert.ok(src.includes('只能扫码进群'), '要说明这个群只能扫码')
+  assert.ok(src.includes('615628177'), '1 群的群号要在页面上')
+  assert.ok(src.includes('扫码进群'), '要说明可以扫码进群')
+  assert.ok(src.includes('复制这个号'), '要说明也可以复制群号去搜')
   assert.ok(!/feedback-qr[^`'"]*https?:\/\//.test(src), '二维码不许改成外链')
   // 页签必须真的挂进渲染树，否则源码里有、界面上点不到。
   assert.ok(/showTab\('feedback'\) \? feedbackPage : null/.test(src), '反馈页要挂进渲染树')
@@ -170,15 +172,16 @@ test('工具分组：四组 chips 都挂进 toolsCard，且排在白名单输入
   }
 })
 
-test('工具分组：页面一打开就拉 /tools（以前只在点保存时才拉，清单永远是空的）', async () => {
+test('工具分组：进入插件或成长页就拉 /tools（不必先点保存）', async () => {
   const src = await readFile(CLIENT, 'utf8')
-  const loadAt = src.indexOf('const load = useCallback(')
+  const loadAt = src.indexOf('const loadTab = useCallback(')
   assert.ok(loadAt > 0)
-  const loadBody = src.slice(loadAt, loadAt + 6000)
-  assert.ok(loadBody.includes("jget('/tools')"), 'load() 里要拉一次工具名单')
+  const loadBody = src.slice(loadAt, src.indexOf('const load = useCallback(', loadAt))
+  assert.ok(loadBody.includes("id === 'env' || id === 'grow'"), '插件卡和成长页的梦提示都需要名单')
+  assert.ok(loadBody.includes("jget('/tools')"), 'loadTab() 里要拉一次工具名单')
   // 四个字段都要灌进 state，缺一个界面上就有一组永远是空的
   for (const setter of ['setToolsKnown', 'setToolsOwnLayer', 'setToolsHerTools', 'setToolsBlocked']) {
-    assert.ok(loadBody.includes(`${setter}(`), `load() 要灌 ${setter}`)
+    assert.ok(loadBody.includes(`${setter}(`), `loadTab() 要灌 ${setter}`)
   }
 })
 

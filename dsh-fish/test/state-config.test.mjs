@@ -19,8 +19,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { writeConfig } from '../lib/store.js'
+import { writeConfig, writeAtomic } from '../lib/store.js'
 import { registerObserve } from '../lib/observe.js'
+import { buildStateRoutes } from '../lib/observe-state.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLIENT_DIR = join(HERE, '..', 'lib', 'client')
@@ -60,6 +61,61 @@ async function stateOf(root) {
   return JSON.parse(body)
 }
 
+async function eventPage(root, query = '') {
+  const handler = buildStateRoutes({ root, deps: {} }).find(([route]) => route === '/events')[1]
+  let status
+  let body
+  await handler({ method: 'GET', url: `/dsh-fish/events${query}` }, {
+    writeHead: (code) => { status = code },
+    end: (text) => { body = text },
+  })
+  assert.equal(status, 200)
+  return JSON.parse(body)
+}
+
+test('事件接口：无效或小数 limit 不绕过条数上限，始终按最新在前返回', async () => {
+  await withRoot(async (root) => {
+    const events = Array.from({ length: 650 }, (_, i) => ({ id: `e${i}`, type: 'utterance', text: `记录${i}` }))
+    await writeAtomic(join(root, 'events.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+    for (const [query, count] of [
+      ['', 80], ['?limit=-1', 80], ['?limit=-Infinity', 80], ['?limit=0', 80],
+      ['?limit=NaN', 80], ['?limit=Infinity', 80], ['?limit=0.5', 80],
+      ['?limit=2.9', 2], ['?limit=999999', 500], ['?limit=2', 2],
+    ]) {
+      const result = await eventPage(root, query)
+      assert.equal(result.total, 650)
+      assert.equal(result.rows.length, count, query)
+      assert.deepEqual(result.rows.map((e) => e.id), events.slice(-count).reverse().map((e) => e.id), query)
+    }
+  })
+})
+
+test('事件接口：先按类型与噪音筛选再限量，统计保持完整事件流口径', async () => {
+  await withRoot(async (root) => {
+    const events = [
+      { id: 'e1', type: 'utterance', text: '一句话' },
+      { id: 'e2', type: 'meta', text: 'quiet:2026-12-04' },
+      { id: 'e3', type: 'revise', text: '改过口' },
+      { id: 'e4', type: 'meta', text: 'sleep:2026-12-04' },
+      { id: 'e5', type: 'voice', text: '听来的话' },
+      { id: 'e6', type: 'meta', text: '家换了：A → B' },
+    ]
+    await writeAtomic(join(root, 'events.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+    for (const [query, ids] of [
+      ['?limit=3', ['e5', 'e4', 'e3']],
+      ['?limit=2&noise=1', ['e6', 'e5']],
+      ['?limit=2&type=meta', ['e4']],
+      ['?limit=2&type=meta&noise=1', ['e6', 'e4']],
+      ['?type=missing', []],
+    ]) {
+      const { rows, ...counts } = await eventPage(root, query)
+      assert.deepEqual(rows.map((e) => e.id), ids, query)
+      assert.deepEqual(counts, { total: 3, all: 6, meta: 3, noise: 2 })
+    }
+    assert.equal(await readFile(join(root, 'events.jsonl'), 'utf8'), events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  })
+})
+
 test('设置页的 config：盘上存成什么，/state 就说什么', async () => {
   await withRoot(async (root) => {
     await writeConfig({
@@ -82,6 +138,19 @@ test('设置页的 config：盘上存成什么，/state 就说什么', async () 
     assert.equal(c.cue?.enabled, false)
     assert.equal(c.memory?.selfWake, false)
     assert.equal(c.memory?.echo, false)
+  })
+})
+
+test('状态计数：未提交对话属于 utterance，系统 meta 与纯记账分别统计', async () => {
+  await withRoot(async (root) => {
+    const events = [
+      { type: 'utterance', flags: ['uncommitted'] }, { type: 'utterance' },
+      { type: 'revise' }, { type: 'refusal' }, { type: 'reunion' },
+      { type: 'meta', text: 'sleep:2026-12-04' }, { type: 'meta', text: 'quiet:2026-12-04' },
+    ].map((e, i) => ({ id: `e${i}`, text: '记录', ts: '2026-12-04T00:00:00Z', ...e }))
+    await writeAtomic(join(root, 'events.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+    const st = await stateOf(root)
+    assert.deepEqual(st.counts, { utterance: 2, chat: 1, revise: 1, refusal: 1, reunion: 1, total: 5, all: 7, meta: 2, noise: 1 })
   })
 })
 

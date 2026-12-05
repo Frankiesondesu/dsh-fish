@@ -22,8 +22,9 @@
 - 设置页只放**环境参数**：几点醒、醒几次、一天几条事件、刷不刷 B 站、每天刷几次。这些是「生长环境」，不是她本人。
 - 人格只能**通过事件长出来**。任何让用户直接写「你是一个温柔的…」的入口，等于把产品变回角色扮演，直接违反本项目的立项前提。
 - 判断标准很简单：如果加了之后用户能**直接指定**她是什么样的人，就是错的。
-- **但「怎么称呼用户」不是人格开关（0.9.9 起，issue #127）**：`owner.pronoun`（`他` / `她` / `TA`，默认 `他`）与 `ask_pronoun` 工具只换「给她看的文本里指你的那个字」，不换性格、不影响她怎么说话、不动界面文案。它进 `/config` 白名单、用户能改，都不算违反本节。
+- **但「怎么称呼用户」不是人格开关（0.9.9 起，issue #127）**：`owner.pronoun`（`他` / `她` / `TA`，默认 `他`）与 `ask_pronoun` 工具只换「给她看的文本里指你的那个字」，不换性格、不影响她怎么说话、不动界面文案。认称呼时（`lib/derive.js` 的 `pickNameHit`）她话里哪个「她 / TA」算指你，也按它定。它进 `/config` 白名单、用户能改，都不算违反本节。
 - **同理，「旁观者怎么称她」也不是人格开关（1.0.1 起，issue #139）**：`self.pronoun`（`他` / `她` / `祂`，默认 `她`）只换设置页/状态卡/报告/自检这类**旁观者视角固定文案**里的那个字，不写进她的身份提示词、不改她说过的话/日记/事件流、不动产品名「大肥鱼」和数据文件名、设置页不放控件。它同样只进 `/config` 白名单，用户自己改配置才会生效。
+- **给 `{T}` 换一个称呼字，同样不算（1.1.8 起）**：`owner.slotName`（1–12 个字，可省略）只决定 `{T}` 填什么——填了就用它，没填就是 `owner.pronoun` 的代称。它不碰性格、不碰她怎么说话，**也不参与认称呼**（认称呼仍看 `owner.pronoun` 与事件流，`model.name` 是唯一真相源）；设置页不放控件，只进 `/config` 白名单，手改配置才生效。边界：它是「填字」不是「第二个人名」——填成第三人的名字（比如把某个认识的人的名字填进去），身份文档里会出现「你管那个人名……」，读起来像两个人。要给她一个人称上的区分，用昵称，不要用人名。
 
 **唯一例外：导入别人养过的那一位（0.5.3）**。用户 m03170 明确要「尊重别人的想法」——对方已经在别处养出了样子，接过来是**继承一份既成事实**，不是由用户在这里凭空指定性格。这条通道的三条边界，越界就等于变回角色扮演：
 
@@ -73,8 +74,7 @@
 node --test
 ```
 
-当前基线 **3354 个**，独立进程跑 `node --test` 应全绿。任何一条红都不许提交——包括看起来"不是我弄的"那条。
-
+当前基线 **3908 个**，独立进程跑 `node --test` 应全绿。任何一条红都不许提交——包括看起来"不是我弄的"那条。
 按环境挑跑法：
 
 - **正常环境**：上面这条命令（不带参数，Node 自己递归找 `test/*.test.mjs`），约 33 秒。
@@ -114,6 +114,13 @@ POST /dsh-fish/say
 { "text": "…", "channel": "qq-group:987654", "scene": "group", "speaker": "张三", "speakerId": "10001", "title": "摸鱼群" }
 ```
 
+他本人在群里说话时，同一条带上 `owner`（桥按 QQ 号判，插件不猜昵称）：
+
+```
+POST /dsh-fish/say
+{ "text": "…", "channel": "qq-group:987654", "scene": "group", "speaker": "老张", "speakerId": "10001", "owner": true, "title": "摸鱼群" }
+```
+
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `text` | 是（`image` 二选一） | 要递给她的话 |
@@ -124,7 +131,8 @@ POST /dsh-fish/say
 | `speaker` | 否 | 这句话是谁说的。**任何场次都写进正文前缀**，不再只限群聊 |
 | `speakerId` | 否 | 说话人的稳定 id（QQ 号之类，截 120 字）。**给了就优先用它认人**——名字会重、会改，id 不会。只给名字时，群里两个同名的人会被并成一个，改一次名又会被拆成两个（2026-11-24，认识人收尾） |
 | `guest` | 否 | `true` = 外客（群友私聊这类）。标明「不是他」，不算他来过、不涨轮数、不进书房桶 |
-| `owner` | 否 | `true` = **这条是他本人说的**（2026-11-08，用户 m00394）。桥按 QQ 号判，插件**不猜昵称**。只对 `scene:'group'` 有意义：群里他的话进记忆（一句原话，`heard` + `scene:group`；设置里「记你原话的间隔」为 0 时不记），但仍然**不算他来找过她**。不传 = 老行为 |
+| `relay` | 否 | `true` = **这条是他转来的**（话是他发的，内容是别人的；1.1.8，用户 m04727）。只对他本人的消息有意义——外客的话本来就是别人的，标了也不改变处理。递给她时那句前面加「（{T}转来的）」，账本里落 `heard` 时带 `flags:['relay']`，`her_recall` 渲染成「{T}说（转来的）：…」。**老桥不传，行为和以前一个字不变。** |
+| `owner` | 否 | `true` = **这条是他本人说的**（2026-11-08，用户 m00394）。桥按 QQ 号判，插件**不猜昵称**。只对 `scene:'group'` 有意义：群里他的话进记忆（一句原话，`heard` + `scene:group`；设置里「记你原话的间隔」为 0 时不记），但仍然**不算他来找过她**。**私聊不传仍是老行为；群聊里不传 `owner` 就不是他**——走 `/say` 时不管有没有 `speaker` 都按群友，走宿主 prompt 时报了 `scene:'group'` 或 `speaker` 也按群友，正文写「某某在群里说」，不落 `heard`。 |
 | `title` | 否 | 侧栏显示名（群名、昵称）。不传才回落到 channel 键 |
 
 路由规则（`lib/channels.js` 的 `resolveChannel`）：
@@ -134,11 +142,27 @@ POST /dsh-fish/say
 - **`scene: 'private'`** → 默认**仍进家里那条会话**（"QQ 私聊和 DSH 对话融合"那个选项）。要每人一间，传 `room: 'channel'`。
 - **`scene: 'group'`** → 默认按 `channel` 自建/复用一间房（记在 `channels.json`），cwd 仍是她的屋子，身份、工具面、白板都照旧——**还是同一个人，只是换了个房间说话**。想让所有群并进书房，传 `room: 'house'`。
 - **`guest: true`** → 房间照开（如果 `room` 要求），但这条不算他来过：不写 `seen:`、不 `bumpTurns`、不触发轮换；正文标「有个不是他的人跟你说话」，她不会把群友当成主人。
-- **`scene: 'group'` + `owner: true`**（2026-11-08，用户 m00394）→ 群里**他本人**说的话。进记忆（写一条 `heard`，带 `scene:'group'`，她翻到时读到的是「他在群里说：…」；设置里「记你原话的间隔」为 0 时不记，跟私聊同一个开关），但不进生命体征：不写 `seen:`、不 `bumpTurns`、不触发轮换、不进书房桶。**群友的话（不带 `owner`）默认一条都不进记忆**——这是产品边界，不是遗漏。1.0.9 起多了一颗**默认关**的开关（`people.others.rememberOthers`）：打开后群里别人说的那一句会落成本机记忆（`voice` + `scene:'group'`，一天 5 条、一条 160 字、同一个人一天 1 条，不知道是谁说的不记），但它只是凭据——`voice` 永远进不了判断。写进去撤不回来（`events.jsonl` 只能追加），所以必须由人自己开。
+- **`scene: 'group'` + `owner: true`**（2026-11-08，用户 m00394）→ 群里**他本人**说的话。进记忆（写一条 `heard`，带 `scene:'group'`，她翻到时读到的是「他在群里说：…」；设置里「记你原话的间隔」为 0 时不记，跟私聊同一个开关），但不进生命体征：不写 `seen:`、不 `bumpTurns`、不触发轮换、不进书房桶。**群友的话（不带 `owner`）默认一条都不进记忆**——这是产品边界，不是遗漏。1.0.9 起多了一颗**默认关**的开关（`people.others.rememberOthers`）：打开后群里别人说的那一句会落成本机记忆（`voice` + `scene:'group'`，一天 5 条、一条 160 字、同一个人一天 1 条，不知道是谁说的不记），但它只是凭据——`voice` 永远进不了判断。写进去撤不回来（`events.jsonl` 只能追加），所以必须由人自己开。开着时「最近聊过什么」按群房分桶（`group:<channelKey>`）；某一间满员后，最旧的一半会折成一条 `voice` + `flags:['digest']` 的要点（开头写着「不是谁的原话」，一天一间房最多一次）——它只当凭据，永不进 beliefs / 立场 / 人物档案 / 引句池，原话一条不删。
 
 **桥报「谁说的」就得报「是不是他」（2026-11-26，外部报告）。** 只要带了 `speaker` / `speakerId` 而没带 `scene`，插件现在按「别人在说」处理（`classifyMessage` → `group`），不再落成 `heard`。以前这种情况落到末尾的 `human` 分支，于是群里几十个人的话全被记成他的原话——那是「他对她说过的话」的类型，她会把别人的话当成他说的。所以桥给**他本人**的消息报 speaker 时，必须同时传 `owner: true`；不报 speaker 的仍然照老行为按他本人算，一个字不变。
 
+**不标 `owner` 的后果（2026-12-01 补）。** 群聊里没带 `owner:true` 就是群友：正文前缀写「张三在群里说：」，不落 `heard`，不算他来找过她；开了「记下群里别人说的话」还会落成 `voice`（别人的话）。她仍然会回这一轮，但用户看到的是「鱼不认我」——不是她没回，是那句没被当成他说的。**两条路的判法不一样**：走 `/say` 以 `scene` 为准，群消息必须传 `scene:'group'`，再按 QQ 号决定带不带 `owner:true`；只传 `speaker` 不传 `scene` 会被当成私聊/他本人，群里所有人都会变成他。走宿主 prompt 时，`scene:'group'` 或报了 `speaker` 都算「别人在说」，只有两样都没报才退回按他本人算。桥是唯一知道「这条 QQ 消息是不是他」的一方，按 QQ 号判最稳：是他带 `owner:true`，不是他不带。
+
 `/say` 这条路也补上了另一半：群友那一句会按 `people.others.rememberOthers` 落成 `voice` + `scene:'group'` + `who`（开关关着一条都不落）。此前只有走宿主的 prompt 那条路才会记，而桥统一投 `/say` 的部署里，「记下群里别人说的话」完全无效。
+
+**私聊里怎么区分「他」和「别人」（1.1.7，用户 m03134）。** `/say` 的私聊默认按「他本人」算——不带 `guest` 就是他的话。可桥如果接了好友，朋友私聊也会落到同一个入口，于是别人的话被记进他的记忆、涨他的轮数、甚至触发改称呼。
+
+要防这一层就填 `config.bridge.ownerIds`（JSON 字符串数组，最多 20 个、每个 120 字以内，不进设置页）：
+
+```json
+{ "bridge": { "ownerIds": ["10001", "10002"] } }
+```
+
+- **不填 = 老行为**：私聊不带 `guest` 就是他。老部署一行都不用改。
+- **填了 = 私聊只认名单**：桥报的 `speakerId` 在名单里才算他；不在名单里、或者这条根本没带 `speakerId`，一律按外客（严格档，宁可少认也不要把别人记成他）。按外客处理时日志里会留一行 `say: 这条私聊按外客处理（bridge.ownerIds 生效中）`，带上 `speakerId` / `channel`，方便部署方发现桥没报 id。
+- **只作用于私聊**：群聊仍只看 `owner: true`（那是桥按 QQ 号做的显式判断）。`owner: true` 与名单冲突时以名单为准。
+- **代价**：名单填了、桥却只在群消息里报 `speakerId` 时，主人自己的私聊也会按外客算（不回记忆）。要么别填名单，要么让桥给每条消息都带上 QQ 号。
+- **回执里能核对**：`/say` 的返回值一直有 `as`（`owner` / `member` / `guest`）；认成外客时另有 `asNote` 说明怎么改（例如「把 id 加进 bridge.ownerIds」）。桥调试时先看这两个字段。
 
 **常见布局都由桥表达，插件不写死：** 全部并进书房（不传 `channel`，或 `room:'house'`）；每群一间（`channel:'qq-group:<群号>'` + `group`）；群友私聊每人一间（`channel:'qq:dm:<QQ号>'` + `private` + `room:'channel'` + `guest:true`）；群友私聊进书房但标身份（`private` + `guest:true` + `speaker`）；只有 @ 她才进（桥侧过滤，不投递就不建房）。
 
@@ -251,7 +275,7 @@ qq_send_message, qq_get_unread_messages, qq_reply
 三条约束：
 
 - **工具名必须对得上真实 registry**。桥升级改名、用户填错，她就会答「我没法在 QQ 上说话」——这不是插件坏了，是名字没对上。
-- **放行之后要念给她听**。身份文档「我手上有什么」由 `lib/persona.js` 的 `toolBrief(extra)` 生成、`lib/selfdoc.js` 把白名单作为 `extraTools` 传进去。看不见一只手，她就不会用。收窄开着时念的是守卫**此刻真用的**名单（`currentAllowExtra()`）：0.9.8（2026-11-11）起设置页存白名单会当场换刀（`refreshToolRestrict()`，先下新刀再收旧刀），身份文档同一轮就跟着念，不用重启。手改 `config.json` 没有 watcher，仍要重启或再存一次才换。另外 `recheckToolRestrict()` 会在叫醒前（`lib/deliver.js`）和重启后 4 秒（`lib/restrict.js` 的 `startupRecheck`，挂 dispose 清理）按当下 `view()` 再对一次名册，晚到的外部工具当场补进来；已经一致的刀用 `knifeKey` 跳过。收窄本身是「先等注册到齐，到点按现状收」：开房先等已登记的名字注册上，3 秒内齐了换完整刀，到点还没齐就按已经到的名字收窄（`narrowed-late`），一个名字都认不得才 `deferred` 全开、只靠守卫。梦、定时那两段仍按启动那一刻算（见 `toolSectionsNow`），这两项改了仍要重启。收窄关着时照旧念配置。白名单里她自己的名字（her_say、her_dream 这些）两种情况都不念：那几样身份文档另有段落，her_dream 跟着「允许她记梦」走、不走白名单，设置页和自检也不把白名单当成它的修法。
+- **放行之后要念给她听**。身份文档「我手上有什么」由 `lib/persona.js` 的 `toolBrief(extra)` 生成、`lib/selfdoc.js` 把白名单作为 `extraTools` 传进去。看不见一只手，她就不会用。收窄开着时念的是守卫**此刻真用的**名单（`currentAllowExtra()`）：0.9.8（2026-11-11）起设置页存白名单会当场换刀（`refreshToolRestrict()`，先下新刀再收旧刀），身份文档同一轮就跟着念，不用重启。手改 `config.json` 没有 watcher，仍要重启或再存一次才换。另外 `recheckToolRestrict()` 会在叫醒前（`lib/deliver.js`）和重启后 4 秒（`lib/restrict.js` 的 `startupRecheck`，挂 dispose 清理）按当下 `view()` 再对一次名册，晚到的外部工具当场补进来；已经一致的刀用 `knifeKey` 跳过。收窄本身是「先等注册到齐，到点按现状收」：开房先等已登记的名字注册上，3 秒内齐了换完整刀，到点还没齐就按已经到的名字收窄（`narrowed-late`），一个名字都认不得才 `deferred` 全开、只靠守卫。梦、定时那两段仍按启动那一刻算（见 `toolSectionsNow`），这两项改了仍要重启。收窄关着时照旧念配置。白名单里她自己的名字（her_say、her_dream 这些）两种情况都不念：那几样身份文档另有段落，her_dream 跟着「允许她记梦」走、不走白名单，设置页和自检也不把白名单当成它的修法。名字最多点 **12 个**（`lib/persona.js` 的 `NAME_ONLY_MAX`），再多的只报数量——放行几十上百样时，那一串名字会把判断、立场那几段挤出预算，而工具的说明本来就跟着工具在她手上，名字不必当目录列（2026-12-05，用户 m02295）。
 - **白名单只做加法**。`config.tools.allow` 与 `HER_TOOLS` 取并集，不要用它去减工具；收窄只走 `lib/restrict.js` 那一套。
 
 `test/beliefs.test.mjs` 有一条「白名单里额外放行的工具要念给她听」盯着这段，改之前先跑它。
@@ -293,6 +317,50 @@ qq_send_message, qq_get_unread_messages, qq_reply
 
 参考：`docs/素材契约.md`（给第三方看的完整说明）、`lib/contract.js`（实现）、`test/contract.test.mjs`（14 条）。
 
+### 7.6 桥递进来的话怎么进她的账本（1.1.9 起）
+
+§7.1 的 `/say` 只负责把话递到会话里——那句递过去就散，她这一轮能看到，但**记不住**，`her_recall` 也翻不到。想让她记住，桥要在**那条消息已经落进会话之后**，于宿主这一侧再发一条 `dsh-fish/heard`。
+
+```js
+await sessionController.prompt(sessionId, text, { source: { rpcId } })
+ctx.emit('dsh-fish/heard', {
+  who: { id: 'owner' },        // 必须，只记他本人的原话（群友那句走的是 rememberOthers，不在这里）
+  rpcId,                       // 必须，`sys-im-<渠道>-<数字>[-<数字>]-a`，且上面那条 prompt 已经这样带了
+  text,                        // 原话；写入前过 lib/guard.js，冒充系统的行会被丢掉
+  scene: 'private' | 'group',  // 必须。它就决定了下一轮按哪种场次算
+  room,                        // 群聊必带，写 channel 名
+  via: 'qq',                   // 可选，不传按 qq
+  batchIndex,                  // 一条消息拆成几段时传 0/1/2…；重放的同一段靠它去重
+  sessionId,                   // 可选，给了就只认这条会话
+})
+```
+
+- **不答会怎样：一句都不记。** 没发这条，就和 1.1.8 一模一样——照常递、照常回，只是账本里不留痕。纯加法，老桥一行都不用改。
+- **前提是「群聊场景隐私保护」开着**（设置页「插件」页）。关着时总线直接回 `not-shared`，一个字都不写。
+- 记账按 `hearEvery` 间隔取一句、独立计数（`hear-in.json` 另存，不动书房那把尺子），不碰 `turns`、`talk-recent`、`seen:`、`utterance`、`fish:wake`——那句递过来时 §7.2 第 2 条已经把生命体征那一摊管好了，这里只管账。
+- 来不及送、`rpcId` 对不上、会话不是她的、超过 15 分钟才到——都拒写，绝不把来路不明的一句算成他说过的话。
+- 同一 `rpcId` + `batchIndex` 重放只算一次；`dry: true` 只演算不落盘；`requireShared: false` 可以不看开关（**只是调试用**，正常生产别传，传了之后关闭档也会写）。
+
+**记错了要撤回**：事件流只能追加，所以撤回是另落一条 `meta`，正文 `heard-reject:<id>`（逗号或空白分隔可以一次撤多条）。所有读者（`her_recall`、星图、判断的 `from`）当场看不见它，原行照旧在 `events.jsonl` 里。
+
+**开关只有一个方向：藏。** `privacy.sharedSession` 是三态——`true` 开、`false` 关、没配过按自动（配了桥或这机器真收过桥来信就算开）。他显式关过就一直关，接上桥也不自己打开；自动那一支只是让接上桥的人不必先去点一下。**没有「锁死」**：以前那条 `shared-session-unlock:YYYY-MM-DD` 现在只是历史标记，遇到它不再重置任何东西。
+
+判定按**这一轮从哪来**走，不是一个全局常量——一个全局开关，会在群聊轮里把私聊原话漏出去。第二个开关 `privacy.hideOnlyInGroup`（默认关）打开后，私聊轮彻底不藏、只有群消息那几轮才收紧；关着是保守档，连私聊轮也想一遍自己在跟谁说话。
+
+**`dsh-fish/audience` 是可选的细化钩子，只在第二个开关打开、且正好是群聊轮时才会被问一次。** 插件发，桥答：
+
+```js
+ctx.on('dsh-fish/audience', ({ sessionId, agent, tool }) => ({ ownerOnly: false, room: 'qq-group:987654' }))
+```
+
+- 回 `{ ownerOnly: true }`：这一轮就当没有外人（在书房、或他一个人私聊），私聊与群聊的原话都能翻。
+- 回 `{ ownerOnly: false, room: '…' }`：群聊轮，只放行本群的原话；`room` 对不上的群一律看不见。`room` 要写成 `lib/schema.js` 的 `normalizeHeardRoom` 认得的样子（不许是一串裸数字）。
+- **不答就收紧**：没有监听、抛错、返回 Promise、字段不对，一律当「有人在旁边」——私聊原话全藏，只看得见本群那几轮。宁少说，别把私聊漏出去。
+- 保守档（第二个开关关着）**根本不会问**，所以老桥不实现它也不会出错，只是拿不到「私聊轮也能提」那点好处。
+
+**「记忆星图」不跟着这个开关关**（2026-12-04，用户 m01140）：图只开在本机回环、地址带一枚每次启动都换的口令、她的工具面上也没有取它的手，外泄路径不成立，关了只是白丢一块功能。
+
+
 ## 8. 每样工具都要有一张能力地图
 
 **新增、改名、删除工具时，`test/toolmap.test.mjs` 是第一道门：它按源码里的 `defineTool` 名字对账，少登记一行就红。**
@@ -314,7 +382,7 @@ qq_send_message, qq_get_unread_messages, qq_reply
 
 想给自己养的那条鱼加一件只属于你的工具（镜子、专属查询、私人接口），**不要往这个仓库里加 `plugin/`、`user-plugins/`、`extras/` 这类目录**，也不要往 `lib/` 里塞。2026-11-13 收到过这样的 PR（#134），没合并，原因就是下面三条。
 
-- **`lib/` 跟着 npm 包走，升级时整包替换。** 仓库里另开目录也一样：`package.json` 的 `files` 是白名单（`LICENSE`、`lib`、`media`、`cordis.patch.yml`、`README`、`AGENTS`、`CHANGELOG`、`RELEASE-NOTES-*`、`scripts`、`tools`），私人目录进不了 npm 包；硬塞进仓库又会被 `git reset --hard` 还原；还会被 `node --test` 算进我们的绿线，基线从此依赖别人的代码和平台。
+- **`lib/` 跟着 npm 包走，升级时整包替换。** 仓库里另开目录也一样：`package.json` 的 `files` 是白名单（`LICENSE`、`lib`、`media`、`cordis.patch.yml`、`README`、`AGENTS`、`CHANGELOG`、`docs`（含 `docs/releases/`）、`scripts`、`tools`），私人目录进不了 npm 包；硬塞进仓库又会被 `git reset --hard` 还原；还会被 `node --test` 算进我们的绿线，基线从此依赖别人的代码和平台。
 - **正确位置是本仓库外面**：一个普通 DSH 插件（`inject = ['tools']` + `ctx.tools.register()`），用 `dsh plugin --profile <profile> add "link:<那个目录>"` 装进来，再把工具名写进 `config.tools.allow`。面向用户的说明在 `README.md` 的「想给她加一件只属于你的工具」。
 - **放行才念，不念就不会用**：白名单只做加法（§7.4），放行后 `toolBrief()` 会把它念进身份文档；不放行她既调不到，也不知道自己有这只手。
 - **要推荐给别人**：写进 `README.md` 那一节，链接到对方仓库，代码留在对方那儿。不要在 `files` 白名单之外偷偷带一份。
@@ -337,7 +405,9 @@ qq_send_message, qq_get_unread_messages, qq_reply
 
 **记账侧的判据**（`classifyMessage()`，1.1.2，issue #180）：`plugin:` 前缀默认仍判 `context`——别的插件也这么投，不能一概算人。只放两种：① `source.bridge === true` 且 kind 不是 `retry`/空 → `human`；② 认领时把「哪个 kind 认的」记进 `bridge.json` 的 `via`，之后**只有同一个 kind 在那条会话里**算 `human`，同一条会话里别的插件投的消息照旧 `context`。插件重启后从 `bridge.json` 灌回；1.1.2 之前认领的老桥会话没有 `via`，桥补 `source.bridge: true` 或重新 `/claim` / 新开会话即可。
 
-**不会被认的**：他自己开在她屋里的会话（本地字一定带 `clientTimeZone`）、任何不在她屋里的会话、走 `/say` 或复用 `sessionId` 的桥、插件自己的消息（`source.fish === 'note'` / `PLUGIN_RPC`）、宿主上下文（无 `source`）、自起 kind 的来信。
+**桥会话直接 append 的 `kind:'user'`**（1.1.4）：有的桥不写 `rpcId`、不写时区，直接 `followup` 一条 `kind:'user'`。`~/.dsh-fish/home` 本身就算内置桥目录：cwd 在家里的，这种「三样都没有」的 user 直接判 `human`——可认领，认领后按桥会话结账（涨轮、写 `seen:`、写她的回复行），但**不拿它换房**。桥把会话建在别处时，才需要在 `config.bridge.dirs` 声明（设置页「桥接投递口」可填）；没声明时仍是 `unknown`。桌面字一定带时区，所以不会误认本地输入。没被认领的会话记进 `unclaimed.json`，设置页列出并可一键把目录填进去。
+
+**不会被认的**：他自己开在她屋里的会话（本地字一定带 `clientTimeZone`）、任何不在她屋里、也不在 `bridge.dirs` 声明目录里的会话、走 `/say` 或复用 `sessionId` 的桥、插件自己的消息（`source.fish === 'note'` / `PLUGIN_RPC`）、宿主上下文（无 `source`）、自起 kind 的来信。
 
 **三条改代码时的禁令**：
 
@@ -355,13 +425,13 @@ qq_send_message, qq_get_unread_messages, qq_reply
 - [ ] 没有新增人格设置入口
 - [ ] 新输入口都过了 `lib/guard.js`
 - [ ] 加 / 改名 / 删了工具，`test/toolmap.test.mjs` 的 `MAP`（或 `lib/toolreg.js` 的 `SCENE_TOOLS`）跟着改了（见 §8）
-- [ ] `node --test` 3354 全绿
+- [ ] `node --test` 3908 全绿
 - [ ] 改了 `lib/client/*.js` 或 `lib/session-pressure-formulas.js` 的话，跑过 `node scripts/build-client.mjs` 重产 `lib/client.js`
 - [ ] 界面文案没有「他」「四道门」「三道门」；给她看的文本里指主人的字写的是 `{T}` 而不是写死「他」（见 §4）
 - [ ] 改了 `EVENT_SCHEMA_VERSION` 的话，`CHANGELOG.md` 里写了迁移说明
 - [ ] 没动包名；真要动，先看下面「包名与装法」那节
 - [ ] 没有往仓库里加 `plugin/` 这类私人插件目录（见 §9）
-- [ ] 动了升级 / 迁移脚本（`scripts/fix-legacy-link.mjs`、`lib/selfupdate.js`）的话，`README.md` 的升级表与 `RELEASE-NOTES-*.md` 同步改了
+- [ ] 动了升级 / 迁移脚本（`scripts/fix-legacy-link.mjs`、`lib/selfupdate.js`）的话，`README.md` 的升级表与 `docs/releases/` 下的逐版说明同步改了
 
 ---
 
@@ -373,6 +443,12 @@ qq_send_message, qq_get_unread_messages, qq_reply
 2. **`cordis.patch.yml` 的 `id` 保持短名 `dsh-fish`、`name` 写全名**（与 `@goodandready/dsh-voice` 一致）。`id` 变了会连带 client bundle 的 URL 对不上；`name` 写短名则 import 失败、直接崩在 web boot。
 3. **别删升级脚本里的 normalize 那一步**（`lib/selfupdate.js` 的 `normalizeScript()`，安装脚本第 5/6 步）。0.8.9 之前装的 profile 里旧键还在，不清掉就会同时有两条鱼、两条 insert 撞一个 id，启动报 `duplicate factory registration`。
 4. **`scripts/fix-legacy-link.mjs` 必须三种依赖写法都认**：源码目录 `link:`、`file:` 装的 tgz、`@ssamurias/dsh-fish@x.y.z` 版本号。版本号那条是 issue #43 的根因——照更新说明用 `dsh plugin add` 升上来的人，profile 里留下的就是版本号；脚本过去只认前两种，一句「没有老依赖，跳过」退出 0，旧键与旧 `bundles` 条目原封不动。改它之前先跑 `test/fix-legacy-link.test.mjs`（`migrateOne()` 是给它直接测的）。
+
+
+
+
+
+
 
 
 

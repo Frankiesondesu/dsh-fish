@@ -131,15 +131,46 @@ test('普通句子与 BV 号 → 放行', () => {
   }
 })
 
-test('screenOutgoing：命中就不发，没命中原样出门', () => {
-  const bad = screenOutgoing('SESSDATA=abc')
-  assert.equal(bad.ok, false)
-  assert.equal(bad.text, '')
-  assert.equal(bad.why, 'secret')
+test('screenOutgoing：先抹掉那一段，整句还能出门', () => {
+  // 以前命中就整条丢；现在只换掉凭据本身，前后的话留着。
+  const bad = screenOutgoing('SESSDATA=abc 我在看这个视频')
+  assert.equal(bad.ok, true)
+  assert.equal(bad.why, '')
+  assert.equal(bad.redacted, true)
+  assert.ok(bad.text.includes('〔凭据〕'))
+  assert.ok(bad.text.includes('我在看这个视频'))
+  assert.equal(looksLikeSecret(bad.text).hit, false, '抹完不能再命中')
 
   const good = screenOutgoing('我不太确定。')
   assert.equal(good.ok, true)
   assert.equal(good.text, '我不太确定。')
+  assert.equal(good.redacted, undefined)
+})
+
+test('screenOutgoing：路径与链接分开处理，别把 https 当盘符', () => {
+  const path = screenOutgoing('文件在 C:\\Users\\me\\a.txt 里')
+  assert.equal(path.ok, true)
+  assert.ok(path.text.includes('〔地址〕'))
+  assert.ok(!path.text.includes('C:\\Users'))
+
+  const link = screenOutgoing('看这个 https://www.bilibili.com/video/BV1ED4y1Y7dc')
+  assert.equal(link.ok, true)
+  assert.equal(link.redacted, undefined)
+  assert.equal(link.text, '看这个 https://www.bilibili.com/video/BV1ED4y1Y7dc')
+})
+
+test('screenOutgoing：抹完仍命中才整条拦', () => {
+  // 这句里同时有凭据和一条真的盘符路径，两个都能抹；抹完 → 放行。
+  const mixed = screenOutgoing('cookie: abcdefghijklmnopqrstuvwxyz012345 文件在 D:\\secret\\x')
+  assert.equal(mixed.ok, true)
+  assert.ok(mixed.text.includes('〔凭据〕'))
+  assert.ok(mixed.text.includes('〔地址〕'))
+
+  // 整句只有凭据、没有别的话：抹完只剩占位词，不能当评论发出去。
+  const empty = screenOutgoing('SESSDATA=abc')
+  assert.equal(empty.ok, false)
+  assert.equal(empty.text, '')
+  assert.equal(empty.why, 'secret')
 })
 
 /* ---------------------------- 3. 清洗外来文本 ---------------------------- */

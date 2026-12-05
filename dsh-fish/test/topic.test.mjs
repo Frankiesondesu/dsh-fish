@@ -71,7 +71,7 @@ test('话题标签：压空白、去引号、截到 12 字', () => {
 test('话题标签：只落在 utterance / revise 上，别的事件带它也不收', () => {
   const a = validateEvent({ type: 'utterance', text: '我不喜欢被叫老大。', topic: '叫老大' }, { day: 2, stage: 1, now: NOW })
   assert.equal(a.topic, '叫老大')
-  const b = validateEvent({ type: 'heard', text: '叫老大挺好的', topic: '叫老大' }, { day: 2, stage: 1, now: NOW, source: 'system' })
+  const b = validateEvent({ type: 'heard', text: '叫老大挺好的', topic: '叫老大', who: { id: 'owner', name: '' } }, { day: 2, stage: 1, now: NOW, source: 'system' })
   assert.equal(b.topic, undefined)
 })
 

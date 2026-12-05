@@ -116,6 +116,17 @@ test('toMaterial：没有任何可核对的事实 → canVerify false', () => {
   assert.deepEqual(m.facts, [])
 })
 
+test('过长原话仅在当轮标为摘录，不绕过契约建引句索引', async () => {
+  const { materialIndexLine } = await import('../lib/material.js')
+  const pack = { video: v(), desc: 'x'.repeat(501), tags: [], comments: [], danmaku: [] }
+  const material = toMaterial(pack)
+  assert.equal(material.accepted, false)
+  assert.deepEqual(quotesOf(material), [])
+  assert.equal(materialIndexLine(pack), null)
+  assert.match(renderItem(pack, 0), /摘录，原文见视频页面/)
+  assert.ok(!renderItem(pack, 0).includes('x'.repeat(501)))
+})
+
 test('absorb：热评按赞取前 N 条，不同意见从后面挑，且多要 6 条', async () => {
   const cfg = normalizeConfig({ browse: { deepRead: 2, danmaku: 0 } })
   const replies = async () => ({

@@ -298,3 +298,24 @@ test('便条：七天内提过的还算「提过」，更早的放回去重念',
   assert.ok(!said.has('BV1zz411c7mF'), '只翻到过、没念过的不算提过')
   assert.equal(digestMentioned(events, { now, days: 0 }).size, 0)
 })
+test('报告：她认下来的话带来源，听说的不会被印成知道的', () => {
+  const at = (hh) => new Date(`${DK}T${hh}:00:00`).toISOString()
+  const md = buildReport({
+    dateKey: DK,
+    seen: { watched: [], glanced: [], handed: [] },
+    events: [
+      { type: 'utterance', text: '阿辰下周要去出差。', basis: ['relayed'], ts: at('10'), source: 'her' },
+      { type: 'utterance', text: '我不喜欢被追问。', ts: at('11'), source: 'her' },
+    ],
+  })
+  assert.match(md, /来源：听人转述的/, '转述来的判断必须在日报里标出来')
+
+  const lines = md.split('\n')
+  const noSource = lines.find((l) => l.includes('我不喜欢被追问'))
+  assert.ok(noSource, '没有来源的那句也要印出来')
+  // 来源挂在她那句话下面那行（时间行），不挂在正文里
+  const at2 = lines.findIndex((l) => l.includes('我不喜欢被追问'))
+  assert.ok(!lines[at2].includes('来源：'), '正文不许改字')
+  assert.ok(!lines[at2 + 1].includes('来源：'), '没填来源的不许替她编一个')
+  assert.ok(lines[at2 + 1].includes('来源：') === false)
+})

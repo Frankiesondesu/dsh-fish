@@ -32,8 +32,8 @@ async function seed(root) {
   await appendEvent({ type: 'seed', text: '你不是助手。' }, { day: 1, stage: 1, source: 'system' }, root)
 }
 
-async function config(root, others) {
-  await writeFile(join(root, 'config.json'), JSON.stringify({ people: { others } }), 'utf8')
+async function config(root, others, extra = {}) {
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ...extra, people: { others } }), 'utf8')
 }
 
 /**
@@ -80,8 +80,10 @@ function fakeCtx() {
 /** 让她「真的说出几句」：assistant/message 才是正文，工具参数不算。 */
 function speak(ctx, emit, ...texts) {
   ctx.sessionController.prompt = async (req) => {
+    let n = 0
     for (const text of texts) {
-      emit(req?.sessionId, { type: 'assistant/message', data: { message: { id: 'm-1', content: [{ type: 'text', text }] } } })
+      n += 1
+      emit(req?.sessionId, { type: 'assistant/message', data: { message: { id: `m-${n}`, content: [{ type: 'text', text }] } } })
     }
     emit(req?.sessionId, { type: 'turn/end' })
   }
@@ -207,6 +209,29 @@ test('一天八条封顶：第九个人不再落', async () => {
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
 })
 
+// 2026-11-27：她自己调 growth_commit 认下来的判断，在群房里现在也会带 scene:'group'。
+// 那是另一件事，不该占掉「她今天在群里说过几句话」的名额——否则她越认真想事儿，
+// 这里越快封顶，真正说出口的话反而留不下来。
+test('她自己写下的判断不占「她在群里说过的话」的额度（2026-11-27）', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    await config(root, { enabled: true, perDayMax: 1 })
+    // 先有一条她认下来的判断（source:'tool'、没有 uncommitted，带群聊场次）
+    await appendEvent(
+      { type: 'utterance', text: '张三这人说话不绕。', scene: 'group' },
+      { day: 1, stage: 1, source: 'tool' },
+      root,
+    )
+    const { ctx, emit } = fakeCtx()
+    speak(ctx, emit, '听得见。')
+    await sayToHer(ctx, '在吗', { root, waitMs: 5_000, channel: 'qq-group:1', scene: 'group', speaker: '张三' })
+    const lines = await groupLines(root)
+    assert.equal(lines.length, 2, '封顶数的是被动落下来的那些，她自己的判断不算')
+    assert.equal(lines.filter((l) => (l.flags ?? []).includes('uncommitted')).length, 1)
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
 test('一条超字数就截断，不整条丢', async () => {
   const root = await tmpRoot()
   try {
@@ -303,5 +328,190 @@ test('/say 这条路上，开关关着就一条都不落（也不冒充他）', 
     const { events } = await readEvents(root)
     assert.equal(events.filter((e) => e.type === 'voice').length, 0, '默认关着，一条都不留')
     assert.equal(events.filter((e) => e.type === 'heard').length, 0, '群友的话不许冒充他说的')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+// 2026-11-28（外部报告 P2-9）：回执要写明「这条被认成谁」。
+// 「群里几十个人的话全成了他的原话」那次事故，最难查的一段就是回执里
+// 只有 `scene`（在哪儿说），没有「当成谁说的」——桥只能靠猜。
+test('回执写明这条被认成谁：本人 / 群友 / 外客', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    await config(root, { enabled: false, rememberOthers: false })
+    const { ctx, emit } = fakeCtx()
+    speak(ctx, emit, '嗯。')
+
+    // 书房：本机客户端与他自己私聊都不带 owner 字段，按本人处理
+    const home = await sayToHer(ctx, '在吗', { root, waitMs: 5_000 })
+    assert.equal(home.as, 'owner', '书房里说话就是他本人')
+
+    // 群里带了 owner:true：还是他本人，但场次是群
+    const ownerInGroup = await sayToHer(ctx, '我回来了', {
+      root, waitMs: 5_000, channel: 'qq-group:1', scene: 'group', owner: true,
+    })
+    assert.equal(ownerInGroup.as, 'owner')
+    assert.equal(ownerInGroup.scene, 'group', 'as 与 scene 是两件事，别混')
+
+    // 群里没带 owner:true：判成群友（宁可少记，不能记歪）
+    const member = await sayToHer(ctx, '今天群里真热闹', {
+      root, waitMs: 5_000, channel: 'qq-group:1', scene: 'group', speaker: '张三', speakerId: 'qq:10001',
+    })
+    assert.equal(member.as, 'member')
+    assert.match(member.asNote, /owner: true/, '要告诉桥怎么改才能让他本人的话进来')
+
+    // 外客私聊：群友来找她单聊
+    const guest = await sayToHer(ctx, '我单独问你个事', {
+      root, waitMs: 5_000, scene: 'private', guest: true, speaker: '张三', speakerId: 'qq:10001',
+    })
+    assert.equal(guest.as, 'guest')
+    assert.match(guest.asNote, /不要带 guest/, '外客私聊的提示不能写成「按群友处理」')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+// 2026-12-02（B+A，用户 m03134）：桥可以登记「谁是他」。
+// 不填 = 老行为；填了之后私聊只认名单，没带 id 也按外客算（严格档）。
+// 这条守的是「别人私聊不会被记成他」——认错一次就是把别人的话写进他的记忆。
+test('bridge.ownerIds：填了名单，私聊只认名单里的人', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    await config(root, { enabled: false }, { bridge: { ownerIds: ['qq:10001', ' qq:10001 ', ''] } })
+    const { ctx, emit } = fakeCtx()
+    speak(ctx, emit, '嗯。')
+
+    // 名单里那个号：按他本人
+    const mine = await sayToHer(ctx, '在吗', {
+      root, waitMs: 5_000, scene: 'private', speaker: '老张', speakerId: 'qq:10001',
+    })
+    assert.equal(mine.as, 'owner')
+
+    // 加了别人好友：同一个入口进来，但号不在名单里 → 外客
+    const friend = await sayToHer(ctx, '你好呀，我是你新加的朋友', {
+      root, waitMs: 5_000, scene: 'private', speaker: '张三', speakerId: 'qq:99999',
+    })
+    assert.equal(friend.as, 'guest', '不在名单里的私聊不许认成他')
+    assert.match(friend.asNote, /bridge\.ownerIds/, '要告诉部署方去哪加这个 id')
+
+    // 严格档：名单填了、这条却没带 speakerId → 也按外客
+    const noId = await sayToHer(ctx, '我是本人', { root, waitMs: 5_000, scene: 'private' })
+    assert.equal(noId.as, 'guest')
+    assert.match(noId.asNote, /没带 speakerId/)
+
+    // 群聊不受名单影响：还是只看 owner:true
+    const inGroup = await sayToHer(ctx, '我回来了', {
+      root, waitMs: 5_000, channel: 'qq-group:1', scene: 'group', owner: true, speaker: '老张', speakerId: 'qq:10001',
+    })
+    assert.equal(inGroup.as, 'owner')
+
+    // 朋友那句话一个字都不许进他的记忆
+    const { events } = await readEvents(root)
+    assert.equal(events.filter((e) => e.type === 'heard' && e.text.includes('新加的朋友')).length, 0)
+
+    // 名单清空 = 完全走老路（私聊不带 guest 就是他），老部署不用改任何东西
+    await config(root, { enabled: false }, { bridge: { ownerIds: [] } })
+    const legacy = await sayToHer(ctx, '在吗', { root, waitMs: 5_000, scene: 'private' })
+    assert.equal(legacy.as, 'owner')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+async function homeLines(root) {
+  const { events } = await readEvents(root)
+  return events.filter((e) => e.type === 'utterance' && !e.scene
+    && Array.isArray(e.flags) && e.flags.includes('uncommitted'))
+}
+
+// 2026-11-30（外部报告）：桥整套走宿主 /dsh-fish/say 时，她的回话只活在返回值里。
+// /say 的 rpcId 是 say-，classifyMessage 判 plugin，turns.js 的 settle 不跑；
+// 群聊那半边早就有，书房这边一直没人写。这里守住「书房也落一条」。
+test('书房里经 /say 说的话：也落一条 uncommitted（1.1.5）', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    const { ctx, emit } = fakeCtx()
+    speak(ctx, emit, '在的，你说。')
+    const r = await sayToHer(ctx, '在吗', { root, waitMs: 5_000, owner: true })
+    assert.equal(r.ok, true)
+
+    const lines = await homeLines(root)
+    assert.equal(lines.length, 1)
+    assert.equal(lines[0].text, '在的，你说。')
+    assert.equal(lines[0].who.id, 'owner')
+    assert.deepEqual(lines[0].flags, ['uncommitted'], '只留证：不进信念、不算成长')
+    assert.equal(lines[0].source, 'system')
+    assert.equal(lines[0].scene, undefined, '书房不是群聊场次')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+test('书房里没带 owner 也照样落：多数桥只传正文', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    const { ctx, emit } = fakeCtx()
+    speak(ctx, emit, '听见了。')
+    const r = await sayToHer(ctx, '在吗', { root, waitMs: 5_000 })
+    assert.equal(r.ok, true)
+    const lines = await homeLines(root)
+    assert.equal(lines.length, 1)
+    assert.equal(lines[0].text, '听见了。')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+test('一轮说了两段：合成一条，不写两条', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    const { ctx, emit } = fakeCtx()
+    speak(ctx, emit, '第一句。', '第二句。')
+    const r = await sayToHer(ctx, '在吗', { root, waitMs: 5_000, owner: true })
+    assert.equal(r.ok, true)
+    const lines = await homeLines(root)
+    assert.equal(lines.length, 1)
+    assert.equal(lines[0].text, '第一句。\n\n第二句。')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+// 2026-12-03（用户 m04727）：桥标了「这条是他转来的」——账本要留痕，递给她的话要说清。
+test('/say 标了 relay：账本里那句带 relay，递给她的话写着「转来的」', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    await config(root, { enabled: false }, { memory: { hearEvery: 1 } })
+    const { ctx, calls, emit } = fakeCtx()
+    speak(ctx, emit, '好，我记着。')
+    // speak() 换掉了 prompt，calls 里就没有这一条了；自己记一份递进去的内容。
+    const seen = []
+    const deliver = ctx.sessionController.prompt
+    ctx.sessionController.prompt = async (req, signal) => { seen.push(req); return deliver(req, signal) }
+    const r = await sayToHer(ctx, '阿辰下周要去出差。', { root, waitMs: 5_000, relay: true })
+    assert.equal(r.ok, true)
+    const { events } = await readEvents(root)
+    const heard = events.filter((e) => e.type === 'heard')
+    assert.equal(heard.length, 1, 'hearEvery=1 时这一轮要落一句')
+    assert.equal(heard[0].text, '阿辰下周要去出差', '拾句时句号会被去掉，正文不因此变')
+    assert.deepEqual(heard[0].flags, ['relay'], '要能认出这是转来的')
+    const sent = seen[0].content.map((p) => p.text ?? '').join('\n')
+    assert.match(sent, /（他转来的）/, '递给她的话要说清是转来的')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+test('/say 没标 relay：账本那句不带标记，递给她的话也不写「转来的」', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    await config(root, { enabled: false }, { memory: { hearEvery: 1 } })
+    const { ctx, calls, emit } = fakeCtx()
+    speak(ctx, emit, '好，我记着。')
+    const seen = []
+    const deliver = ctx.sessionController.prompt
+    ctx.sessionController.prompt = async (req, signal) => { seen.push(req); return deliver(req, signal) }
+    const r = await sayToHer(ctx, '今天下午开会开了三个小时，累死我了。', { root, waitMs: 5_000 })
+    assert.equal(r.ok, true)
+    const { events } = await readEvents(root)
+    const heard = events.filter((e) => e.type === 'heard')
+    assert.equal(heard.length, 1)
+    assert.deepEqual(heard[0].flags, [], '老桥不传 relay，账本一个字都不该多')
+    const sent = seen[0].content.map((p) => p.text ?? '').join('\n')
+    assert.doesNotMatch(sent, /转来的/)
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
 })

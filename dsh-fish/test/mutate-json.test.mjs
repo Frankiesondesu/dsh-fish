@@ -2,8 +2,8 @@
  * mutate-json.test.mjs —— 「读整份 → 改一项 → 写回」按文件排队
  *
  * writeAtomic 只保证盘上不是半截文件；两次读-改-写并发时两边读到同一份旧快照，
- * 后落盘的把先落盘的盖掉，两边都回 ok。home.json / channels.json 早有各自的队，
- * 这里守其余几份：便条、约定、最近几轮对话、排队的交接句、config.json、当天的日记。
+ * 后落盘的把先落盘的盖掉，两边都回 ok。覆盖 home.json / channels.json、便条、
+ * 约定、最近对话、交接句、config.json 与当天日记的串行化及不同目录的隔离。
  *
  * 守的事：
  *   1. mutateJson：同一个文件一个接一个，抛错不堵后面的，不同文件互不等待；
@@ -13,9 +13,10 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { promises as fs } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { mutateJson, readJson, writeAtomic, writeDaily, readDaily } from '../lib/store.js'
 import { addNote, closeNote, readNotes } from '../lib/note.js'
@@ -23,6 +24,8 @@ import { makeAppointment, markNotified, moveAppointment, readAppointments, APPOI
 import { addExchange, recentExchanges } from '../lib/talkmem.js'
 import { queueNote, takeNotes, deliverQueued } from '../lib/sessionnote.js'
 import { updateConfig, loadConfig } from '../lib/settings.js'
+import { bumpTurns } from '../lib/home.js'
+import { saveChannel, readChannels } from '../lib/channels.js'
 
 async function withRoot(fn) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-fish-mutate-'))
@@ -77,6 +80,68 @@ test('mutateJson：不同文件互不等待；同一个文件的不同写法算�
     assert.deepEqual(order, ['b', 'a', 'a2'])
   })
 })
+
+for (const ledger of ['home', 'channels']) {
+  test(`${ledger}：同一目录串行记账，不同目录不受慢读取阻塞`, async (t) => {
+    await withRoot(async (slowRoot) => withRoot(async (fastRoot) => {
+      const slowFile = join(slowRoot, `${ledger}.json`)
+      const originalRead = fs.readFile.bind(fs)
+      let release
+      let entered
+      let timer
+      const gate = new Promise((resolve) => { release = resolve })
+      const started = new Promise((resolve) => { entered = resolve })
+      let slowReads = 0
+      // 按 resolve 后的路径比：join 会自动吃掉 '..'，这两种写法其实是同一个字符串，逐字比也命中；
+      // 用 resolve 是为了将来换成相对路径、大小写不同的写法时仍然算同一个文件（2026-12-04，PR #203 复查）。
+      // index 在入口处定下来：第一个读在门口等，第二个读负责核对「它真读到了前一次写进去的那份」。
+      let secondReadBody = null
+      const read = t.mock.method(fs, 'readFile', async (file, ...args) => {
+        if (resolve(file) !== slowFile) return originalRead(file, ...args)
+        const index = ++slowReads
+        if (index === 1) {
+          entered()
+          await gate
+        }
+        const body = await originalRead(file, ...args)
+        if (index === 2) secondReadBody = String(body)
+        return body
+      })
+      const write = (root, n) => ledger === 'home'
+        ? bumpTurns(root)
+        : saveChannel(root, { channel: `group:${n}`, sessionId: `s${n}` })
+      const slow = write(slowRoot, 1)
+      let same
+      let fast
+      try {
+        await started
+        same = write(join(slowRoot, 'sub', '..'), 2)
+        fast = write(fastRoot, 3)
+        const result = await Promise.race([
+          fast.then(() => 'done'),
+          new Promise((resolve) => { timer = setTimeout(resolve, 2_000, 'blocked') }),
+        ])
+        assert.equal(result, 'done', '另一目录不应等待慢盘的队列')
+        assert.equal(slowReads, 1, '慢的那次写完之前，同一个文件的读必须还在门口等着')
+      } finally {
+        clearTimeout(timer)
+        release()
+        await Promise.allSettled([slow, same, fast])
+        read.mock.restore()
+      }
+      assert.ok(secondReadBody, '同一个文件的第二次读没读到盘——两条写没排在同一队')
+      if (ledger === 'home') {
+        assert.match(secondReadBody, /"turns":\s*1(?!\d)/, '第二次读必须已经看到第一次写进去的 turns')
+        assert.equal((await readJson(slowFile)).turns, 2)
+        assert.equal((await readJson(join(fastRoot, 'home.json'))).turns, 1)
+      } else {
+        assert.match(secondReadBody, /group:1/, '第二次读必须已经看到第一次写进去的那一行')
+        assert.deepEqual((await readChannels(slowRoot)).map((row) => row.key).sort(), ['group:1', 'group:2'])
+        assert.deepEqual((await readChannels(fastRoot)).map((row) => row.key), ['group:3'])
+      }
+    }))
+  })
+}
 
 test('便条：并发记五张，回执五个「已记」，盘上五张', async () => {
   await withRoot(async (root) => {

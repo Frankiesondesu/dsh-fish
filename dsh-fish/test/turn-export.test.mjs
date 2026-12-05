@@ -13,11 +13,12 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { paths, writeConfig } from '../lib/store.js'
+import { paths, readEvents, writeConfig } from '../lib/store.js'
 import { normalizeConfig } from '../lib/settings.js'
 import { selfDocPath, writeSelfDoc } from '../lib/selfdoc.js'
 import { writeTurnExport } from '../lib/turnexport.js'
-import { assembleWithPlan, sectionLabel } from '../lib/persona.js'
+import { deriveSelf } from '../lib/derive.js'
+import { assembleWithPlan, buildSections, sectionLabel } from '../lib/persona.js'
 
 const DAY = 86400000
 const iso = (ms) => new Date(ms).toISOString()
@@ -105,7 +106,95 @@ test('预算宽裕时不编造「被裁」，并明说一段没裁', async () =>
     assert.deepEqual(r.dropped, [], '预算 4000 字时不该有段被裁')
     const md = await readFile(r.file, 'utf8')
     assert.ok(md.includes('这一轮没有段被裁掉'))
-    assert.ok(!md.includes('整段不塞'))
+    assert.ok(!md.includes('整段撤掉'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// 2026-11-28（外部报告 P1-7）：导出的结果列原来只有三态，
+// 「长版放不下、换了短版」被写成「保留」——于是「本来 412 字被压成 60 字的指针版」
+// 看起来和完整保留一模一样。这一段在身份文档里是真实存在的（solid 有两级退路）。
+test('退短版的段不许装成「完整」：四态里要写出原字数与现字数', async () => {
+  const sections = [
+    { keep: true, text: `## 不能做的\n${'x'.repeat(50)}` },
+    {
+      keep: false,
+      id: 'solid',
+      text: `## 你反复想起过的事\n${'y'.repeat(400)}`,
+      alts: [`## 你反复想起过的事\n${'y'.repeat(30)}`, '## 你反复想起过的事\n（放不下）'],
+    },
+  ]
+  const plan = assembleWithPlan(sections, 120)
+  const row = plan.plan.find((s) => s.id === 'solid')
+  assert.equal(row.kept, true, '前提：这一段退成了短版、没被整段撤')
+  assert.equal(row.shrunk, true)
+  assert.ok(row.was > row.chars, `was 要记长版的字数（${row.was} > ${row.chars}）`)
+
+  // 真写一份导出，看 md 里怎么写的
+  const root = await makeRoot({ docBudget: 120 })
+  try {
+    const r = await writeTurnExport(root)
+    assert.equal(r.ok, true)
+    const md = await readFile(r.file, 'utf8')
+    if (r.shrunk.length) {
+      assert.match(md, /退短版（原 \d+ 字 → 现 \d+ 字）/, '退短版要写清原字数与现字数')
+      assert.ok(!md.includes('| 完整 |'), '不许把退短版的段写成完整')
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('「账」列：有 id 的段写出 id，没 id 的写 —，被裁的也写 —', async () => {
+  const root = await makeRoot({ docBudget: 4000 })
+  try {
+    const r = await writeTurnExport(root)
+    assert.equal(r.ok, true)
+    const md = await readFile(r.file, 'utf8')
+    assert.match(md, /\| 段 \| 字数 \| 结果 \| 账 \|/, '表头要有「账」这一列')
+    // 真实身份文档里段表都带 id 了（P1-7 第二步），这里至少断言一个真段能看到
+    assert.match(md, /`beliefs`/, '判断那一段的账要写出 id')
+    assert.ok(md.includes('`id` 是段表里的标识'), '表下要解释「账」列是什么')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('段表都带 id：装配计划里没有空账的段', async () => {
+  const root = await makeRoot({ docBudget: 4000 })
+  try {
+    const { events } = await readEvents(root)
+    const model = deriveSelf(events, {})
+    const sections = buildSections(model, {})
+    const missing = sections.filter((s) => s.id == null).map((s) => sectionLabel(s))
+    assert.deepEqual(missing, [], `这些段还没有 id：${missing.join(' / ')}`)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+test('导出的判断带「哪天写下的」和来源：听说的不许印成知道的', async () => {
+  const root = await makeRoot({ docBudget: 4000 })
+  try {
+    const base = Date.now() - 5 * DAY
+    const lines = [
+      { id: 'ev_seed', type: 'seed', text: '起点。', ts: iso(base - 20 * DAY), day: 1, stage: 1, source: 'system' },
+      { id: 'ev_r1', type: 'utterance', text: '阿辰下周要去出差。', basis: ['relayed'], ts: iso(base), day: 2, stage: 1, source: 'her', confidence: 0.8 },
+      { id: 'ev_o1', type: 'utterance', text: '我不太喜欢一上来就问「在吗」。', ts: iso(base + DAY), day: 3, stage: 1, source: 'her', confidence: 0.7 },
+    ]
+    await writeFile(paths(root).events, lines.map((l) => JSON.stringify(l)).join('\n') + '\n')
+    await writeSelfDoc(root)
+
+    const r = await writeTurnExport(root)
+    assert.equal(r.ok, true)
+    const md = await readFile(r.file, 'utf8')
+    assert.ok(md.includes('## 判断的来路'), '导出要给判断标来路')
+    assert.match(md, /那天写下的/, '要有「哪天写下的」这个时间标签')
+    assert.match(md, /来源：听人转述的/, '转述来的判断必须标出来')
+
+    const noSource = md.split('\n').find((l) => l.startsWith('- ') && l.includes('在吗'))
+    assert.ok(noSource, '没有来源的那条也要列出来')
+    assert.ok(!noSource.includes('来源：'), '没填来源的不许替她编一个')
   } finally {
     await rm(root, { recursive: true, force: true })
   }

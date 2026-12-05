@@ -39,6 +39,9 @@
       const [mapUrl, setMapUrl] = useState('')
       const [mapErr, setMapErr] = useState('')
       const [toolsAllowText, setToolsAllowText] = useState('')
+      // 白名单里那些工具的处境句草稿（2026-12-05，issue #208）：一行一条 `名字=一句话`。
+      // 只影响她读到的处境，不改变能调什么。
+      const [toolsHintsText, setToolsHintsText] = useState('')
       const [toolsRestrict, setToolsRestrict] = useState(true)
       // 白名单草稿态（2026-10-24，用户要求）：输入框里的字先不提交，
       // 点「保存设置」才写盘——否则敲一半就被页面其它地方的保存带上去，拼错一个字母整条收窄失效。
@@ -79,6 +82,10 @@
       const [note, setNote] = useState('')
       // 设置界面重做（2026-10-23）：当前页 + 新增的几个环境项
       const [tab, setTab] = useState('now')
+      // 连续记忆开关（默认关）与判决账；都放 tab 后，保住按下标找 tab 的测试（2026-12-05）。
+      const [soulOn, setSoulOn] = useState(false)
+      const [decisions, setDecisions] = useState(null)
+      const [decisionsBusy, setDecisionsBusy] = useState(false)
       const [pressure, setPressure] = useState(null)
       const [structureExperiment, setStructureExperiment] = useState({})
       const [requestExperiment, setRequestExperiment] = useState({})
@@ -137,8 +144,15 @@
       // 记忆图的地址：只在打开「记忆」那一页时取（回环小站的端口可能回退到随机端口，
       // 所以不能像原来那样把 17322 写死在链接里）。小站是插件启动时异步监听的，
       // 头一秒可能还没起来——那就再问几次，别让人卡在「没起来」那一行上。
+      // 2026-12-03：地址里带着这次启动的口令（lib/mapserve.js），插件重启以后旧地址就作废了。
+      // 所以一离开「记忆」页就把地址扔掉，下次进来现取一份，不让人点着一个过期的链接撞 403。
       useEffect(() => {
-        if (tab !== 'memory' || mapUrl) return
+        if (tab !== 'memory') {
+          setMapUrl('')
+          setMapErr('')
+          return
+        }
+        if (mapUrl) return
         let alive = true
         let timer = null
         let tries = 0
@@ -251,6 +265,7 @@
       // 可以让她看标题、看画面，但不想让她把整条视频的台词读下来。
       const [subOn, setSubOn] = useState(true)
       const [browsePerDay, setBrowsePerDay] = useState(1)
+      const [browsePendingDays, setBrowsePendingDays] = useState(7) // issue #208：默认 7，服务端夹到 1–60
       const [browseTopN, setBrowseTopN] = useState(4)
       const [browseDanmaku, setBrowseDanmaku] = useState(6)
       // 请求节奏（issue #5）：服务器/机房 IP 需要放慢，家宽可以更快
@@ -281,9 +296,23 @@
       // 0 = 不开。填了端口就当场起来（/config 的保存分支会热更新），不用重启。
       const [bridgePort, setBridgePort] = useState(0)
       const [bridgeUrlLive, setBridgeUrlLive] = useState('')
+      // 桥建会话的目录（1.1.4）：列在这里的目录里，桥直接 append 的 kind:user 会被认领并记账。
+      const [bridgeDirsText, setBridgeDirsText] = useState('')
+      // 群聊场景隐私保护（2026-12-04，用户 m01166）：`null` = 没配过（按自动走），true/false = 他说了算。
+      // privAuto 是服务端算好的「自动会不会开」，只在 privShared 为 null 时用来决定开关的亮灭。
+      const [privShared, setPrivShared] = useState(null)
+      const [privOnlyGroup, setPrivOnlyGroup] = useState(false)
+      const [privAuto, setPrivAuto] = useState(false)
+  // 1.1.4（用户 m04091）：在说话、却没被认成她的会话。只在设置页提示，不进事件流。
+  const [unclaimed, setUnclaimed] = useState([])
+  // 1.1.4：一次性提示（升级后第一次打开插件页看一次）。
+  const [notices, setNotices] = useState([])
       // 时段（2026-10-23 加）：醒来 / 上网 / 说话，三段各自可调
-      const [wakeFrom, setWakeFrom] = useState('20:00')
-      const [wakeTo, setWakeTo] = useState('23:00')
+      // 醒来时段可以是多段（2026-11-30，用户 m01985）：中午一段、晚上一段，
+      // 各段按长度分配定时醒来。第一段同时写回老字段 `window`，老读取点照旧。
+      const [wakeSegs, setWakeSegs] = useState([['20:00', '23:00']])
+      // 改一段里的开始（k=0）或结束（k=1）
+      const setWakeSegAt = (i, k, v) => setWakeSegs((list) => list.map((s, j) => (j === i ? (k === 0 ? [v, s[1]] : [s[0], v]) : s)))
       // 上网时段没单独配 = 跟着醒来时段（issue #86 第 2 条），所以初值就是醒来那两个数
       const [browseFrom, setBrowseFrom] = useState('20:00')
       const [browseTo, setBrowseTo] = useState('23:00')
@@ -292,6 +321,10 @@
       // 重置
       const [resetInfo, setResetInfo] = useState(null)
       const [resetAsk, setResetAsk] = useState(false)
+      // 2026-11-28（外部报告）：重开的回执与「排好了、还没搬」的状态。
+      // 回执原来走页顶的 note（数据页最后一张卡，滚不到）——现在放进重置卡里。
+      const [resetMsg, setResetMsg] = useState(null) // { tone: 'ok' | 'warn' | 'err', text }
+      const [resetPending, setResetPending] = useState(null)
       // 导入别人养过的大肥鱼（2026-10-27，用户 m03170）
       const [importInfo, setImportInfo] = useState(null)
       const [importText, setImportText] = useState('')
@@ -500,15 +533,16 @@
       useEffect(() => {
         if (!diaryCur || diaryCache.current[diaryCur] !== undefined) return undefined
         let dead = false
+        const cache = diaryCache.current
         jget(`/diary?day=${diaryCur}`)
           .then((r) => {
-            if (dead) return
-            diaryCache.current[diaryCur] = r?.text ?? ''
+            if (dead || cache !== diaryCache.current) return
+            cache[diaryCur] = r?.text ?? ''
             setDiaryTick((n) => n + 1)
           })
           .catch(() => {})
         return () => { dead = true }
-      }, [diaryCur])
+      }, [diaryCur, diary])
 
       useEffect(() => {
         if (!zoom) return undefined
@@ -609,6 +643,14 @@
       const histQTimer = useRef(null)
       const [histBusy, setHistBusy] = useState(false)
       const [histHint, setHistHint] = useState('')
+      const tabRef = useRef(tab)
+      tabRef.current = tab
+      const tabLoads = useRef({})
+      // 2026-12-04（issue #184）：判断漂移那三个体检值已经从 /state 拆到 /quality，只跟着
+      // 「状态」页签取。它不并进 state——state 的身份要留给自动保存那个 effect 比依赖，
+      // 每次替它换壳会被当成「设置变了」；渲染那侧用 `quality ?? s.quality` 取。
+      // 位置放在最后一个 useState 之后：客户端测试按 useState 的下标塞初始值，插在中间会全错位。
+      const [quality, setQuality] = useState(null)
 
       // 读一次「看过的视频」（issue #69）。回来时天数已经换了（在路上时用户又选了别的）就丢掉，
       // 别盖住新选的列表；当前这个天数没读到、列表里也不是这个天数的，就记下原因。
@@ -641,48 +683,136 @@
         }, 300)
       }
 
-      const load = useCallback(async () => {
+      const loadTab = useCallback((id, force = false) => {
+        const cached = tabLoads.current[id]
+        if (cached?.pending) return cached.pending
+        if (!force && cached && Date.now() - cached.at < 30_000) return Promise.resolve()
+        const entry = { at: 0, pending: null }
+        tabLoads.current[id] = entry
+        const current = () => tabLoads.current[id] === entry
+        let failed = false
+        const get = (path, apply) => jget(path).then((r) => current() ? apply(r) : undefined).catch(() => { failed = true })
+        const tasks = []
+        if (id === 'now') {
+          tasks.push(get('/rules', setRules), get('/away', setAway))
+          // 2026-12-04（issue #184）：这三个体检值只有「状态」页签里那一块看得见，
+          // 服务端已经从 /state 拆到 /quality——页签一打开才取，不跟着首屏一起等。
+          // 稳定那一项是后台算的，首轮多半只回「正在量」；拆出来之后没人替它重取，不补这一下
+          // 就得重新点一次页签才看得到数（以前挂在首屏，翻到这一页时后台早算完了）。
+          // 隔两秒再取，最多三轮；页签换走或重读盘之后登记表一换，旧的回包自己作废。
+          const readQuality = (tries = 0) => jget('/quality').then((r) => {
+            if (!current()) return
+            setQuality(r)
+            if (r?.stability?.pending && tries < 3) {
+              window.setTimeout(() => { if (current()) void readQuality(tries + 1) }, 2000)
+            }
+          }).catch(() => { failed = true })
+          tasks.push(readQuality())
+        }
+        if (id === 'home') {
+          tasks.push(get('/beliefs', setBeliefs), get('/home', setHome),
+            get('/inbox?limit=60', setInbox), get('/works?limit=30', setWorks),
+            get('/ask', setAsks), get('/dream', setDreams), get('/diary', (d) => {
+              setDiary(d)
+              for (const it of d?.items ?? []) diaryCache.current[it.date] = it.text
+              if (!diaryLoaded.current) { setDiaryDay(0); diaryLoaded.current = true }
+            }))
+        }
+        if (id === 'bili') {
+          tasks.push(get('/browse', setBrowse), get('/risk', setRisk), get('/away', setAway),
+            get('/comment', setCm), get('/at', setAtStatus), get('/bili/state', setBiliState),
+            get('/owner', (o) => { setOw(o); setOwMid(String(o?.mid ?? '')); setOwName(String(o?.name ?? '')) }),
+            readHist(histDaysRef.current, histQRef.current))
+        }
+        if (id === 'memory') tasks.push(get('/memory', setMem))
+        if (id === 'outing') tasks.push(get('/outing', setOuting), get('/possession', setPossess))
+        if (id === 'data') {
+          tasks.push(get('/paths', setDataPaths), get('/backup/auto', setAutoState), get('/cloud', setCloudState),
+            get('/reset', (i) => { setResetInfo(i); setResetPending(i?.pending ?? null) }),
+            get('/log?lines=40', setLogTail), get('/decisions?days=7', setDecisions),
+            get('/reports', async (r) => {
+              setReports(r)
+              if (r.dates?.length) {
+                const latest = await jget(`/reports?date=${r.dates[0]}`)
+                if (current()) setReports(latest)
+              }
+            }), get('/move', (mv) => {
+              setMoveInfo(mv)
+              if (mv?.sizing) window.setTimeout(() => { if (current()) void get('/move', setMoveInfo) }, 4000)
+            }))
+        }
+        if (id === 'env' || id === 'grow') {
+          const markToolsFail = () => { if (current()) setToolsLoad((v) => (v === 'ok' ? v : 'fail')) }
+          tasks.push(jget('/tools').then((r) => {
+            if (!current()) return
+            if (!r) { failed = true; return markToolsFail() }
+            setToolsKnown(Array.isArray(r.known) ? r.known : null)
+            setToolsOwnLayer(Array.isArray(r.ownLayer) ? r.ownLayer : [])
+            setToolsHerTools(Array.isArray(r.herTools) ? r.herTools : [])
+            setToolsHerScene(Array.isArray(r.herSceneTools) ? r.herSceneTools : [])
+            setToolsBlocked(Array.isArray(r.blocked) ? r.blocked : [])
+            setToolsAllowNow(Array.isArray(r.allowNow) ? r.allowNow : null)
+            setToolsEffective(Array.isArray(r.effective) ? r.effective : null)
+            setToolsRunKnown(Object.prototype.hasOwnProperty.call(r, 'allowNow'))
+            setToolsSkippedSure(typeof r.skippedSure === 'boolean' ? r.skippedSure : null)
+            setToolsLoad('ok')
+          }).catch(() => { failed = true; markToolsFail() }))
+        }
+        entry.pending = Promise.all(tasks).then(() => {
+          if (!failed) entry.at = Date.now()
+        }).finally(() => { entry.pending = null })
+        return entry.pending
+      }, [])
+
+      const load = useCallback(async (clearData = false) => {
         setErr('')
         // 重新读盘之后要重新记基线（撤销 / 刷新都走这里）。
         baselinePending.current = true
-        // 工具名单（2026-11-04，issue #20）：以前只在点「保存设置」时才拉一次，
-        // 于是页面一打开，分组清单永远是空的——用户看不出这台机器上到底有哪些工具，
-        // 也看不出哪几个真被挡过。这里跟其它只读卡片一样静默失败，不影响别处。
-        // 放在最前面单独发：排在 /state、Promise.all 后面时，前面哪一个失败它就不发，
-        // 工具卡会一直停在「读取中」。
-        const markToolsFail = () => setToolsLoad((v) => (v === 'ok' ? v : 'fail'))
-        jget('/tools').then((r) => {
-          // 回了个空体也算没读到（之前读到过就留着那份）。
-          if (!r) return markToolsFail()
-          setToolsKnown(Array.isArray(r.known) ? r.known : null)
-          setToolsOwnLayer(Array.isArray(r.ownLayer) ? r.ownLayer : [])
-          setToolsHerTools(Array.isArray(r.herTools) ? r.herTools : [])
-          setToolsHerScene(Array.isArray(r.herSceneTools) ? r.herSceneTools : [])
-          setToolsBlocked(Array.isArray(r.blocked) ? r.blocked : [])
-          setToolsAllowNow(Array.isArray(r.allowNow) ? r.allowNow : null)
-          setToolsEffective(Array.isArray(r.effective) ? r.effective : null)
-          setToolsRunKnown(Object.prototype.hasOwnProperty.call(r, 'allowNow'))
-          setToolsSkippedSure(typeof r.skippedSure === 'boolean' ? r.skippedSure : null)
-          setToolsLoad('ok')
-        }).catch(markToolsFail)
+        // 换掉请求登记表，旧请求晚到时不能重新灌回重读前的数据。
+        tabLoads.current = {}
+        const generation = tabLoads.current
+        const current = () => tabLoads.current === generation
+        histSeq.current += 1
+        reportSeq.current += 1
+        if (clearData) {
+          diaryCache.current = {}
+          diaryLoaded.current = false
+          histShown.current = null
+          setHist({ groups: [], total: 0 })
+          setHistErr('')
+          setHistBusy(false)
+          setBeliefs(null); setDiary(null); setHome(null); setInbox(null)
+          setWorks(null); setWorkOpen(null); setAsks(null); setDreams(null)
+          setBrowse(null); setMem(null); setOuting(null); setPossess(null)
+          setQuality(null)
+          setReports({ dates: [], date: null, md: '' })
+        }
+        void loadTab(tabRef.current, true)
+        jget('/state').then((r) => { if (current()) setState(r) }).catch((e) => { if (current()) setErr(String(e?.message || e)) })
+        jget('/notices').then((r) => { if (current()) setNotices(Array.isArray(r?.list) ? r.list : []) }).catch(() => {})
+        jget('/unclaimed').then((u) => { if (current()) setUnclaimed(Array.isArray(u?.list) ? u.list : []) }).catch(() => {})
+        jget('/avatar/info').then((r) => {
+          if (!current()) return
+          setAvatarPresent(Boolean(r?.present))
+          setAvatarBytes(Number(r?.bytes) || 0)
+        }).catch(() => {})
         try {
-          const s = await jget('/state')
-          setState(s)
-          setAbsent(Number(s.config?.absenceAfterDays ?? 2))
+          // 整份配置独立应用；状态和页签读不到也不阻止它，读不全仍禁止整表保存。
+          const c = await jget('/config')
+          if (!current()) return
+          const cfgOk = Boolean(c && c.config && typeof c.config === 'object' && !Array.isArray(c.config))
+          if (!cfgOk) { failSave(CFG_MISSING); return }
+          const cfg = c.config
           // 刚点过日记开关就别用服务端的旧值把它压回去（下面的 patchDiary 已经存过盘了）
           if (!diaryPending.current && Date.now() - diaryTouchedAt.current > 3000) {
             // 服务端没给这个字段（undefined）不等于 false，别把空值当成「关掉」写回界面
-            const dv = s.config?.diary?.visible
-            const de = s.config?.diary?.enabled
+            const dv = cfg.diary?.visible
+            const de = cfg.diary?.enabled
             if (typeof dv === 'boolean') setDiaryVisible(dv)
             if (typeof de === 'boolean') setDiaryEnabled(de)
           }
-          setWakes(Number(s.config?.wakesPerDay ?? 1))
-          setQuietMin(Number(s.config?.daily?.quietMin ?? 10))
-          setEventsPerDay(Number(s.config?.daily?.events ?? 1))
-          setQuestionsPerDay(Number(s.config?.daily?.questions ?? 1))
           // 主动说话（.dev 专属）：没这个字段就是没开过，保持默认关闭。
-          const pr = s.config?.proactive
+          const pr = cfg.proactive
           if (pr && typeof pr === 'object') {
             setProactiveOn(pr.enabled === true)
             setProactiveMax(Number(pr.maxPerDay ?? 2))
@@ -696,103 +826,35 @@
             setProactiveTools(Array.isArray(pr.sendTools) ? pr.sendTools.join(', ') : '')
             setProactiveCompact(pr.foldSilent !== false)
             setProactiveSeen(pr.idleCountsSeen !== false)
-    setDoingOn(pr.allowDoing === true)
-    setInterestGateOn(pr.interestGate === true)
-    setDoingPerDay(Number(pr.consumePerDay ?? 1))
-    setDoingPerWeek(Number(pr.consumePerWeek ?? 3))
-            setWorksVersionsPerDay(Number(s.config?.works?.versionsPerDay ?? 2))
-            setWorksKeepVersions(s.config?.works?.keepVersions !== false)
+            setDoingOn(pr.allowDoing === true)
+            setInterestGateOn(pr.interestGate === true)
+            setDoingPerDay(Number(pr.consumePerDay ?? 1))
+            setDoingPerWeek(Number(pr.consumePerWeek ?? 3))
+            setWorksVersionsPerDay(Number(cfg.works?.versionsPerDay ?? 2))
+            setWorksKeepVersions(cfg.works?.keepVersions !== false)
             setDoingClasses(Object.entries(pr.toolClasses && typeof pr.toolClasses === 'object' ? pr.toolClasses : {})
               .map(([k, v]) => `${k}=${v}`).join('\n'))
           }
-          setDriveOn(s.config?.drive?.enabled !== false)
-          setInterestOn(s.config?.interest?.enabled !== false)
-          setDreamEnabled(s.config?.dream?.enabled !== false)
-          setCueOn(s.config?.cue?.enabled !== false)
-          setSelfWakeOn(s.config?.memory?.selfWake !== false)
-          setEchoOn(s.config?.memory?.echo !== false)
-
-          // 不再拉 /events（2026-11-02，用户 m00335）：这里取回来的 e.rows 只进了
-          // setEvents，全文件没有一处渲染它——每 30 秒白拉 25 条事件（九成是后台记账）。
-          // 想看账本原文去「数据」页，那里给的是路径，不靠这条轮询。
-          const [b, d, c, br, ib, hm, pth] = await Promise.all([
-            jget('/beliefs'),
-            jget('/diary'),
-            jget('/config'),
-            jget('/browse'),
-            jget('/inbox?limit=60').catch(() => null),
-            jget('/home').catch(() => null),
-            jget('/paths').catch(() => null),
-          ])
-          setBeliefs(b)
-          setDiary(d)
-          // 首天正文随 /diary 一起回来了，先灌进翻页缓存（省一次往返）。
-          for (const it of d?.items ?? []) diaryCache.current[it.date] = it.text
-          // 只有第一次载入才跳到最新一天：30 秒轮询不该把人正在看的那页弹走。
-          if (!diaryLoaded.current) {
-            setDiaryDay(0)
-            diaryLoaded.current = true
-          }
-          setBrowse(br)
-          setInbox(ib)
-          setHome(hm)
-          setDataPaths(pth)
-          // 迁移工作区：只读她现在住哪、有多少东西（失败就只显示按钮，不影响别处）
-          jget('/move').then(setMoveInfo).catch(() => {})
-          // 自动备份现在攒了几份（失败就当还没攒过）
-          jget('/backup/auto').then(setAutoState).catch(() => {})
-          // 出门：现在在哪、有哪些工作区可去、说明卡确认过没有（失败就只显示空页）
-          jget('/outing').then(setOuting).catch(() => {})
-          // 云端备份（2026-11-14，用户 m01090）：目标、口令状态、上次推到哪。
-          jget('/cloud').then(setCloudState).catch(() => {})
-          // 请神：现在上身在哪条、哪些对话可以请（失败就只显示空卡）
-          jget('/possession').then(setPossess).catch(() => {})
-          // 请求事件：她问过什么、哪些还没答（失败就只显示空卡）
-          jget('/ask').then(setAsks).catch(() => {})
-          // 梦（本机实验）：公开版这条路由直接 404，失败就当没有这张卡
-          jget('/dream').then(setDreams).catch(() => {})
-          // 上下文与记忆：单独取，失败不影响其它卡片
-          jget('/memory').then(setMem).catch(() => {})
-          // 她以前看过什么 / 风控状态：都是只读，失败不影响其它卡片
-          // 天数走 ref：load() 的依赖是空数组，读 state 只会读到挂载时那个值。
-          // 晚到、失败怎么处理见 readHist（issue #69）。
-          readHist(histDaysRef.current)
-          jget('/risk').then(setRisk).catch(() => {})
-          jget('/away').then(setAway).catch(() => {})
-          // 头像元信息（有没有、多大）。没有就是空圈，不回落任何内置图。
-          jget('/avatar/info').then((r) => {
-            setAvatarPresent(Boolean(r && r.present))
-            setAvatarBytes(Number(r && r.bytes) || 0)
-          }).catch(() => {})
-          // 规则与解禁（R3）：失败不影响其它卡片
-          jget('/rules').then(setRules).catch(() => {})
-          // 运行日志：失败就当没这回事（日志本身坏了不该拖垮设置页）
-          jget('/log?lines=40').then(setLogTail).catch(() => {})
-          // 她的东西（1.0.4）：只读清单，失败就当这栏还没东西。
-          jget('/works?limit=30').then(setWorks).catch(() => {})
-          // 报告：先拿日期列表，再取最新那天的正文（失败不影响其它卡片）
-          jget('/reports').then(async (r) => {
-            if (!r.dates?.length) return setReports(r)
-            const one = await jget(`/reports?date=${r.dates[0]}`)
-            setReports(one)
-          }).catch(() => {})
-          const cfg = c.config || {}
+          // 2026-11-28：/config 回的是 `{config, file}`。要是空体、坏 JSON 或是别的形状，
+          // `c.config` 就不在——这时候界面只能停在初值上。这种情况**不许当成「读全了」**：
+          // 不计数、把原因摆在设置页上（CFG_MISSING），自动保存也会被它挡住，
+          // 免得拿界面上的初值去盖掉盘上的设置（用户看到的就是「设置全变回默认」）。
           setAbsent(Number(cfg.absenceAfterDays ?? 2))
           setWakes(Number(cfg.wakesPerDay ?? 1))
           setQuietMin(Number(cfg.daily?.quietMin ?? 10))
           setEventsPerDay(Number(cfg.daily?.events ?? 1))
           setQuestionsPerDay(Number(cfg.daily?.questions ?? 1))
           setAvoidText(((cfg.avoid?.keywords) || []).join('，'))
-          setWorldCity(String(cfg.world?.city ?? ''))
-          // 2026-11-07（用户反馈 + m00365）：拆成两颗开关，各读各的闸门。
-          // bili.enabled 管「她自己能不能出门看」；browse.enabled 管「家里会不会按时间替她逛」。
-          // 以前合成一颗，关掉之后她照样能翻（甚至能看画面），用户看到的就是一颗假开关。
+          setWorldCity(String(cfg.world?.city ?? '')) // fork：her_world 的城市，上游删了但 UI 还在
+          // 两颗开关各读各的闸门（m00365）：bili 管她自己能不能看，browse 管家里按不按时间替她逛；
+          // 合成一颗时关掉仍照样能翻，用户看到的是假开关。
           setBiliOn(cfg.bili?.enabled !== false)
           setSubOn(cfg.bili?.sub !== false)
           // 一次读多少：老配置里没有这一项 = 'page'（最省的那档）。
           setSubRead(cfg.bili?.read === 'whole' ? 'whole' : 'page')
           setBrowseOn(cfg.browse?.enabled !== false)
           setBrowsePerDay(Number(cfg.browse?.perDay ?? 1))
+          setBrowsePendingDays(Number(cfg.browse?.pendingDays ?? 7) || 7)
           setBrowseTopN(Number(cfg.browse?.topN ?? 4))
           setBrowseDanmaku(Number(cfg.browse?.danmaku ?? 6))
           setBiliMinGap(Number(cfg.bili?.minIntervalMs ?? 800))
@@ -803,6 +865,7 @@
           setCueOn(cfg.cue?.enabled !== false)
           setSelfWakeOn(cfg.memory?.selfWake !== false)
           setEchoOn(cfg.memory?.echo !== false)
+          setSoulOn(cfg.soul?.enabled === true)
           setNotifyOn(cfg.notify?.enabled === true)
           setCommentOn(cfg.comment?.enabled === true)
           setCommentPerDay(Number(cfg.comment?.perDay ?? 1))
@@ -814,6 +877,15 @@
           setAtOwner(cfg.comment?.atOwner !== false)
           setCommentScanMin(Number(cfg.comment?.scanEveryMin ?? 30))
           setBridgePort(Number(cfg.bridge?.port ?? 0))
+          setBridgeDirsText((Array.isArray(cfg.bridge?.dirs) ? cfg.bridge.dirs.map(String) : []).join('\n'))
+          // 群聊场景隐私保护（2026-12-04，用户 m01166）：三态照搬，别把「没配过」压成「关」——
+          // 压平之后界面会显示成他关过，其实系统还该替他自动打开。
+          const pv = /** @type {any} */ (cfg.privacy)
+          setPrivShared(pv && typeof pv === 'object'
+            ? (pv.sharedSession === true ? true : pv.sharedSession === false ? false : null)
+            : null)
+          setPrivOnlyGroup(pv?.hideOnlyInGroup === true)
+          if (typeof c.privacyAuto === 'boolean') setPrivAuto(c.privacyAuto)
           setAtOn(cfg.at?.enabled === true)
           setAtEveryMin(Number(cfg.at?.scanEveryMin ?? 5))
           setAtPerDay(Number(cfg.at?.perDayMax ?? 20))
@@ -826,6 +898,13 @@
           setAnchorOn(cfg.chat?.anchor === true)
           setUiHintDismissed(cfg.ui?.ownerHintDismissed === true)
           setToolsAllowText((cfg.tools?.allow ?? []).join(', '))
+          // 「什么时候想起它」（2026-12-05，issue #208）：一行一条 `名字=一句话`。
+          // 只写处境的草稿，跟白名单一样按「保存设置」一起提交。
+          setToolsHintsText(
+            Object.entries(cfg.tools?.hints ?? {})
+              .map(([k, v]) => `${k}=${v}`)
+              .join('\n'),
+          )
           setToolsAllowSaved(Array.isArray(cfg.tools?.allow) ? cfg.tools.allow.map(String) : [])
           setToolsRestrict(cfg.tools?.restrict !== false)
           setDocBudget(Number(cfg.memory?.docBudget ?? 3600))
@@ -840,12 +919,8 @@
           setVideoOn(cfg.video?.enabled !== false)
           setVideoPerDay(Number(cfg.video?.perDay ?? 2))
           setVideoOffPeak(Number(cfg.video?.offPeakPerDay ?? 4))
-          // fork.22 删掉了四个控件（取几帧 / 看视频的方式 / 字幕 / 听写），
-          // 但这里的四个 setter 调用忘了删——它们在运行时是 undefined，
-          // 第一个就抛 ReferenceError，**后面所有设置项都不再执行**，
-          // 设置页顶上于是挂一行红的 `setVideoSubs is not defined`。
-          // 2026-11-03 修（fork.31）：删掉这四行，并加源码守卫
-          // test/client-setters.test.mjs 防止再犯。
+          // fork.22 删了四个视频控件（帧数/方式/字幕/听写），这里的 setter 调用也得删——
+          // undefined 会抛 ReferenceError 让后面的设置项全不执行（fork.31 修，守卫见 client-setters）。
           setAvoidMinDur(Number(cfg.avoid?.minDuration ?? 60))
           setAvoidMids(((cfg.avoid?.upMids) || []).join('，'))
           setSleepEvery(Number(cfg.memory?.sleepEveryDays ?? 7))
@@ -871,7 +946,11 @@
           setCloudLatestUp(cfg.cloud?.latestUp === true)
           // 时段：醒来 / 上网 / 说话。坏值由服务端兜底，这里只做展示。
           const w0 = Array.isArray(cfg.window) ? cfg.window : ['20:00', '23:00']
-          setWakeFrom(w0[0]); setWakeTo(w0[1])
+          // 多段（2026-11-30）：`windows` 是全量，老配置只有 `window` 时按一段处理。
+          const ws = Array.isArray(cfg.windows) && cfg.windows.length
+            ? cfg.windows.filter((x) => Array.isArray(x) && x.length === 2).map((x) => [String(x[0]), String(x[1])])
+            : []
+          setWakeSegs(ws.length ? ws : [[String(w0[0]), String(w0[1])]])
           // 上网时段：没单独配（null）就是跟着醒来时段，界面上直接显示醒来那两个数。
           const b0 = Array.isArray(cfg.browse?.window) ? cfg.browse.window : w0
           setBrowseFrom(b0[0]); setBrowseTo(b0[1])
@@ -881,41 +960,25 @@
           // 这个标记就留 false —— save() 会拒绝整表提交（见 cfgLoaded 的注释）。
           cfgLoaded.current = true
           // 盘上的值刚灌进界面：这一帧重记基线，不当成「改过了」再写回去（见 cfgLoads）。
-          baselinePending.current = true
-          setCfgLoads((n) => n + 1)
-          // 读全了：之前那句「还没从盘上读全」不再成立，收起来（别的失败原因照留）
-          setSaveFail((m) => (m === CFG_MISSING ? '' : m))
-          // 说话状态：单独取，失败不影响其它卡片
-          jget('/comment').then(setCm).catch(() => {})
-          jget('/at').then(setAtStatus).catch(() => {})
-          // 登录态：失败不打断别处，红条只在明确过期时出现。
-          jget('/bili/state').then(setBiliState).catch(() => {})
-          jget('/reset').then(setResetInfo).catch(() => {})
-          // 主人是谁（uid / 昵称 / 有没有 cookie）。cookie 原文永远不下发。
-          // 「评论开头 @ 你」只从上面的 /config 取，这里不再设：/owner 晚回来时带的是发请求
-          // 那一刻盘上的值，会把用户刚拨过的开关翻回去，自动保存再把旧值写回盘（issue #69）。
-          jget('/owner').then((o) => {
-            setOw(o)
-            setOwMid(String(o?.mid ?? ''))
-            setOwName(String(o?.name ?? ''))
-          }).catch(() => {})
+          // 只有真读到了整份配置才算读全；否则基线不动、发送照样被 CFG_MISSING 挡着。
+          if (cfgOk) {
+            baselinePending.current = true
+            setCfgLoads((n) => n + 1)
+            // 读全了：之前那句「还没从盘上读全」不再成立，收起来（别的失败原因照留）
+            setSaveFail((m) => (m === CFG_MISSING ? '' : m))
+          }
         } catch (e) {
-          setErr(e.message)
+          if (current()) setErr(e.message)
         }
       }, [])
 
       useEffect(() => { load() }, [load])
 
-      // 切到住所页时重读一次她的东西（1.0.5）：她可能刚留下/改了一版，
-      // 而 load() 只在整页打开时跑一次——不重读就得刷新页面才看得见。
       useEffect(() => {
-        if (tab !== 'home') return
-        jget('/works?limit=30').then(setWorks).catch(() => {})
-      }, [tab])
+        void loadTab(tab, tab === 'home')
+      }, [tab, loadTab])
 
-      // 「查多久的记录」改了立刻重列（2026-11-07，用户反馈）。
-      // 以前只 setHistDays，列表要等下一次整页刷新才可能变——而整页刷新又把这个值
-      // 重置回 14，于是「改了没反应、关掉再开还是 14」两件事一起发生。
+      // 查询范围变更后立即刷新列表，并持久化选择。
       const pickHistDays = useCallback(async (v) => {
         const n = Number(v)
         const days = HIST_DAYS_OPTIONS.includes(n) ? n : 14
@@ -933,18 +996,4 @@
         // 先选 90 再选 7，90 那次晚到时下拉框是 7、列表却是 90 天的：readHist 对不上就丢掉（issue #69）。
         // 只读卡片，失败不打断别处，只在这张卡里说没读到。
         await readHist(days, histQRef.current)
-      }, [])
-
-      // 在线状态每 30 秒刷一次；页面在后台就不轮询（省电，也不制造无谓请求）。
-      // 2026-10-23 加：他要能看见「醒了但没做什么」这种状态，而不是只有结果。
-      useEffect(() => {
-        let stop = false
-        const peek = async () => {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-          try { const r = await jget('/status'); if (!stop) setSt(r) }
-          catch { if (!stop) setSt({ phase: 'offline', label: '离线', detail: '服务没开，或者插件没加载' }) }
-        }
-        peek()
-        const t = setInterval(peek, 30_000)
-        return () => { stop = true; clearInterval(t) }
       }, [])

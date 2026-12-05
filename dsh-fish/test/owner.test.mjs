@@ -63,9 +63,34 @@ test('隐私红线不误杀正常说话', () => {
   }
 })
 
-test('screenOutgoing 把隐私命中单独标成 leak（与凭据区分）', () => {
-  assert.equal(screenOutgoing('C:\\Users\\someone\\x.txt').why, 'leak')
-  assert.equal(screenOutgoing('SESSDATA=abc').why, 'secret')
+test('screenOutgoing 先把隐私片段抹掉，抹不掉才拦', () => {
+  const path = screenOutgoing('文件在 C:\\Users\\someone\\x.txt')
+  assert.equal(path.ok, true)
+  assert.equal(path.why, '')
+  assert.equal(path.redacted, true)
+  assert.equal(path.text.includes('〔地址〕'), true)
+  assert.equal(looksLikeLeak(path.text).hit, false)
+
+  // 整句就是一个路径，抹完没有别的话：按拦下处理。
+  const onlyPath = screenOutgoing('C:\\Users\\someone\\x.txt')
+  assert.equal(onlyPath.ok, false)
+  assert.equal(onlyPath.text, '')
+  assert.equal(onlyPath.why, 'leak')
+
+  const secret = screenOutgoing('SESSDATA=abc 我在看这个视频')
+  assert.equal(secret.ok, true)
+  assert.equal(secret.why, '')
+  assert.equal(secret.redacted, true)
+  assert.equal(secret.text.includes('SESSDATA'), false)
+  assert.equal(secret.text.includes('〔凭据〕'), true)
+  assert.equal(secret.text.includes('我在看这个视频'), true)
+
+  // 整句只有凭据，抹完没有别的话：按拦下处理。
+  const onlySecret = screenOutgoing('SESSDATA=abc')
+  assert.equal(onlySecret.ok, false)
+  assert.equal(onlySecret.text, '')
+  assert.equal(onlySecret.why, 'secret')
+
   assert.equal(screenOutgoing('今天风很大。').ok, true)
 })
 

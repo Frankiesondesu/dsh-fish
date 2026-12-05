@@ -77,6 +77,7 @@ function makeDescription() {
     '给 title 和 text 就是留一件（不给 action 也是这个）；做出来的是个文件，就把文件路径一起放进 file。' +
     '改一版给 action:"revise"，title 写原来那件的名字——不用换名字，换名字会另起一件；text 写这一版，新的文件放 file。' +
     `比如 {action:"revise", title:"一盏纸灯", text:"这一版不再把翘起来的那一圈抹平"}。${tail}` +
+    '改一件已经收起来的东西（收尾过的、放下的），默认保持收起来的样子，只算重新登记或改说明；真要接着改就带 reopen:true。' +
     '觉得弄完了给 action:"finish"；不想弄了给 action:"drop" 并说 reason；' +
     '想看看自己留过哪些给 action:"list"。' +
     '这是给你自己的，不是替谁交活：不接活、不报进度；东西只留在家里，{T}想看自己会去看，这里不发出去，也不计分。'
@@ -131,6 +132,10 @@ export function registerMake(ctx, deps = {}) {
         },
         based_on: { type: 'string', description: '要接在哪一件后面（编号或名字）。手上没有就不用给。' },
         new_name: { type: 'boolean', description: '改版时顺手换个名字（默认不换）。' },
+        reopen: {
+          type: 'boolean',
+          description: '改一件已经收尾或放下的东西时，把它重新开成还在弄。不给就是保持原状，这次只算重新登记。',
+        },
         refs: {
           type: 'array',
           items: { type: 'string' },
@@ -193,6 +198,7 @@ export function registerMake(ctx, deps = {}) {
             // revise 是「回去改旧的那件」：名字写错就该报错，不能悄悄当成留了一件新的。
             basedOn: act === 'revise' ? (args?.based_on || args?.title) : args?.based_on,
             newName: act === 'revise' ? Boolean(args?.new_name) : false,
+            reopen: act === 'revise' ? Boolean(args?.reopen) : false,
             refs: Array.isArray(args?.refs) ? args.refs : [],
             versionsPerDay: cfg?.works?.versionsPerDay,
             keepVersions,

@@ -40,13 +40,18 @@ export async function speakOnce(o = {}) {
     if (!text) return { ok: false, said: '', note: '没想好说什么，那就先不说。' }
 
     // 出门前过一道闸：她要说的话里若长得像凭据（cookie / token / sk- / 长随机串），
-    // 一律不发。宁可少说一句，也不把家里钥匙贴到评论区。
+    // 先只抹掉那一段；抹完还命中才整条不发。宁可少说一句，也不把家里钥匙贴到评论区。
     const screened = screenOutgoing(text)
     // 拦下的理由不细说：告诉她"你泄露了路径"等于教会她下次换个写法。
     if (!screened.ok) {
       // 拦下了一次外出（0.9.9 S-A）：只记「有一次」，被拦的那句不落盘。
       await recordGuard(root, 'secret')
       return { ok: false, said: '', note: screened.why === 'leak' ? '这句里有不该说出去的东西。' : '这句先不说了。' }
+    }
+    // 抹过了就留一行日志（不记原文）：事后能看出「那天她说的和发出去的不完全一样」。
+    const safeText = screened.text
+    if (screened.redacted === true) {
+      logLine('info', ['出门前抹掉了一处不该说的', kind], root)
     }
 
     // 给她的话加个称呼：只有评论加，回复别人时不加——那会把别人的楼变成你们的客厅。
@@ -61,8 +66,8 @@ export async function speakOnce(o = {}) {
 
     const r =
       kind === 'reply'
-        ? await postReply({ root, bvid: o.bvid, rootRpid: o.rootRpid, parentRpid: o.parentRpid, text, prefix, client: o.client, dateKey: o.dateKey })
-        : await postComment({ root, bvid: o.bvid, text, prefix, client: o.client, dateKey: o.dateKey })
+        ? await postReply({ root, bvid: o.bvid, rootRpid: o.rootRpid, parentRpid: o.parentRpid, text: safeText, prefix, client: o.client, dateKey: o.dateKey })
+        : await postComment({ root, bvid: o.bvid, text: safeText, prefix, client: o.client, dateKey: o.dateKey })
 
     if (!r.ok) {
       // 2026-11-20（用户 m02056）：发评论/回评论以前一条日志都不留——失败只变成
@@ -72,8 +77,8 @@ export async function speakOnce(o = {}) {
       return { ok: false, said: '', note: softReason(r.why) }
     }
     // 只记长度不记正文：日志会进导出包，她写的话不该以这种形式出去。
-    logLine('info', ['说出去了', kind, `${String(r.sent ?? text).length} 字`], root)
-    return { ok: true, said: r.sent ?? `${prefix}${text}`, note: '说出去了。' }
+    logLine('info', ['说出去了', kind, `${String(r.sent ?? safeText).length} 字`], root)
+    return { ok: true, said: r.sent ?? `${prefix}${safeText}`, note: '说出去了。' }
   } catch (err) {
     // 抛出来的这种最该记：它不是规则拦下的，是代码里出了意外。
     logLine('error', ['说话时抛了异常', String(err?.message ?? err)], root)

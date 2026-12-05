@@ -226,7 +226,13 @@ async function applyVerdict(root, askEv, verdict, { log = () => {} } = {}) {
       const v = askEv?.ask?.value
       if (v && (v.window || Number.isFinite(Number(v.wakesPerDay)))) {
         const patch = {}
-        if (Array.isArray(v.window) && v.window.length === 2) patch.window = v.window
+        if (Array.isArray(v.window) && v.window.length === 2) {
+          patch.window = v.window
+          // 多段（2026-11-30）：她问的是「换一个醒来时段」，改的是第一段；
+          // 别的段是她自己排的，不能因为她问一次就被吞掉。
+          const cur = await loadConfig(root).then((x) => (Array.isArray(x?.config?.windows) ? x.config.windows.slice() : [])).catch(() => [])
+          patch.windows = cur.length ? [v.window, ...cur.slice(1)] : [v.window]
+        }
         if (Number.isFinite(Number(v.wakesPerDay))) patch.wakesPerDay = Number(v.wakesPerDay)
         await updateConfig(patch, root)
         await appendEvent({ type: 'meta', text: `ask-time:${askEv.id} ${JSON.stringify(patch)}` }, ctx, root)
@@ -284,7 +290,7 @@ async function settleAskNow(root, { askId, verdict, reason = '', via = 'ui', now
   if (prior) return { ok: false, why: prior.ask?.via === 'timeout' ? '放了一天没人答，已经记成以后再说了' : '这条已经答过了' }
 
   const { config } = await loadConfig(root)
-  const model = deriveSelfCached(events, { growthDays: config.growthDays })
+  const model = deriveSelfCached(events, { growthDays: config.growthDays, owner: config.owner })
   const word = v === 'approve' ? '可以' : v === 'reject' ? '这次不行' : '以后再说'
   const text = clipText(String(reason ?? '').trim(), 200, '') || word
   // 先让裁决生效，再记「答过了」。反过来的话，配置写不进去也只会回「已经答过了」，再也改不回来，
@@ -354,7 +360,7 @@ export async function markAskDone(root, { askId } = {}) {
   if (doneAsksOf(events).has(id)) return { ok: true, already: true }
   const { config } = await loadConfig(root)
   // fork.31：身份文档的现算一律走缓存版（与 286/559 行同口径）
-  const model = deriveSelfCached(events, { growthDays: config.growthDays })
+  const model = deriveSelfCached(events, { growthDays: config.growthDays, owner: config.owner })
   await appendEvent(
     { type: 'meta', text: `ask-done:${id}` },
     { day: model.day, stage: model.stage, source: 'system' },
@@ -572,7 +578,7 @@ export function registerAsk(ctx, deps = {}) {
         }
 
         const { config } = await loadConfig(root)
-        const model = deriveSelfCached(events, { growthDays: config.growthDays })
+        const model = deriveSelfCached(events, { growthDays: config.growthDays, owner: config.owner })
 
         // 2026-11-21（用户 m03644）：这一问如果是在核对某条旧判断，把那条编号一起记上。
         // 他答了之后 answer 继承这条 refs，`derive.js` 的「被检验」才真的记了一次；

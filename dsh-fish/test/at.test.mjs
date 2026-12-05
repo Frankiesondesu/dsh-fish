@@ -138,7 +138,19 @@ test('repliedToOthers：回主人的不计数', () => {
     { type: 'meta', text: 'creply:2026-11-11 BV1 y 2 other' },
     { type: 'meta', text: 'creply:2026-11-11 BV1 z 3 other' },
   ]
-  assert.equal(repliedToOthers(events), 2)
+  assert.equal(repliedToOthers(events, '2026-11-11'), 2)
+})
+
+test('repliedToOthers：只数今天，不把以前那些天累加进来（issue #196）', () => {
+  const events = [
+    { type: 'meta', text: 'creply:2026-11-16 BV1t2sL6WEQp x 1' },
+    { type: 'meta', text: 'creply:2026-11-20 BV1yYsU63Ejh y 2 owner' },
+    { type: 'meta', text: 'creply:2026-12-03 BV1today a 3 other' },
+  ]
+  // 今天只回过一条；11-16 那条是以前的事，不该天天挂在这行里。
+  assert.equal(repliedToOthers(events, '2026-12-03'), 1)
+  // 换一天就归零——同一句里「今天递了」就是这么算的。
+  assert.equal(repliedToOthers(events, '2026-12-04'), 0)
 })
 
 // ---------------------------------------------------------------- 2026-11-19：@ 的正文与编号

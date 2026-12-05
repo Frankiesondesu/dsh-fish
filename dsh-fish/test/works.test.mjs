@@ -12,6 +12,8 @@
  *   8. 坏账只当空，读永远不抛。
  *   9. file 带进来的文件按解开链接以后的真实路径判：数据目录里面的什么都收（凭据文件除外），
  *      屋外的只收图 / 声音 / 影像；网络共享和设备路径在碰文件系统之前就拒。
+ *  10. 改一件收起来的（收尾/放下）默认保持原状态、不动收尾时刻；要重开得显式给 reopen，
+ *      重开要占「手上两件」的名额（issue #204）。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -364,7 +366,7 @@ test('读回正文不留痕：账里不记，不写事件，桌上不会因此�
     const files = await readdir(root)
     assert.ok(!files.includes('events.jsonl'), '看过的记录不进事件流')
     assert.deepEqual(await worksForDesk(root, { now: NOW + DAY }), {
-      wip: { id: a.id, title: '点开过的', stale: false, kind: 'text' },
+      wip: { id: a.id, title: '点开过的', intent: '', stale: false, kind: 'text' },
     }, '桌上不会因此多摆一行「他看过了」')
   })
 })
@@ -758,5 +760,88 @@ test('文件产物：屋子里的链接指到外面的普通文件，也不收',
     if (!dirLinked && !fileLinked) t.skip('这台机器上建不了链接')
     const files = await worksFiles(root)
     assert.ok(!files.some((f) => /\.(key|json)$/.test(f)), `works/ 里不该有 .key / .json：${files.join(', ')}`)
+  })
+})
+
+// —— 改一件收起来的（2026-12-04，issue #204）——
+// 重新登记成品、只改一句说明，都不是「重开」。以前 revise 无条件写 wip，
+// finishedAt 还留着：账面 wip + 收尾时刻并存，叫醒/身份/交接三处都拿它当没做完。
+
+test('改一件收尾过的：保持收起来，不重开、不动收尾时刻', async () => {
+  await withRoot(async (root) => {
+    const t0 = Date.parse('2026-12-04T10:00:00+08:00')
+    await makeWork(root, { title: '窗', text: '第一版', now: t0, versionsPerDay: 20 })
+    assert.equal((await closeWork(root, { title: '窗', state: 'done', now: t0 + 1000 })).state, 'done')
+
+    // 主人说「把认可的那张重新登记回来」——这条路上来的是 revise
+    const out = await makeWork(root, { title: '窗', text: '重新登记', now: t0 + 2000, versionsPerDay: 20 })
+    assert.equal(out.ok, true, out.note)
+    assert.equal(out.state, 'done', '回执照账说：这件还是收起来的')
+    assert.match(out.note, /重新登记/)
+    assert.match(out.note, /没有重开/)
+
+    const it = findWork((await readWorks(root)).items, '窗')
+    assert.equal(it.state, 'done')
+    assert.equal(it.finishedAt, t0 + 1000, '收尾时刻没被冲掉')
+    assert.equal(Number(it.droppedAt ?? 0), 0)
+    assert.equal(it.versions.length, 2, '版还是真加上去了')
+    // 叫醒那三处读的就是这一条：收起来的不该再变成一张「继续改」的工单
+    assert.equal((await worksForDesk(root, { now: t0 + 3000 })).wip, null)
+  })
+})
+
+test('要重开得明说 reopen：回到还在弄，收尾时刻一起清掉', async () => {
+  await withRoot(async (root) => {
+    const t0 = Date.parse('2026-12-04T10:00:00+08:00')
+    await makeWork(root, { title: '窗', text: '第一版', now: t0, versionsPerDay: 20 })
+    await closeWork(root, { title: '窗', state: 'done', now: t0 + 1000 })
+
+    const out = await makeWork(root, { title: '窗', text: '接着改', reopen: true, now: t0 + 2000, versionsPerDay: 20 })
+    assert.equal(out.state, 'wip')
+    assert.match(out.note, /改了第 2 版/)
+
+    const it = findWork((await readWorks(root)).items, '窗')
+    assert.equal(it.state, 'wip')
+    assert.equal(it.finishedAt, 0, 'wip 配着收尾时刻就是自相矛盾')
+    const desk = await worksForDesk(root, { now: t0 + 3000 })
+    assert.equal(desk.wip?.title, '窗')
+  })
+})
+
+test('放下的那件改一版仍算放下：原因与时刻都不动；reopen 才清掉', async () => {
+  await withRoot(async (root) => {
+    const t0 = Date.parse('2026-12-04T10:00:00+08:00')
+    await makeWork(root, { title: '灯', text: '第一版', now: t0, versionsPerDay: 20 })
+    await closeWork(root, { title: '灯', state: 'dropped', reason: '不想弄了', now: t0 + 1000 })
+
+    const kept = await makeWork(root, { title: '灯', text: '补一句说明', now: t0 + 2000, versionsPerDay: 20 })
+    assert.equal(kept.state, 'dropped')
+    let it = findWork((await readWorks(root)).items, '灯')
+    assert.equal(it.state, 'dropped')
+    assert.equal(it.droppedAt, t0 + 1000)
+    assert.equal(it.droppedReason, '不想弄了')
+    assert.equal((await worksForDesk(root, { now: t0 + 3000 })).wip, null)
+
+    const back = await makeWork(root, { title: '灯', text: '还是想弄', reopen: true, now: t0 + 4000, versionsPerDay: 20 })
+    assert.equal(back.state, 'wip')
+    it = findWork((await readWorks(root)).items, '灯')
+    assert.equal(Number(it.droppedAt ?? 0), 0, '重开之后放下时刻要清掉')
+    assert.equal(it.droppedReason ?? '', '')
+  })
+})
+
+test('重开要占「手上同时两件」的名额', async () => {
+  await withRoot(async (root) => {
+    const t0 = Date.parse('2026-12-04T10:00:00+08:00')
+    // 这一条盯的是「手上几件」那道闸，先把「一天几版」放开，别让它先拦下来。
+    await makeWork(root, { title: '甲', text: '收尾的', now: t0, versionsPerDay: 20 })
+    await closeWork(root, { title: '甲', state: 'done', now: t0 + 1000 })
+    await makeWork(root, { title: '乙', text: '在做', now: t0 + 2000, versionsPerDay: 20 })
+    await makeWork(root, { title: '丙', text: '在做', now: t0 + 3000, versionsPerDay: 20 })
+
+    const out = await makeWork(root, { title: '甲', text: '接着改', reopen: true, now: t0 + 4000, versionsPerDay: 20 })
+    assert.equal(out.ok, false, '已经摊着两件了，不许再摊开第三件')
+    assert.match(out.note, /手上还摊着 2 件/)
+    assert.equal(findWork((await readWorks(root)).items, '甲').state, 'done', '被挡下就不该动账')
   })
 })

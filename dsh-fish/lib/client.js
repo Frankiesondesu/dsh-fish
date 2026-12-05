@@ -405,6 +405,15 @@ window.__ModuleLoader__.load({
       '.dfish h2{margin:0;font-size:16px;font-weight:500;line-height:24px}',
       '.dfish .sub{color:var(--dsw-alias-label-tertiary);font-size:12.5px;line-height:19px;margin:0}',
       '.dfish .card{border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;padding:12px 14px}',
+      '.dfish .webui-entry{display:flex;align-items:center;gap:12px;min-height:78px;padding:14px 16px;border:1px solid var(--dsw-alias-border-l2,#d9dee5);border-radius:8px;color:var(--dsw-alias-label-primary,#222);text-decoration:none;background:var(--dsw-alias-background-primary,transparent);transition:border-color .15s,background .15s}',
+      '.dfish .webui-entry:hover{border-color:#6b9997;background:rgba(15,143,142,.045);text-decoration:none}',
+      '.dfish .webui-entry:focus-visible{outline:2px solid #0f8f8e;outline-offset:3px}',
+      '.dfish .webui-entry-icon{display:grid;place-items:center;flex:0 0 42px;width:42px;height:42px;border-radius:8px;background:rgba(15,143,142,.09);color:#188583}',
+      '.dfish .webui-entry-icon svg{width:24px;height:24px}',
+      '.dfish .webui-entry-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:4px}',
+      '.dfish .webui-entry-title{font-size:14px;font-weight:600;line-height:20px}',
+      '.dfish .webui-entry-detail{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#777);overflow-wrap:anywhere}',
+      '.dfish .webui-entry-arrow{flex:none;font-size:21px;line-height:24px;color:var(--dsw-alias-label-tertiary,#777)}',
       '.dfish details.adv{grid-column:1/-1;margin-top:6px}',
       '.dfish details.adv>summary{cursor:pointer;font-size:12.5px;color:var(--dsw-alias-label-tertiary);list-style:none}',
       '.dfish details.adv>summary::-webkit-details-marker{display:none}',
@@ -436,6 +445,9 @@ window.__ModuleLoader__.load({
       '.dfish .famhd .famname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}',
       '.dfish .famhd .famcnt{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
       '.dfish .famhd.open .famname{color:var(--dsw-alias-label-primary)}',
+      // 族标题右边那颗「补齐」（issue #191 方案 C）：小、克制，跟族标题同一行。
+      '.dfish .famfill{flex:none;height:22px;padding:0 7px;font-size:11px;line-height:20px;border-radius:6px;border:1px solid rgba(128,128,128,.35);background:transparent;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary));cursor:pointer;white-space:nowrap}',
+      '.dfish .famfill:hover{background:rgba(128,128,128,.12);color:var(--dsw-alias-label-primary)}',
       '.dfish .chipsnote{font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary);background:rgba(128,128,128,.07);border-radius:6px;padding:6px 8px;margin:0 0 4px}',
       '.dfish pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,inherit);font-family:ui-monospace,Consolas,monospace}',
       '.dfish .empty{color:var(--dsw-alias-label-tertiary);font-size:13px;margin:0}',
@@ -570,7 +582,87 @@ window.__ModuleLoader__.load({
       '.dfish .qrbtns button{height:30px;padding:0 14px;font-size:13px;border-radius:8px}',
       '.dfish .qrbtns button.go{background:var(--dsw-alias-state-business-primary);border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-label-primary-inverted,#fff)}',
       '.dfish .qrbtns button.go:hover:not(:disabled){opacity:.9;color:var(--dsw-alias-label-primary-inverted,#fff);border-color:var(--dsw-alias-state-business-primary)}',
+      // 看过的视频：两列大图卡片（2026-12-01，用户要求参考 dsh-bili-scroll）。
+      // 按天分块，每块内部是 16:9 封面 + 两行标题 + 来路/UP 的网格。
+      // 封面用 aspect-ratio 撑住高度，取不到图时那一格留灰底——不会把整行拽塌。
+      '.dfish .histdays{display:flex;flex-direction:column;gap:16px;margin:2px 0}',
+      '.dfish .histday{min-width:0}',
+      '.dfish .histdayhd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 7px;padding:0 0 5px;border-bottom:.5px solid var(--dsw-alias-border-l2);font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary)}',
+      '.dfish .histdayhd b{font-weight:600;font-size:12.5px;letter-spacing:.02em;font-variant-numeric:tabular-nums}',
+      '.dfish .histgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}',
+      '.dfish .histcard{display:flex;flex-direction:column;min-width:0;overflow:hidden;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:rgba(128,128,128,.04);color:inherit;text-decoration:none;transition:border-color .15s,background .15s}',
+      '.dfish .histcard:hover{border-color:var(--dsw-alias-state-business-primary);background:rgba(128,128,128,.08);color:inherit;text-decoration:none}',
+      '.dfish .histcard:hover .histtitle{text-decoration:underline}',
+      '.dfish .histcoverwrap{display:block;position:relative;aspect-ratio:16/9;background:rgba(128,128,128,.14);overflow:hidden}',
+      '.dfish .histcover{display:block;width:100%;height:100%;object-fit:cover}',
+      '.dfish .histbody{display:flex;flex-direction:column;gap:6px;padding:8px 10px 10px;min-width:0}',
+      '.dfish .histtitle{font-size:13px;line-height:19px;font-weight:500;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}',
+      '.dfish .histsub{display:flex;align-items:center;gap:6px;min-width:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.dfish .histsub .tag{margin-left:0;flex:0 0 auto}',
+      '.dfish .histup{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      // 「看过画面」是三种来路里最实的一种，卡片上给它一点颜色；另两种保持灰。
+      '.dfish .histhow.watch{color:var(--dsw-alias-state-business-primary);border-color:var(--dsw-alias-state-business-primary)}',
+      // 手机窄屏（2026-12-01，用户要求：只在手机尺寸下变，电脑端一模一样）。
+      // 走 @media 而不是 container：dsh-Go 的网页版就是把官方 UI 铺在整个 WebView 里，
+      // 视口宽就是内容宽；桌面端超过 600 一行都不命中，样式与原来逐字相同。
+      // 触控尺寸：宿主在「手机布局 + 粗指针」下会给 button/select/input 兜 44×44，
+      // 这里自己先抬到 38–40，普通手机浏览器里也不至于太小；开关单独退出那条规则
+      // （data-dsh-adapt="off"，见 03-widgets-header.js），否则 40×22 的胶囊会被撑成方块。
+      '@media (max-width: 600px){' + [
+        '.dfish{gap:12px}',
+        '.dfish .page{grid-template-columns:minmax(0,1fr);gap:12px}',
+        '.dfish .card{padding:11px 12px}',
+        '.dfish .tabs{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch}',
+        '.dfish .tabs::-webkit-scrollbar{display:none}',
+        '.dfish .tabs .grow{display:none}',
+        '.dfish .tab{flex:0 0 auto;height:36px;padding:0 13px;font-size:13px}',
+        '.dfish .grid2{grid-template-columns:minmax(0,1fr)}',
+        '.dfish .kv{grid-template-columns:auto minmax(0,1fr);gap:4px 10px}',
+        '.dfish .form label{flex-direction:column;align-items:flex-start;gap:5px}',
+        // 输入框的 width:100% 要配 border-box，否则 padding 和描边会把它顶出卡片右边。
+        '.dfish input[type=text],.dfish input[type=number],.dfish input[type=time],.dfish input[type=date],.dfish select{box-sizing:border-box}',
+        '.dfish input[type=text]{min-width:0;width:100%;height:38px;font-size:16px}',
+        '.dfish input[type=number]{width:76px;height:38px;font-size:16px}',
+        '.dfish input[type=time]{height:38px;font-size:16px}',
+        '.dfish input[type=date]{height:38px;font-size:16px;max-width:100%}',
+        '.dfish select{height:38px;font-size:16px;max-width:100%}',
+        '.dfish textarea{min-height:88px;font-size:16px;line-height:22px}',
+        '.dfish button{height:38px;padding:0 12px}',
+        '.dfish .sw{width:46px;height:28px}',
+        '.dfish .sw .knob{width:22px;height:22px}',
+        '.dfish .sw.on .knob{left:20px}',
+        '.dfish .step{width:38px;height:38px;font-size:16px}',
+        '.dfish .chip{height:32px;padding:0 11px;font-size:12.5px}',
+        '.dfish .pager button{height:32px}',
+        '.dfish .seg>button{height:32px}',
+        '.dfish .go{height:38px}',
+        '.dfish .faq-btn{height:40px}',
+        '.dfish details.adv>summary{min-height:36px;line-height:36px}',
+        // 看过的视频：两列在 390 宽时每张只剩 ~170px，标题和来路标签挤成一团，回落单列。
+        '.dfish .histgrid{grid-template-columns:minmax(0,1fr);gap:10px}',
+        '.dfish .histtitle{font-size:13.5px;line-height:20px}',
+        // 日期头那颗「只看这天」写的是行内 style（22px），要 !important 才抬得动。
+        '.dfish .histdayhd button{height:32px!important;padding:0 10px!important;font-size:12px!important}',
+        // 六列固定表：不缩字，改成整表横向滑动（外层就是 overflowX:auto 的盒子）。
+        '.dfish .pressure-table{min-width:520px;table-layout:auto}',
+        // 图表的 viewBox 是 680–750 宽，硬缩到 390 时轴字只剩 6–7px；给一条横向滑动的地板。
+        '.dfish .chartscroll{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch}',
+        '.dfish .chartscroll>svg{min-width:620px}',
+        // 月历：30px 格子排成 222px 宽在手机上够用但难点；窄屏撑满一行、格子抬到 34。
+        '.dfish .calwrap{display:block!important;width:100%;box-sizing:border-box}',
+        '.dfish .cal{grid-template-columns:repeat(7,minmax(0,1fr))!important;width:100%}',
+        '.dfish .cal>button{height:34px!important;line-height:34px!important}',
+        '.dfish .qrovl{padding:12px}',
+        '.dfish .qrcard{padding:16px 14px 12px}',
+        '.dfish .qrbtns button{height:40px}',
+      ].join('') + '}',
     ].join('\n')
+
+    // 图表在窄屏下不缩字，改成一条可横向滑动的画布（2026-12-01，手机适配）。
+    // 包一层 div 而不是给 svg 加 overflow：svg 自己的 overflow 不产生滚动条。
+    function chartBox(svg) {
+      return h('div', { className: 'chartscroll' }, svg)
+    }
 
     function useStyleOnce() {
       useEffect(() => {
@@ -673,6 +765,7 @@ window.__ModuleLoader__.load({
         }, String(d)))
       }
       return h('div', {
+        className: 'calwrap',
         style: {
           display: 'inline-block', marginTop: '6px', padding: '8px 10px',
           border: '1px solid rgba(128,128,128,.28)', borderRadius: '8px',
@@ -710,6 +803,7 @@ window.__ModuleLoader__.load({
           h('button', { disabled: o.busy || !month, title: o.nextTitle, onClick: () => o.setMonth(calShiftMonth(month, 1)) }, '›'),
           h('button', { disabled: o.busy || !days.length, title: o.recentTitle, onClick: () => o.setMonth(calMonthOf(days[0])) }, '最近')),
         h('div', {
+          className: 'cal',
           style: {
             display: 'grid', gridTemplateColumns: 'repeat(7, 30px)',
             gap: '2px', marginTop: '6px', alignItems: 'center',
@@ -748,6 +842,10 @@ window.__ModuleLoader__.load({
     }
     function qStability(v) {
       if (!v) return '—'
+      // 2026-11-30（外部反馈「设置页还是 18 秒」）：稳定要跑 24 次全量派生，
+      // 现在不在请求里现算了——先给上一份，或者让后台算完再回来。
+      // 那两种情况都不是「样本不够」，不能印成「还没攒到判断」。
+      if (v.pending) return '正在量（后台算，不挡页面；过一会儿再打开就有数）'
       const band = bandOf(v && v.band)
       // 2026-10-27（用户 m06350）：能测出来的时候，数字和判读一起给——只印那句
       // 「长在这些事上，抽掉一条少一块」，用户看不出到底是多少，以为没测。
@@ -947,6 +1045,9 @@ window.__ModuleLoader__.load({
       const [mapUrl, setMapUrl] = useState('')
       const [mapErr, setMapErr] = useState('')
       const [toolsAllowText, setToolsAllowText] = useState('')
+      // 白名单里那些工具的处境句草稿（2026-12-05，issue #208）：一行一条 `名字=一句话`。
+      // 只影响她读到的处境，不改变能调什么。
+      const [toolsHintsText, setToolsHintsText] = useState('')
       const [toolsRestrict, setToolsRestrict] = useState(true)
       // 白名单草稿态（2026-10-24，用户要求）：输入框里的字先不提交，
       // 点「保存设置」才写盘——否则敲一半就被页面其它地方的保存带上去，拼错一个字母整条收窄失效。
@@ -987,6 +1088,10 @@ window.__ModuleLoader__.load({
       const [note, setNote] = useState('')
       // 设置界面重做（2026-10-23）：当前页 + 新增的几个环境项
       const [tab, setTab] = useState('now')
+      // 连续记忆开关（默认关）与判决账；都放 tab 后，保住按下标找 tab 的测试（2026-12-05）。
+      const [soulOn, setSoulOn] = useState(false)
+      const [decisions, setDecisions] = useState(null)
+      const [decisionsBusy, setDecisionsBusy] = useState(false)
       const [pressure, setPressure] = useState(null)
       const [structureExperiment, setStructureExperiment] = useState({})
       const [requestExperiment, setRequestExperiment] = useState({})
@@ -1045,8 +1150,15 @@ window.__ModuleLoader__.load({
       // 记忆图的地址：只在打开「记忆」那一页时取（回环小站的端口可能回退到随机端口，
       // 所以不能像原来那样把 17322 写死在链接里）。小站是插件启动时异步监听的，
       // 头一秒可能还没起来——那就再问几次，别让人卡在「没起来」那一行上。
+      // 2026-12-03：地址里带着这次启动的口令（lib/mapserve.js），插件重启以后旧地址就作废了。
+      // 所以一离开「记忆」页就把地址扔掉，下次进来现取一份，不让人点着一个过期的链接撞 403。
       useEffect(() => {
-        if (tab !== 'memory' || mapUrl) return
+        if (tab !== 'memory') {
+          setMapUrl('')
+          setMapErr('')
+          return
+        }
+        if (mapUrl) return
         let alive = true
         let timer = null
         let tries = 0
@@ -1159,6 +1271,7 @@ window.__ModuleLoader__.load({
       // 可以让她看标题、看画面，但不想让她把整条视频的台词读下来。
       const [subOn, setSubOn] = useState(true)
       const [browsePerDay, setBrowsePerDay] = useState(1)
+      const [browsePendingDays, setBrowsePendingDays] = useState(7) // issue #208：默认 7，服务端夹到 1–60
       const [browseTopN, setBrowseTopN] = useState(4)
       const [browseDanmaku, setBrowseDanmaku] = useState(6)
       // 请求节奏（issue #5）：服务器/机房 IP 需要放慢，家宽可以更快
@@ -1189,9 +1302,23 @@ window.__ModuleLoader__.load({
       // 0 = 不开。填了端口就当场起来（/config 的保存分支会热更新），不用重启。
       const [bridgePort, setBridgePort] = useState(0)
       const [bridgeUrlLive, setBridgeUrlLive] = useState('')
+      // 桥建会话的目录（1.1.4）：列在这里的目录里，桥直接 append 的 kind:user 会被认领并记账。
+      const [bridgeDirsText, setBridgeDirsText] = useState('')
+      // 群聊场景隐私保护（2026-12-04，用户 m01166）：`null` = 没配过（按自动走），true/false = 他说了算。
+      // privAuto 是服务端算好的「自动会不会开」，只在 privShared 为 null 时用来决定开关的亮灭。
+      const [privShared, setPrivShared] = useState(null)
+      const [privOnlyGroup, setPrivOnlyGroup] = useState(false)
+      const [privAuto, setPrivAuto] = useState(false)
+  // 1.1.4（用户 m04091）：在说话、却没被认成她的会话。只在设置页提示，不进事件流。
+  const [unclaimed, setUnclaimed] = useState([])
+  // 1.1.4：一次性提示（升级后第一次打开插件页看一次）。
+  const [notices, setNotices] = useState([])
       // 时段（2026-10-23 加）：醒来 / 上网 / 说话，三段各自可调
-      const [wakeFrom, setWakeFrom] = useState('20:00')
-      const [wakeTo, setWakeTo] = useState('23:00')
+      // 醒来时段可以是多段（2026-11-30，用户 m01985）：中午一段、晚上一段，
+      // 各段按长度分配定时醒来。第一段同时写回老字段 `window`，老读取点照旧。
+      const [wakeSegs, setWakeSegs] = useState([['20:00', '23:00']])
+      // 改一段里的开始（k=0）或结束（k=1）
+      const setWakeSegAt = (i, k, v) => setWakeSegs((list) => list.map((s, j) => (j === i ? (k === 0 ? [v, s[1]] : [s[0], v]) : s)))
       // 上网时段没单独配 = 跟着醒来时段（issue #86 第 2 条），所以初值就是醒来那两个数
       const [browseFrom, setBrowseFrom] = useState('20:00')
       const [browseTo, setBrowseTo] = useState('23:00')
@@ -1200,6 +1327,10 @@ window.__ModuleLoader__.load({
       // 重置
       const [resetInfo, setResetInfo] = useState(null)
       const [resetAsk, setResetAsk] = useState(false)
+      // 2026-11-28（外部报告）：重开的回执与「排好了、还没搬」的状态。
+      // 回执原来走页顶的 note（数据页最后一张卡，滚不到）——现在放进重置卡里。
+      const [resetMsg, setResetMsg] = useState(null) // { tone: 'ok' | 'warn' | 'err', text }
+      const [resetPending, setResetPending] = useState(null)
       // 导入别人养过的大肥鱼（2026-10-27，用户 m03170）
       const [importInfo, setImportInfo] = useState(null)
       const [importText, setImportText] = useState('')
@@ -1408,15 +1539,16 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!diaryCur || diaryCache.current[diaryCur] !== undefined) return undefined
         let dead = false
+        const cache = diaryCache.current
         jget(`/diary?day=${diaryCur}`)
           .then((r) => {
-            if (dead) return
-            diaryCache.current[diaryCur] = r?.text ?? ''
+            if (dead || cache !== diaryCache.current) return
+            cache[diaryCur] = r?.text ?? ''
             setDiaryTick((n) => n + 1)
           })
           .catch(() => {})
         return () => { dead = true }
-      }, [diaryCur])
+      }, [diaryCur, diary])
 
       useEffect(() => {
         if (!zoom) return undefined
@@ -1517,6 +1649,14 @@ window.__ModuleLoader__.load({
       const histQTimer = useRef(null)
       const [histBusy, setHistBusy] = useState(false)
       const [histHint, setHistHint] = useState('')
+      const tabRef = useRef(tab)
+      tabRef.current = tab
+      const tabLoads = useRef({})
+      // 2026-12-04（issue #184）：判断漂移那三个体检值已经从 /state 拆到 /quality，只跟着
+      // 「状态」页签取。它不并进 state——state 的身份要留给自动保存那个 effect 比依赖，
+      // 每次替它换壳会被当成「设置变了」；渲染那侧用 `quality ?? s.quality` 取。
+      // 位置放在最后一个 useState 之后：客户端测试按 useState 的下标塞初始值，插在中间会全错位。
+      const [quality, setQuality] = useState(null)
 
       // 读一次「看过的视频」（issue #69）。回来时天数已经换了（在路上时用户又选了别的）就丢掉，
       // 别盖住新选的列表；当前这个天数没读到、列表里也不是这个天数的，就记下原因。
@@ -1549,48 +1689,136 @@ window.__ModuleLoader__.load({
         }, 300)
       }
 
-      const load = useCallback(async () => {
+      const loadTab = useCallback((id, force = false) => {
+        const cached = tabLoads.current[id]
+        if (cached?.pending) return cached.pending
+        if (!force && cached && Date.now() - cached.at < 30_000) return Promise.resolve()
+        const entry = { at: 0, pending: null }
+        tabLoads.current[id] = entry
+        const current = () => tabLoads.current[id] === entry
+        let failed = false
+        const get = (path, apply) => jget(path).then((r) => current() ? apply(r) : undefined).catch(() => { failed = true })
+        const tasks = []
+        if (id === 'now') {
+          tasks.push(get('/rules', setRules), get('/away', setAway))
+          // 2026-12-04（issue #184）：这三个体检值只有「状态」页签里那一块看得见，
+          // 服务端已经从 /state 拆到 /quality——页签一打开才取，不跟着首屏一起等。
+          // 稳定那一项是后台算的，首轮多半只回「正在量」；拆出来之后没人替它重取，不补这一下
+          // 就得重新点一次页签才看得到数（以前挂在首屏，翻到这一页时后台早算完了）。
+          // 隔两秒再取，最多三轮；页签换走或重读盘之后登记表一换，旧的回包自己作废。
+          const readQuality = (tries = 0) => jget('/quality').then((r) => {
+            if (!current()) return
+            setQuality(r)
+            if (r?.stability?.pending && tries < 3) {
+              window.setTimeout(() => { if (current()) void readQuality(tries + 1) }, 2000)
+            }
+          }).catch(() => { failed = true })
+          tasks.push(readQuality())
+        }
+        if (id === 'home') {
+          tasks.push(get('/beliefs', setBeliefs), get('/home', setHome),
+            get('/inbox?limit=60', setInbox), get('/works?limit=30', setWorks),
+            get('/ask', setAsks), get('/dream', setDreams), get('/diary', (d) => {
+              setDiary(d)
+              for (const it of d?.items ?? []) diaryCache.current[it.date] = it.text
+              if (!diaryLoaded.current) { setDiaryDay(0); diaryLoaded.current = true }
+            }))
+        }
+        if (id === 'bili') {
+          tasks.push(get('/browse', setBrowse), get('/risk', setRisk), get('/away', setAway),
+            get('/comment', setCm), get('/at', setAtStatus), get('/bili/state', setBiliState),
+            get('/owner', (o) => { setOw(o); setOwMid(String(o?.mid ?? '')); setOwName(String(o?.name ?? '')) }),
+            readHist(histDaysRef.current, histQRef.current))
+        }
+        if (id === 'memory') tasks.push(get('/memory', setMem))
+        if (id === 'outing') tasks.push(get('/outing', setOuting), get('/possession', setPossess))
+        if (id === 'data') {
+          tasks.push(get('/paths', setDataPaths), get('/backup/auto', setAutoState), get('/cloud', setCloudState),
+            get('/reset', (i) => { setResetInfo(i); setResetPending(i?.pending ?? null) }),
+            get('/log?lines=40', setLogTail), get('/decisions?days=7', setDecisions),
+            get('/reports', async (r) => {
+              setReports(r)
+              if (r.dates?.length) {
+                const latest = await jget(`/reports?date=${r.dates[0]}`)
+                if (current()) setReports(latest)
+              }
+            }), get('/move', (mv) => {
+              setMoveInfo(mv)
+              if (mv?.sizing) window.setTimeout(() => { if (current()) void get('/move', setMoveInfo) }, 4000)
+            }))
+        }
+        if (id === 'env' || id === 'grow') {
+          const markToolsFail = () => { if (current()) setToolsLoad((v) => (v === 'ok' ? v : 'fail')) }
+          tasks.push(jget('/tools').then((r) => {
+            if (!current()) return
+            if (!r) { failed = true; return markToolsFail() }
+            setToolsKnown(Array.isArray(r.known) ? r.known : null)
+            setToolsOwnLayer(Array.isArray(r.ownLayer) ? r.ownLayer : [])
+            setToolsHerTools(Array.isArray(r.herTools) ? r.herTools : [])
+            setToolsHerScene(Array.isArray(r.herSceneTools) ? r.herSceneTools : [])
+            setToolsBlocked(Array.isArray(r.blocked) ? r.blocked : [])
+            setToolsAllowNow(Array.isArray(r.allowNow) ? r.allowNow : null)
+            setToolsEffective(Array.isArray(r.effective) ? r.effective : null)
+            setToolsRunKnown(Object.prototype.hasOwnProperty.call(r, 'allowNow'))
+            setToolsSkippedSure(typeof r.skippedSure === 'boolean' ? r.skippedSure : null)
+            setToolsLoad('ok')
+          }).catch(() => { failed = true; markToolsFail() }))
+        }
+        entry.pending = Promise.all(tasks).then(() => {
+          if (!failed) entry.at = Date.now()
+        }).finally(() => { entry.pending = null })
+        return entry.pending
+      }, [])
+
+      const load = useCallback(async (clearData = false) => {
         setErr('')
         // 重新读盘之后要重新记基线（撤销 / 刷新都走这里）。
         baselinePending.current = true
-        // 工具名单（2026-11-04，issue #20）：以前只在点「保存设置」时才拉一次，
-        // 于是页面一打开，分组清单永远是空的——用户看不出这台机器上到底有哪些工具，
-        // 也看不出哪几个真被挡过。这里跟其它只读卡片一样静默失败，不影响别处。
-        // 放在最前面单独发：排在 /state、Promise.all 后面时，前面哪一个失败它就不发，
-        // 工具卡会一直停在「读取中」。
-        const markToolsFail = () => setToolsLoad((v) => (v === 'ok' ? v : 'fail'))
-        jget('/tools').then((r) => {
-          // 回了个空体也算没读到（之前读到过就留着那份）。
-          if (!r) return markToolsFail()
-          setToolsKnown(Array.isArray(r.known) ? r.known : null)
-          setToolsOwnLayer(Array.isArray(r.ownLayer) ? r.ownLayer : [])
-          setToolsHerTools(Array.isArray(r.herTools) ? r.herTools : [])
-          setToolsHerScene(Array.isArray(r.herSceneTools) ? r.herSceneTools : [])
-          setToolsBlocked(Array.isArray(r.blocked) ? r.blocked : [])
-          setToolsAllowNow(Array.isArray(r.allowNow) ? r.allowNow : null)
-          setToolsEffective(Array.isArray(r.effective) ? r.effective : null)
-          setToolsRunKnown(Object.prototype.hasOwnProperty.call(r, 'allowNow'))
-          setToolsSkippedSure(typeof r.skippedSure === 'boolean' ? r.skippedSure : null)
-          setToolsLoad('ok')
-        }).catch(markToolsFail)
+        // 换掉请求登记表，旧请求晚到时不能重新灌回重读前的数据。
+        tabLoads.current = {}
+        const generation = tabLoads.current
+        const current = () => tabLoads.current === generation
+        histSeq.current += 1
+        reportSeq.current += 1
+        if (clearData) {
+          diaryCache.current = {}
+          diaryLoaded.current = false
+          histShown.current = null
+          setHist({ groups: [], total: 0 })
+          setHistErr('')
+          setHistBusy(false)
+          setBeliefs(null); setDiary(null); setHome(null); setInbox(null)
+          setWorks(null); setWorkOpen(null); setAsks(null); setDreams(null)
+          setBrowse(null); setMem(null); setOuting(null); setPossess(null)
+          setQuality(null)
+          setReports({ dates: [], date: null, md: '' })
+        }
+        void loadTab(tabRef.current, true)
+        jget('/state').then((r) => { if (current()) setState(r) }).catch((e) => { if (current()) setErr(String(e?.message || e)) })
+        jget('/notices').then((r) => { if (current()) setNotices(Array.isArray(r?.list) ? r.list : []) }).catch(() => {})
+        jget('/unclaimed').then((u) => { if (current()) setUnclaimed(Array.isArray(u?.list) ? u.list : []) }).catch(() => {})
+        jget('/avatar/info').then((r) => {
+          if (!current()) return
+          setAvatarPresent(Boolean(r?.present))
+          setAvatarBytes(Number(r?.bytes) || 0)
+        }).catch(() => {})
         try {
-          const s = await jget('/state')
-          setState(s)
-          setAbsent(Number(s.config?.absenceAfterDays ?? 2))
+          // 整份配置独立应用；状态和页签读不到也不阻止它，读不全仍禁止整表保存。
+          const c = await jget('/config')
+          if (!current()) return
+          const cfgOk = Boolean(c && c.config && typeof c.config === 'object' && !Array.isArray(c.config))
+          if (!cfgOk) { failSave(CFG_MISSING); return }
+          const cfg = c.config
           // 刚点过日记开关就别用服务端的旧值把它压回去（下面的 patchDiary 已经存过盘了）
           if (!diaryPending.current && Date.now() - diaryTouchedAt.current > 3000) {
             // 服务端没给这个字段（undefined）不等于 false，别把空值当成「关掉」写回界面
-            const dv = s.config?.diary?.visible
-            const de = s.config?.diary?.enabled
+            const dv = cfg.diary?.visible
+            const de = cfg.diary?.enabled
             if (typeof dv === 'boolean') setDiaryVisible(dv)
             if (typeof de === 'boolean') setDiaryEnabled(de)
           }
-          setWakes(Number(s.config?.wakesPerDay ?? 1))
-          setQuietMin(Number(s.config?.daily?.quietMin ?? 10))
-          setEventsPerDay(Number(s.config?.daily?.events ?? 1))
-          setQuestionsPerDay(Number(s.config?.daily?.questions ?? 1))
           // 主动说话（.dev 专属）：没这个字段就是没开过，保持默认关闭。
-          const pr = s.config?.proactive
+          const pr = cfg.proactive
           if (pr && typeof pr === 'object') {
             setProactiveOn(pr.enabled === true)
             setProactiveMax(Number(pr.maxPerDay ?? 2))
@@ -1604,103 +1832,35 @@ window.__ModuleLoader__.load({
             setProactiveTools(Array.isArray(pr.sendTools) ? pr.sendTools.join(', ') : '')
             setProactiveCompact(pr.foldSilent !== false)
             setProactiveSeen(pr.idleCountsSeen !== false)
-    setDoingOn(pr.allowDoing === true)
-    setInterestGateOn(pr.interestGate === true)
-    setDoingPerDay(Number(pr.consumePerDay ?? 1))
-    setDoingPerWeek(Number(pr.consumePerWeek ?? 3))
-            setWorksVersionsPerDay(Number(s.config?.works?.versionsPerDay ?? 2))
-            setWorksKeepVersions(s.config?.works?.keepVersions !== false)
+            setDoingOn(pr.allowDoing === true)
+            setInterestGateOn(pr.interestGate === true)
+            setDoingPerDay(Number(pr.consumePerDay ?? 1))
+            setDoingPerWeek(Number(pr.consumePerWeek ?? 3))
+            setWorksVersionsPerDay(Number(cfg.works?.versionsPerDay ?? 2))
+            setWorksKeepVersions(cfg.works?.keepVersions !== false)
             setDoingClasses(Object.entries(pr.toolClasses && typeof pr.toolClasses === 'object' ? pr.toolClasses : {})
               .map(([k, v]) => `${k}=${v}`).join('\n'))
           }
-          setDriveOn(s.config?.drive?.enabled !== false)
-          setInterestOn(s.config?.interest?.enabled !== false)
-          setDreamEnabled(s.config?.dream?.enabled !== false)
-          setCueOn(s.config?.cue?.enabled !== false)
-          setSelfWakeOn(s.config?.memory?.selfWake !== false)
-          setEchoOn(s.config?.memory?.echo !== false)
-
-          // 不再拉 /events（2026-11-02，用户 m00335）：这里取回来的 e.rows 只进了
-          // setEvents，全文件没有一处渲染它——每 30 秒白拉 25 条事件（九成是后台记账）。
-          // 想看账本原文去「数据」页，那里给的是路径，不靠这条轮询。
-          const [b, d, c, br, ib, hm, pth] = await Promise.all([
-            jget('/beliefs'),
-            jget('/diary'),
-            jget('/config'),
-            jget('/browse'),
-            jget('/inbox?limit=60').catch(() => null),
-            jget('/home').catch(() => null),
-            jget('/paths').catch(() => null),
-          ])
-          setBeliefs(b)
-          setDiary(d)
-          // 首天正文随 /diary 一起回来了，先灌进翻页缓存（省一次往返）。
-          for (const it of d?.items ?? []) diaryCache.current[it.date] = it.text
-          // 只有第一次载入才跳到最新一天：30 秒轮询不该把人正在看的那页弹走。
-          if (!diaryLoaded.current) {
-            setDiaryDay(0)
-            diaryLoaded.current = true
-          }
-          setBrowse(br)
-          setInbox(ib)
-          setHome(hm)
-          setDataPaths(pth)
-          // 迁移工作区：只读她现在住哪、有多少东西（失败就只显示按钮，不影响别处）
-          jget('/move').then(setMoveInfo).catch(() => {})
-          // 自动备份现在攒了几份（失败就当还没攒过）
-          jget('/backup/auto').then(setAutoState).catch(() => {})
-          // 出门：现在在哪、有哪些工作区可去、说明卡确认过没有（失败就只显示空页）
-          jget('/outing').then(setOuting).catch(() => {})
-          // 云端备份（2026-11-14，用户 m01090）：目标、口令状态、上次推到哪。
-          jget('/cloud').then(setCloudState).catch(() => {})
-          // 请神：现在上身在哪条、哪些对话可以请（失败就只显示空卡）
-          jget('/possession').then(setPossess).catch(() => {})
-          // 请求事件：她问过什么、哪些还没答（失败就只显示空卡）
-          jget('/ask').then(setAsks).catch(() => {})
-          // 梦（本机实验）：公开版这条路由直接 404，失败就当没有这张卡
-          jget('/dream').then(setDreams).catch(() => {})
-          // 上下文与记忆：单独取，失败不影响其它卡片
-          jget('/memory').then(setMem).catch(() => {})
-          // 她以前看过什么 / 风控状态：都是只读，失败不影响其它卡片
-          // 天数走 ref：load() 的依赖是空数组，读 state 只会读到挂载时那个值。
-          // 晚到、失败怎么处理见 readHist（issue #69）。
-          readHist(histDaysRef.current)
-          jget('/risk').then(setRisk).catch(() => {})
-          jget('/away').then(setAway).catch(() => {})
-          // 头像元信息（有没有、多大）。没有就是空圈，不回落任何内置图。
-          jget('/avatar/info').then((r) => {
-            setAvatarPresent(Boolean(r && r.present))
-            setAvatarBytes(Number(r && r.bytes) || 0)
-          }).catch(() => {})
-          // 规则与解禁（R3）：失败不影响其它卡片
-          jget('/rules').then(setRules).catch(() => {})
-          // 运行日志：失败就当没这回事（日志本身坏了不该拖垮设置页）
-          jget('/log?lines=40').then(setLogTail).catch(() => {})
-          // 她的东西（1.0.4）：只读清单，失败就当这栏还没东西。
-          jget('/works?limit=30').then(setWorks).catch(() => {})
-          // 报告：先拿日期列表，再取最新那天的正文（失败不影响其它卡片）
-          jget('/reports').then(async (r) => {
-            if (!r.dates?.length) return setReports(r)
-            const one = await jget(`/reports?date=${r.dates[0]}`)
-            setReports(one)
-          }).catch(() => {})
-          const cfg = c.config || {}
+          // 2026-11-28：/config 回的是 `{config, file}`。要是空体、坏 JSON 或是别的形状，
+          // `c.config` 就不在——这时候界面只能停在初值上。这种情况**不许当成「读全了」**：
+          // 不计数、把原因摆在设置页上（CFG_MISSING），自动保存也会被它挡住，
+          // 免得拿界面上的初值去盖掉盘上的设置（用户看到的就是「设置全变回默认」）。
           setAbsent(Number(cfg.absenceAfterDays ?? 2))
           setWakes(Number(cfg.wakesPerDay ?? 1))
           setQuietMin(Number(cfg.daily?.quietMin ?? 10))
           setEventsPerDay(Number(cfg.daily?.events ?? 1))
           setQuestionsPerDay(Number(cfg.daily?.questions ?? 1))
           setAvoidText(((cfg.avoid?.keywords) || []).join('，'))
-          setWorldCity(String(cfg.world?.city ?? ''))
-          // 2026-11-07（用户反馈 + m00365）：拆成两颗开关，各读各的闸门。
-          // bili.enabled 管「她自己能不能出门看」；browse.enabled 管「家里会不会按时间替她逛」。
-          // 以前合成一颗，关掉之后她照样能翻（甚至能看画面），用户看到的就是一颗假开关。
+          setWorldCity(String(cfg.world?.city ?? '')) // fork：her_world 的城市，上游删了但 UI 还在
+          // 两颗开关各读各的闸门（m00365）：bili 管她自己能不能看，browse 管家里按不按时间替她逛；
+          // 合成一颗时关掉仍照样能翻，用户看到的是假开关。
           setBiliOn(cfg.bili?.enabled !== false)
           setSubOn(cfg.bili?.sub !== false)
           // 一次读多少：老配置里没有这一项 = 'page'（最省的那档）。
           setSubRead(cfg.bili?.read === 'whole' ? 'whole' : 'page')
           setBrowseOn(cfg.browse?.enabled !== false)
           setBrowsePerDay(Number(cfg.browse?.perDay ?? 1))
+          setBrowsePendingDays(Number(cfg.browse?.pendingDays ?? 7) || 7)
           setBrowseTopN(Number(cfg.browse?.topN ?? 4))
           setBrowseDanmaku(Number(cfg.browse?.danmaku ?? 6))
           setBiliMinGap(Number(cfg.bili?.minIntervalMs ?? 800))
@@ -1711,6 +1871,7 @@ window.__ModuleLoader__.load({
           setCueOn(cfg.cue?.enabled !== false)
           setSelfWakeOn(cfg.memory?.selfWake !== false)
           setEchoOn(cfg.memory?.echo !== false)
+          setSoulOn(cfg.soul?.enabled === true)
           setNotifyOn(cfg.notify?.enabled === true)
           setCommentOn(cfg.comment?.enabled === true)
           setCommentPerDay(Number(cfg.comment?.perDay ?? 1))
@@ -1722,6 +1883,15 @@ window.__ModuleLoader__.load({
           setAtOwner(cfg.comment?.atOwner !== false)
           setCommentScanMin(Number(cfg.comment?.scanEveryMin ?? 30))
           setBridgePort(Number(cfg.bridge?.port ?? 0))
+          setBridgeDirsText((Array.isArray(cfg.bridge?.dirs) ? cfg.bridge.dirs.map(String) : []).join('\n'))
+          // 群聊场景隐私保护（2026-12-04，用户 m01166）：三态照搬，别把「没配过」压成「关」——
+          // 压平之后界面会显示成他关过，其实系统还该替他自动打开。
+          const pv = /** @type {any} */ (cfg.privacy)
+          setPrivShared(pv && typeof pv === 'object'
+            ? (pv.sharedSession === true ? true : pv.sharedSession === false ? false : null)
+            : null)
+          setPrivOnlyGroup(pv?.hideOnlyInGroup === true)
+          if (typeof c.privacyAuto === 'boolean') setPrivAuto(c.privacyAuto)
           setAtOn(cfg.at?.enabled === true)
           setAtEveryMin(Number(cfg.at?.scanEveryMin ?? 5))
           setAtPerDay(Number(cfg.at?.perDayMax ?? 20))
@@ -1734,6 +1904,13 @@ window.__ModuleLoader__.load({
           setAnchorOn(cfg.chat?.anchor === true)
           setUiHintDismissed(cfg.ui?.ownerHintDismissed === true)
           setToolsAllowText((cfg.tools?.allow ?? []).join(', '))
+          // 「什么时候想起它」（2026-12-05，issue #208）：一行一条 `名字=一句话`。
+          // 只写处境的草稿，跟白名单一样按「保存设置」一起提交。
+          setToolsHintsText(
+            Object.entries(cfg.tools?.hints ?? {})
+              .map(([k, v]) => `${k}=${v}`)
+              .join('\n'),
+          )
           setToolsAllowSaved(Array.isArray(cfg.tools?.allow) ? cfg.tools.allow.map(String) : [])
           setToolsRestrict(cfg.tools?.restrict !== false)
           setDocBudget(Number(cfg.memory?.docBudget ?? 3600))
@@ -1748,12 +1925,8 @@ window.__ModuleLoader__.load({
           setVideoOn(cfg.video?.enabled !== false)
           setVideoPerDay(Number(cfg.video?.perDay ?? 2))
           setVideoOffPeak(Number(cfg.video?.offPeakPerDay ?? 4))
-          // fork.22 删掉了四个控件（取几帧 / 看视频的方式 / 字幕 / 听写），
-          // 但这里的四个 setter 调用忘了删——它们在运行时是 undefined，
-          // 第一个就抛 ReferenceError，**后面所有设置项都不再执行**，
-          // 设置页顶上于是挂一行红的 `setVideoSubs is not defined`。
-          // 2026-11-03 修（fork.31）：删掉这四行，并加源码守卫
-          // test/client-setters.test.mjs 防止再犯。
+          // fork.22 删了四个视频控件（帧数/方式/字幕/听写），这里的 setter 调用也得删——
+          // undefined 会抛 ReferenceError 让后面的设置项全不执行（fork.31 修，守卫见 client-setters）。
           setAvoidMinDur(Number(cfg.avoid?.minDuration ?? 60))
           setAvoidMids(((cfg.avoid?.upMids) || []).join('，'))
           setSleepEvery(Number(cfg.memory?.sleepEveryDays ?? 7))
@@ -1779,7 +1952,11 @@ window.__ModuleLoader__.load({
           setCloudLatestUp(cfg.cloud?.latestUp === true)
           // 时段：醒来 / 上网 / 说话。坏值由服务端兜底，这里只做展示。
           const w0 = Array.isArray(cfg.window) ? cfg.window : ['20:00', '23:00']
-          setWakeFrom(w0[0]); setWakeTo(w0[1])
+          // 多段（2026-11-30）：`windows` 是全量，老配置只有 `window` 时按一段处理。
+          const ws = Array.isArray(cfg.windows) && cfg.windows.length
+            ? cfg.windows.filter((x) => Array.isArray(x) && x.length === 2).map((x) => [String(x[0]), String(x[1])])
+            : []
+          setWakeSegs(ws.length ? ws : [[String(w0[0]), String(w0[1])]])
           // 上网时段：没单独配（null）就是跟着醒来时段，界面上直接显示醒来那两个数。
           const b0 = Array.isArray(cfg.browse?.window) ? cfg.browse.window : w0
           setBrowseFrom(b0[0]); setBrowseTo(b0[1])
@@ -1789,41 +1966,25 @@ window.__ModuleLoader__.load({
           // 这个标记就留 false —— save() 会拒绝整表提交（见 cfgLoaded 的注释）。
           cfgLoaded.current = true
           // 盘上的值刚灌进界面：这一帧重记基线，不当成「改过了」再写回去（见 cfgLoads）。
-          baselinePending.current = true
-          setCfgLoads((n) => n + 1)
-          // 读全了：之前那句「还没从盘上读全」不再成立，收起来（别的失败原因照留）
-          setSaveFail((m) => (m === CFG_MISSING ? '' : m))
-          // 说话状态：单独取，失败不影响其它卡片
-          jget('/comment').then(setCm).catch(() => {})
-          jget('/at').then(setAtStatus).catch(() => {})
-          // 登录态：失败不打断别处，红条只在明确过期时出现。
-          jget('/bili/state').then(setBiliState).catch(() => {})
-          jget('/reset').then(setResetInfo).catch(() => {})
-          // 主人是谁（uid / 昵称 / 有没有 cookie）。cookie 原文永远不下发。
-          // 「评论开头 @ 你」只从上面的 /config 取，这里不再设：/owner 晚回来时带的是发请求
-          // 那一刻盘上的值，会把用户刚拨过的开关翻回去，自动保存再把旧值写回盘（issue #69）。
-          jget('/owner').then((o) => {
-            setOw(o)
-            setOwMid(String(o?.mid ?? ''))
-            setOwName(String(o?.name ?? ''))
-          }).catch(() => {})
+          // 只有真读到了整份配置才算读全；否则基线不动、发送照样被 CFG_MISSING 挡着。
+          if (cfgOk) {
+            baselinePending.current = true
+            setCfgLoads((n) => n + 1)
+            // 读全了：之前那句「还没从盘上读全」不再成立，收起来（别的失败原因照留）
+            setSaveFail((m) => (m === CFG_MISSING ? '' : m))
+          }
         } catch (e) {
-          setErr(e.message)
+          if (current()) setErr(e.message)
         }
       }, [])
 
       useEffect(() => { load() }, [load])
 
-      // 切到住所页时重读一次她的东西（1.0.5）：她可能刚留下/改了一版，
-      // 而 load() 只在整页打开时跑一次——不重读就得刷新页面才看得见。
       useEffect(() => {
-        if (tab !== 'home') return
-        jget('/works?limit=30').then(setWorks).catch(() => {})
-      }, [tab])
+        void loadTab(tab, tab === 'home')
+      }, [tab, loadTab])
 
-      // 「查多久的记录」改了立刻重列（2026-11-07，用户反馈）。
-      // 以前只 setHistDays，列表要等下一次整页刷新才可能变——而整页刷新又把这个值
-      // 重置回 14，于是「改了没反应、关掉再开还是 14」两件事一起发生。
+      // 查询范围变更后立即刷新列表，并持久化选择。
       const pickHistDays = useCallback(async (v) => {
         const n = Number(v)
         const days = HIST_DAYS_OPTIONS.includes(n) ? n : 14
@@ -1845,6 +2006,9 @@ window.__ModuleLoader__.load({
 
       // 在线状态每 30 秒刷一次；页面在后台就不轮询（省电，也不制造无谓请求）。
       // 2026-10-23 加：他要能看见「醒了但没做什么」这种状态，而不是只有结果。
+      // 2026-12-01 合并注：这段原来在 01-state-load.js 末尾，1.1.6 并进来之后那边超了
+      // 1000 行的分片上限（1009），整段挪到这里——位置和声明顺序都不变（都在同一层
+      // FishSection 里，effect 之间互不依赖），只是换了个文件。
       useEffect(() => {
         let stop = false
         const peek = async () => {
@@ -1919,18 +2083,39 @@ window.__ModuleLoader__.load({
           minDuration: Number(avoidMinDur),
           upMids: avoidMids.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean),
         },
-        window: [wakeFrom, wakeTo],
+        // 醒来时段：`window` 是第一段（老字段），`windows` 是全量（2026-11-30）。
+        window: wakeSegs[0] ? wakeSegs[0].slice() : ['20:00', '23:00'],
+        windows: wakeSegs.map((s) => s.slice()),
         // 2026-11-07（用户反馈）：能上网这颗开关要写到两个地方——
         // bili.enabled 是 0.9.x 下 bili_look / bili_watch 真正认的闸门；
         // browse.enabled 留着给老参数（以及以后要不要恢复自动刷的那个决定）。
-        browse: { enabled: browseOn, perDay: Number(browsePerDay), topN: Number(browseTopN), deepRead: Number(browseDeepRead), danmaku: Number(browseDanmaku), voices: Boolean(browseVoices), window: [browseFrom, browseTo] },
+        // fork 的 world.city / rotateWhenKB / offPeakPerDay 与上游 1.1.9 的 pendingDays / tools.hints 取并集。
+        // frames 不取：fork.22 删了「取几帧」控件（client-setters 守卫钉着 setVideoFrames 不许出现），
+        // 控件不在却提交 frames 会读到未定义的变量，整张设置页都救不回来。
+        browse: { enabled: browseOn, perDay: Number(browsePerDay), pendingDays: Number(browsePendingDays), topN: Number(browseTopN), deepRead: Number(browseDeepRead), danmaku: Number(browseDanmaku), voices: Boolean(browseVoices), window: [browseFrom, browseTo] },
         // 外面：一个坐标，不是身份。空着只是查不了天气，date 不受影响。
         world: { city: worldCity.trim() },
         video: { enabled: videoOn, perDay: Number(videoPerDay), offPeakPerDay: Number(videoOffPeak) },
         bili: { enabled: biliOn, sub: Boolean(subOn), read: String(subRead || 'page'), minIntervalMs: Number(biliMinGap), jitterMs: Number(biliJitter) },
         notify: { enabled: notifyOn },
         chat: { rotateAfter: Number(rotateAfter), rotateWhenKB: Number(rotateWhenKB), replyChars: Number(replyChars), carry: Number(carryTurns), anchor: Boolean(anchorOn) },
-        tools: { restrict: Boolean(toolsRestrict), allow: toolsAllowSaved },
+        // 「什么时候想起它」（2026-12-05，issue #208）：一行一条 `名字=一句话`。
+        // 只写处境——参数仍旧由工具自己的说明讲，这里复述一遍她会在两份说法之间挑错。
+        tools: {
+          restrict: Boolean(toolsRestrict),
+          allow: toolsAllowSaved,
+          hints: (() => {
+            const out = {}
+            for (const line of String(toolsHintsText ?? '').split(/\r?\n/)) {
+              const i = line.indexOf('=')
+              if (i < 0) continue
+              const k = line.slice(0, i).trim()
+              const v = line.slice(i + 1).trim()
+              if (k && v) out[k] = v
+            }
+            return out
+          })(),
+        },
         memory: { docBudget: Number(docBudget), sleepEveryDays: Number(sleepEvery), sleepKeep: Number(sleepKeep), beliefsShown: Number(beliefsShown), hearEvery: Number(hearEvery), echo: Boolean(echoOn) },
         comment: {
           enabled: commentOn,
@@ -2008,8 +2193,13 @@ window.__ModuleLoader__.load({
           if (from === to) return `${label}：开始和结束不能是同一时刻。要全天，请设 00:00–23:59。`
           return ''
         }
-        return one(S('她醒着的时间段'), wakeFrom, wakeTo)
-          || one('上网时段', browseFrom, browseTo)
+        const segs = Array.isArray(wakeSegs) && wakeSegs.length ? wakeSegs : [['20:00', '23:00']]
+        for (let i = 0; i < segs.length; i += 1) {
+          const label = segs.length > 1 ? `${S('她醒着的时间段')}（第 ${i + 1} 段）` : S('她醒着的时间段')
+          const why = one(label, segs[i][0], segs[i][1])
+          if (why) return why
+        }
+        return one('上网时段', browseFrom, browseTo)
           || one('评论时段', commentFrom, commentTo)
       }
 
@@ -2166,7 +2356,12 @@ window.__ModuleLoader__.load({
           // strictTools：这是用户刚在输入框里敲完点的「保存」，坏名字要当场拦下来。
           // 页面自动保存走的是另一条（不带这个标记）：那边丢掉坏名字、其余照存，
           // 因为回传的是盘上已有的旧名单，用户没在编辑它（2026-10-31 issue #14）。
-          const saved = await jpost('/config', { tools: { restrict: Boolean(toolsRestrict), allow: check.names }, strictTools: true })
+          //
+          // allowShrink：服务端对「白名单变少」一律 409（issue #191 第九节）——
+          // 那条判据挡的是「拿一份小列表试形状就把生产名单换掉」这类误操作。
+          // 这里是他亲手在框里删掉的名字、又亲手按了保存，所以由界面确认这一下：
+          // **自动保存那条不带它**，那条每次整表回传，不该有资格删名字。
+          const saved = await jpost('/config', { tools: { restrict: Boolean(toolsRestrict), allow: check.names }, strictTools: true, allowShrink: 'confirm' })
           // 服务端存盘后会当场换刀（0.9.8 起）：返回 toolsLive 就是换成了，没返回就是没动名单。
           const live = saved?.toolsLive?.ok === true
           const deferredTools = saved?.toolsLive?.deferred ?? 0
@@ -2418,10 +2613,11 @@ window.__ModuleLoader__.load({
       // 不做 undo —— 但旧数据是**改名封存**，不是删，所以真后悔了还能从
       // 同级目录的 dsh-fish-backups/reset-* 里整包搬回来。
       const askReset = async () => {
-        setBusy('reset-ask'); setNote('')
+        setBusy('reset-ask'); setNote(''); setResetMsg(null)
         try {
           const info = await jget('/reset')
           setResetInfo(info)
+          setResetPending(info?.pending ?? null)
           setResetAsk(true)
         } catch (e) { setErr(e.message) } finally { setBusy('') }
       }
@@ -2489,17 +2685,26 @@ window.__ModuleLoader__.load({
       }
 
       const doReset = async () => {
-        setBusy('reset'); setNote('')
+        setBusy('reset'); setNote(''); setResetMsg(null)
         try {
           const r = await jpost('/reset', { confirm: 'reset' })
           setResetAsk(false)
           // issue #65：重开一局之后「能不能接别人养过的」要重新问服务器，
           // 不然界面还挂着重置前的 canImport:false。
           setImportInfo(null)
+          // 2026-11-28（外部报告）：运行中搬不动是常态（日志/心跳/备份正开着文件），
+          // 服务端这时回 200 + ok:false + pending:true——意向已经排好，下次启动先搬。
+          // 这不是错误，别用红字吓人；把「已排好」说清楚，并说明怎么会现在就生效。
+          if (r.ok === false) {
+            setResetPending(r.pendingInfo ?? { phase: 'armed', armedAt: new Date().toISOString() })
+            setResetMsg({ tone: 'warn', text: r.note || `没搬成${r.code ? `（${r.code}）` : ''}。已经排好：下次启动 DSH 时会先搬。` })
+            return
+          }
+          setResetPending(null)
           // 没搬东西（movedTo 为空）只有一种情况：本来就没有档。不拿服务端的 note 当开头——
           // 它自己也说了一遍去哪叫醒，和下面那句叠在一起，按钮名字还是旧的。
           const head = r.movedTo ? `已重开。旧的都在：${r.movedTo}` : '已重开。本来就没有旧档，没有东西要搬。'
-          // 单行：这个 note 用 <pre class="ok"> 渲染，换行会撑出一块绿色告示，不如一句话说清。
+          // 单行：这个回执用 <pre class="ok"> 渲染，换行会撑出一块绿色告示，不如一句话说清。
           // 2026-10-26（m01426 真机反馈）：重置会把新会话建出来，也会顺手叫一声，但**侧栏仍然看不见**——
           // 宿主的 sessionVisible 规则是「空白会话只有成为当前会话才显示」，而插件用 API 建的会话永远
           // 不会成为 current。实测只有用户自己点一次「叫醒大肥鱼」才会出现。所以提示以这一步为准，
@@ -2509,9 +2714,40 @@ window.__ModuleLoader__.load({
             : (r.retiredError
               ? ` 旧会话没收干净：${r.retiredError}。到「状态」页点一下「现在叫醒大肥鱼」，${SELF_SHE}开一次口，侧栏里才看得见新会话。`
               : S(' 侧栏这会儿还看不到她——到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，「跟大肥鱼说话」才会出现在侧栏里。'))
-          setNote(`${head}${tail}`)
+          // 2026-12-02（外部反馈：重置之后看过的视频还是老的）：旧档已经被整目录搬去
+          // dsh-fish-backups/reset-*，事件流里那些 watched:/look:/browse: 一条都不剩，
+          // 服务端 /history 早就回空了——可界面上这张卡还停在重置前那一份，因为它是
+          // load() 灌的，而 load() 只在打开设置页时跑一次。不重读就等于让人以为
+          // 「重置没生效」。所以重置成功之后立刻重新读一遍盘，账本行数、日记、报告、
+          // 看过的视频、她的东西这些会自己回到 0。
+          // 筛选状态一并清干净：换了一局，之前挑的那一天 / 那个搜索词都已经不属于这局了，
+          // 留着会停在「对上的 0 条」上，看起来像搜坏了（跟 pickHistDays 里同一个理由）。
+          setHistPage(0)
+          setHistPick('')
+          setHistQ('')
+          setHistOpen(false)
+          setHistHint('')
+          setHistMonth('')
+          histQRef.current = ''
+          if (histQTimer.current) { clearTimeout(histQTimer.current); histQTimer.current = null }
+          setResetMsg({ tone: 'ok', text: `${head}${tail}` })
+          // 换局清理缓存；其它页签下次进入时再取，旧请求不得把上一局灌回来。
+          // 重读失败不该把「已重开」这条回执换成红字——数据其实没问题，只是这一屏没刷新。
+          await load(true).catch(() => {})
         } catch (e) {
-          setErr(e.message)
+          setResetMsg({ tone: 'err', text: e.message })
+        } finally { setBusy('') }
+      }
+
+      // 撤销一次排着的重开（2026-11-28）：意向书在数据目录之外，取消就是删掉它。
+      const doResetCancel = async () => {
+        setBusy('reset-cancel'); setResetMsg(null)
+        try {
+          const r = await jpost('/reset/cancel', { confirm: 'reset' })
+          setResetPending(r.pending ?? null)
+          setResetMsg({ tone: 'ok', text: r.note || '已取消。' })
+        } catch (e) {
+          setResetMsg({ tone: 'err', text: e.message })
         } finally { setBusy('') }
       }
 
@@ -2554,6 +2790,10 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'sw' + (o.on ? ' on' : ''),
             role: 'switch',
+            // 2026-12-01：dsh-Go 的网页版会给 [data-slot="main"] 里的 button 兜 44×44
+            // 的触控最小尺寸；开关是固定 40×22 的胶囊，被撑高会变成一块竖着的圆角砖。
+            // 这一颗自己退出那条规则，窄屏样式里再把胶囊抬到 46×28。
+            'data-dsh-adapt': 'off',
             'aria-checked': o.on ? 'true' : 'false',
             onClick: () => o.onChange(!o.on),
           }, h('span', { className: 'knob' })))
@@ -2731,6 +2971,32 @@ window.__ModuleLoader__.load({
       }
       fams.sort((a, b) => b.names.length - a.names.length || a.fam.localeCompare(b.fam))
       loose.sort()
+      // ---- 按族一键补齐（issue #191 方案 C，2026-12-02）----
+      // 报告人那台机器上装了 dsh-master，21 个 `master_*` 一句都调不动：白名单是显式
+      // 放行名单，插件升级新加一族工具就得有人手工再来填一遍——而且不填的时候她只是
+      // 答「这件事我做不到」，用户看不出是名单少了名字。
+      //
+      // 补齐只补**这一族里她这台机器上真有的那些**（otherList 就是从 known 里筛出来的），
+      // 不补「已知的全部名字」：后者会写进这台机器上不存在的名字，下一次存盘又被
+      // sanitize 丢掉，界面来回跳。
+      //
+      // 只补不放行的那部分（`!allowList.includes`）——已经放行的点一下不该变成「改成只放行它」。
+      const famMissing = (names) => names.filter((n) => !allowList.includes(n))
+      const fillFam = (names) => {
+        const add = famMissing(names)
+        if (!add.length) return
+        setToolsAllowText([...allowList, ...add].join(', '))
+        setToolsSaveNote('')
+        setToolsSaveErr('')
+      }
+      const fillAllFams = () => {
+        const add = [...famMissing(fams.flatMap((g) => g.names)), ...famMissing(loose)]
+        if (!add.length) return
+        setToolsAllowText([...allowList, ...add].join(', '))
+        setToolsSaveNote('')
+        setToolsSaveErr('')
+      }
+      const missingTotal = famMissing(fams.flatMap((g) => g.names)).length + famMissing(loose).length
       // 默认全收着。已经点开的就记住——保存/刷新一次页面不该把用户翻到一半的组收回去。
       const famOpen = (fam) => toolsOpenFams[fam] === true
       const toggleFam = (fam) => setToolsOpenFams((prev) => ({ ...prev, [fam]: !prev[fam] }))
@@ -2787,30 +3053,56 @@ window.__ModuleLoader__.load({
            h('div', { className: 'chips' }, nodes)]
         : [])
       // 一族一行的折叠条：点标题展开这一族，右边挂个数。
-      const famRow = (key, label, count, open, onToggle) => h('button', {
+      // `extra` 是跟「补齐」那颗按钮并排时要的样式（famhd 自己是 width:100%，
+      // 放进 flex 行里会把右边那颗挤出去）。
+      const famRow = (key, label, count, open, onToggle, extra) => h('button', {
         type: 'button',
         key,
         className: `famhd${open ? ' open' : ''}`,
         onClick: onToggle,
+        ...(extra ? { style: extra } : null),
       },
       h('span', { className: 'famcaret' }, open ? '▾' : '▸'),
       h('span', { className: 'famname' }, label),
       h('span', { className: 'famcnt' }, String(count)))
+      // 族标题右边那颗「补齐」：只在这一族还有没放行的名字时出现。
+      const famFill = (names) => {
+        const add = famMissing(names)
+        if (!add.length) return null
+        return h('button', {
+          type: 'button',
+          className: 'famfill',
+          title: `把「${names[0]}」这一族里还没放行的 ${add.length} 个名字一次填进白名单（还要按「保存设置」才生效）`,
+          onClick: () => fillFam(names),
+        }, `补齐 ${add.length}`)
+      }
       // 「装了但没放行」单独折一层：真机上能有一百多个，摊开就没法看了。
       // 外层收着，点开才看见有哪些族；族再各自收着，点哪族开哪族。
       const otherOpen = famOpen('__other')
       const otherGroups = otherOpen
         ? [
             h('div', { key: 'famall', className: 'row', style: { gap: '8px', margin: '6px 0 2px' } },
-              h('button', { type: 'button', onClick: toggleAllFams }, allFamsOpen ? '全部收起' : '全部展开')),
+              h('button', { type: 'button', onClick: toggleAllFams }, allFamsOpen ? '全部收起' : '全部展开'),
+              missingTotal
+                ? h('button', {
+                    type: 'button',
+                    className: 'famfill',
+                    title: '把这一整块里还没放行的名字全部填进白名单（填完还要按「保存设置」）',
+                    onClick: fillAllFams,
+                  }, `全部补齐 ${missingTotal}`)
+                : null),
             ...fams.flatMap((g) => [
-              famRow(`fam:${g.fam}`, `${g.fam}_…`, g.names.length, famOpen(g.fam), () => toggleFam(g.fam)),
+              h('div', { key: `famrow:${g.fam}`, className: 'row', style: { gap: '6px', alignItems: 'center' } },
+                famRow(`fam:${g.fam}`, `${g.fam}_…`, g.names.length, famOpen(g.fam), () => toggleFam(g.fam), { flex: '1', minWidth: '0' }),
+                famFill(g.names)),
               famOpen(g.fam)
                 ? h('div', { key: `chips:${g.fam}`, className: 'chips' }, g.names.map((n) => toolChip(n, 'other')))
                 : null,
             ]),
             loose.length
-              ? famRow('fam:__loose', '零散的（凑不成一族）', loose.length, famOpen('__loose'), () => toggleFam('__loose'))
+              ? h('div', { key: 'famrow:__loose', className: 'row', style: { gap: '6px', alignItems: 'center' } },
+                  famRow('fam:__loose', '零散的（凑不成一族）', loose.length, famOpen('__loose'), () => toggleFam('__loose'), { flex: '1', minWidth: '0' }),
+                  famFill(loose))
               : null,
             loose.length && famOpen('__loose')
               ? h('div', { key: 'chips:__loose', className: 'chips' }, loose.map((n) => toolChip(n, 'other')))
@@ -2961,6 +3253,17 @@ window.__ModuleLoader__.load({
             disabled: busy === 'tools',
             style: { flex: 'none', whiteSpace: 'nowrap' },
           }, busy === 'tools' ? '检查中…' : '保存设置')),
+        // 处境句（2026-12-05，issue #208）：只给名字的话，她做选择时看不出该在哪件事上用某一样，
+        // 于是一直用最熟的那一个。一行一条「工具名=什么时候用」，跟着「保存设置」一起提交。
+        h('div', { className: 'dim', style: { marginTop: '10px' } },
+          S('想让她知道什么时候该用某一样，就在这儿给它写一句处境：一行一条，写成「工具名=什么时候用」。只写处境，别写参数——参数在她手上的工具说明里。最多念 8 条，多的先不念。')),
+        h('textarea', {
+          rows: 4,
+          value: toolsHintsText,
+          placeholder: '例如：qq_send_message=要在 QQ 上回话的时候',
+          onChange: (e) => setToolsHintsText(e.target.value),
+          style: { marginTop: '4px' },
+        }),
         toolsSaveErr
           ? h('div', { style: { color: 'var(--dsw-alias-label-error, #d93f0b)', fontSize: '12.5px', marginTop: '6px' } }, toolsSaveErr)
           : null,
@@ -3114,6 +3417,16 @@ window.__ModuleLoader__.load({
                 : '新版本可能改了接口。插件照常跑，但这一组合没测过；出问题请把日志发我。'))
         : null
 
+      // 「重开一局」的两种新状态（2026-11-28）：排好了还没搬、以及回执本身。
+      // 回执放进这张卡里而不是页顶——这张卡是数据页最后一张，页顶的 note 他根本滚不到
+      // （外部报告的原话就是「点了没反应」，其实是失败了、也真的什么都没发生）。
+      const fmtWhen = (iso) => {
+        try {
+          const d = new Date(iso)
+          if (Number.isNaN(d.getTime())) return ''
+          return `${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+        } catch { return '' }
+      }
       const resetCard = h('div', { className: 'card full' },
         h('h3', null, '重置大肥鱼'),
         h('div', { className: 'dim' },
@@ -3132,7 +3445,25 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dim' }, '确定吗？'),
                 h('button', { onClick: doReset, disabled: busy === 'reset' },
                   busy === 'reset' ? '搬走中…' : '确定，重开'),
-                h('button', { onClick: () => { setResetAsk(false); setNote('没动。') } }, '算了'))))
+                h('button', { onClick: () => { setResetAsk(false); setNote('没动。') } }, '算了'))),
+        resetPending && resetPending.phase !== 'done'
+          ? h('div', { className: 'warn' },
+              resetPending.phase === 'failed'
+                ? `上次没搬成${resetPending.lastRun?.why ? `：${resetPending.lastRun.why}` : ''}。旧的一切都还在，点「再试一次」就行。`
+                : (resetPending.lastRun && resetPending.lastRun.ok === false
+                  ? `上次${resetPending.lastRun.at ? `（${fmtWhen(resetPending.lastRun.at)}）` : ''}没搬成${resetPending.lastRun.why ? `：${resetPending.lastRun.why}` : ''}。已经排好：下次启动 DSH 时会先搬，也可以现在再试一次。`
+                  : `排好了一次重开${resetPending.armedAt ? `（${fmtWhen(resetPending.armedAt)} 排的）` : ''}：下次启动 DSH 时会先搬。这会儿搬不动，是因为有文件正被读写。`),
+              h('div', { className: 'row', style: { gap: '6px', marginTop: '4px' } },
+                h('button', { onClick: doResetCancel, disabled: !!busy },
+                  busy === 'reset-cancel' ? '取消中…' : '取消这次重开'),
+                h('button', { onClick: doReset, disabled: !!busy },
+                  busy === 'reset' ? '搬走中…' : (resetPending.phase === 'failed' ? '再试一次' : '现在再试一次'))))
+          : null,
+        resetMsg
+          ? (resetMsg.tone === 'warn'
+              ? h('div', { className: 'warn', style: { whiteSpace: 'pre-wrap' } }, resetMsg.text)
+              : h('pre', { className: resetMsg.tone === 'err' ? 'err' : 'ok' }, resetMsg.text))
+          : null)
 
       // 状态条与今天的时间线（2026-10-23 加）。全部来自宿主写下的 meta + 配置 + 时钟，
       // 她不参与，也不因此多跑任何一次模型。
@@ -3264,6 +3595,7 @@ window.__ModuleLoader__.load({
               style: { marginTop: '6px', fontSize: '12px', fontWeight: st.away.kind === 'possession' ? 600 : 400 },
             }, `${st.away.line}${st.away.kind === 'possession' ? S('（这条对话现在由她来答）') : ''}`)
           : null)
+
       // ================================================================
       // 设置界面 2.0（2026-10-24 重做）
       //
@@ -3450,6 +3782,21 @@ window.__ModuleLoader__.load({
                 ? formatPressure(sample.tokens) + ' / ' + formatPressure(sample.contextWindow) + ' Token（估算）'
                 : '模型窗口未知') : null,
             sample ? pressureMetric('本会话压缩', data?.compactionCount ? `${data.compactionCount} 次` : '0 次', '宿主只在事件流里给压缩记录；如果还装了别的压缩插件，它们的数据不对外暴露') : null,
+            // 上一次压缩到底压掉了多少、压完还剩多少（2026-11-29，外部报告 B8）。
+            // 事件里只有「被换掉」的规模，没有「保留」字段：配对量到才说量到，
+            // 没有配对就明说没测到，不拿估算冒充。手动 /compact 与自动是同一套后端，
+            // 这里顺手把「手动更狠」这个说法纠正掉。
+            data?.lastCompaction ? pressureMetric('上一次压缩' + (data.lastCompaction.manual ? '（手动 /compact）' : ''),
+              [data.lastCompaction.count != null ? data.lastCompaction.count + ' 条历史' : null,
+                data.lastCompaction.shadowed != null ? formatPressure(data.lastCompaction.shadowed) + ' Token' : null,
+              ].filter(Boolean).join(' · ') || '数字没留下',
+              (data.lastCompaction.retained != null
+                ? '压完量到 ' + formatPressure(data.lastCompaction.after) + ' Token（压缩前 '
+                  + formatPressure(data.lastCompaction.before) + '，剩 ' + Math.round(data.lastCompaction.retained * 100) + '%）'
+                : data.lastCompaction.nextInput?.tokens != null
+                  ? '压完下一轮开头请求 ' + formatPressure(data.lastCompaction.nextInput.tokens) + ' Token（含那一轮新说的话，不是净剩下）'
+                  : '压完剩多少宿主没留这个数，没测到')
+                + '；手动 /compact 与自动压缩走同一后端、同一档留尾，不是手动就更狠') : null,
             sessionLoad?.usage.total != null ? pressureMetric('会话实报 Token',
               formatPressure(sessionLoad.usage.total) + ' Token',
               '完整用量覆盖 ' + sessionLoad.usage.complete + ' / ' + sessionLoad.usage.turns + ' 轮') : null,
@@ -3842,7 +4189,7 @@ window.__ModuleLoader__.load({
         const ticks = signed ? [-limit, -limit / 2, 0, limit / 2, limit] : [0, limit / 2, limit]
         return h('section', { className: 'pressure-section' },
           h('h4', null, label + '（压力分）'),
-          h('svg', { viewBox: '0 0 680 250', role: 'group', 'aria-label': label, style: { width: '100%' } },
+          chartBox(h('svg', { viewBox: '0 0 680 250', role: 'group', 'aria-label': label, style: { width: '100%' } },
             ...ticks.map(tick => h('g', { key: tick },
               h('line', { x1: 58, x2: 660, y1: y(tick), y2: y(tick), stroke: 'currentColor',
                 opacity: tick === 0 ? .85 : .2, strokeWidth: tick === 0 ? 2 : 1 }),
@@ -3866,7 +4213,7 @@ window.__ModuleLoader__.load({
                   width: 30, height: barHeight, fill: barColors[row.horizon] }),
                 h('text', { x, y: value < 0 ? Math.min(220, y(value) + 12) : y(value) - 5, textAnchor: 'middle',
                   fill: 'currentColor', fontSize: 11 }, result.count + ' 次'))
-            })),
+            }))),
           h('p', null, ...backtestHorizons.map(horizon => h('span', { key: horizon, style: { marginInlineEnd: 14 } },
             h('span', { style: { color: barColors[horizon] }, 'aria-hidden': true }, '■ '), '提前 ' + horizon + ' 轮'))))
       }
@@ -3898,7 +4245,7 @@ window.__ModuleLoader__.load({
           h('label', null, '预测起点 ', h('select', { value: detailOrigin,
             onChange: event => changeTrend({ backtestOrigin: Number(event.currentTarget.value) }) },
             ...detailOrigins.map(round => h('option', { key: round, value: round }, '第 ' + round + ' 轮'))))),
-        h('svg', { viewBox: '0 0 680 255', role: 'group', 'aria-label': '真实压力与预测压力', style: { width: '100%' } },
+        chartBox(h('svg', { viewBox: '0 0 680 255', role: 'group', 'aria-label': '真实压力与预测压力', style: { width: '100%' } },
           ...[0, 25, 50, 75, 100].map(value => h('g', { key: value },
             h('line', { x1: 48, x2: 660, y1: detailY(value), y2: detailY(value), stroke: 'currentColor', opacity: .2 }),
             h('text', { x: 40, y: detailY(value) + 4, textAnchor: 'end', fill: 'currentColor', fontSize: 12 }, value))),
@@ -3921,7 +4268,7 @@ window.__ModuleLoader__.load({
               row ? h('circle', { cx: detailX(point.round), cy: detailY(row.estimate), r: 5, fill: '#c96a11' }) : null)
           }),
           ...[...new Set([1, detailOrigin, ...detailRecords.map(row => row.target)])].map(round =>
-            h('text', { key: round, x: detailX(round), y: 239, fill: 'currentColor', fontSize: 12, textAnchor: 'middle' }, round))),
+            h('text', { key: round, x: detailX(round), y: 239, fill: 'currentColor', fontSize: 12, textAnchor: 'middle' }, round)))),
         h('p', null, '蓝实线为真实压力，橙虚线通向各有效预测目标。竖线标出预测起点及已记录事件。'),
         pressureTable(['目标轮', '实际', '预测', '误差', '归因'], detailRecords.map(row =>
           [row.target, row.target, scoreOf(row.actual), scoreOf(row.estimate), signedScore(row.estimate - row.actual),
@@ -4043,7 +4390,7 @@ window.__ModuleLoader__.load({
           !trendLoading && (loadedIds.some(id => trendData[id]?.status !== 'analyzed'))
             ? h('p', { className: 'hint' }, '部分会话的日志不可用或超出本地分析范围。') : null,
           !shownSeries.some(line => line.points.some(point => Number.isFinite(point.score))) ? h('p', null, '该范围暂无可绘制的完整轮末读数。') : null,
-          shownSeries.length ? h('svg', { viewBox: '0 0 750 282', role: 'group', 'aria-label': '用户已完成轮次与压力分',
+          shownSeries.length ? chartBox(h('svg', { viewBox: '0 0 750 282', role: 'group', 'aria-label': '用户已完成轮次与压力分',
             style: { width: '100%', height: 'auto', minHeight: '160px' } },
             ...[0, 25, 50, 75, 100].map(score => h('g', { key: score },
               h('line', { x1: 46, x2: 726, y1: trendY(score), y2: trendY(score), stroke: 'currentColor', opacity: .14 }),
@@ -4074,7 +4421,7 @@ window.__ModuleLoader__.load({
             h('rect', { x: 46, y: 32, width: 680, height: 204, fill: 'transparent',
               onPointerMove: event => setTrendFocus(pointerRound(event)),
               onPointerLeave: () => setTrendFocus(null),
-              onClick: event => chooseRound(pointerRound(event)) })) : null,
+              onClick: event => chooseRound(pointerRound(event)) }))) : null,
           shownSeries.length ? h('div', null,
             h('label', null, '查看第 ' + focusRound + ' 轮 ', h('input', { type: 'range', min: firstRound, max: maxRound,
               value: focusRound, onChange: event => chooseRound(event.currentTarget.valueAsNumber) })),
@@ -4155,6 +4502,7 @@ window.__ModuleLoader__.load({
         ['平均每轮消耗', rowFor('U', '平均每轮消耗')], ['工具结果残留', rowFor('T', '残留占比')],
         ['缓存未命中', rowFor('K', '未命中比例')], ['缓存报告覆盖', rowFor('K', '缓存统计覆盖率')],
       ]
+
       function pressureLines(points, lines, endpoints = []) {
         const first = points[0]?.round ?? 1
         const last = points.at(-1)?.round ?? first
@@ -4163,7 +4511,7 @@ window.__ModuleLoader__.load({
         if (!points.some(point => lines.some(line => Number.isFinite(line.read(point))))) {
           return h('p', { className: 'hint' }, '暂无可绘制的轮末分数。')
         }
-        return h('svg', { viewBox: '0 0 680 220', role: 'group', 'aria-label': '轮末压力走势（0–100）', style: { width: '100%' } },
+        return chartBox(h('svg', { viewBox: '0 0 680 220', role: 'group', 'aria-label': '轮末压力走势（0–100）', style: { width: '100%' } },
           ...[0, 25, 50, 75, 100].map(value => h('g', { key: value },
             h('line', { x1: 43, x2: 660, y1: y(value), y2: y(value), stroke: 'currentColor', opacity: .16 }),
             h('text', { x: 35, y: y(value) + 4, fill: 'currentColor', fontSize: 12, textAnchor: 'end' }, value))),
@@ -4183,7 +4531,7 @@ window.__ModuleLoader__.load({
               h('title', null, label),
               ...values.map(([line, score]) => h('circle', { key: line.label, cx: x(point.round), cy: y(score), r: 3, fill: line.color })),
               point.markers.length ? h('path', { d: 'M ' + x(point.round) + ' 13 l 4 4 -4 4 -4 -4 z', fill: 'currentColor' }) : null)] : []
-          }))
+          })))
       }
       function lineToggles(key, options) {
         const hidden = trendConfig[key] ?? []
@@ -4399,7 +4747,7 @@ window.__ModuleLoader__.load({
       function contributionBars(values, name) {
         if (!values) return h('p', { className: 'hint' }, '该公式或端点缺少可分解的分数。')
         const scale = 208 / Math.max(1, ...values.map(Math.abs))
-        return h('svg', { viewBox: '0 0 650 132', role: 'group', 'aria-label': name, style: { width: '100%' } },
+        return chartBox(h('svg', { viewBox: '0 0 650 132', role: 'group', 'aria-label': name, style: { width: '100%' } },
           h('line', { x1: 320, x2: 320, y1: 6, y2: 116, stroke: 'currentColor', opacity: .6 }),
           ...values.map((value, index) => {
             const y = 15 + 35 * index
@@ -4408,7 +4756,7 @@ window.__ModuleLoader__.load({
               h('title', null, label), h('text', { x: 10, y: y + 13, fill: 'currentColor', fontSize: 14 }, scoreNames[index]),
               h('rect', { x: 320 + Math.min(0, value * scale), y, width: Math.abs(value * scale), height: 17, fill: childColors[index] }),
               h('text', { x: 555, y: y + 13, fill: 'currentColor', fontSize: 14 }, signedScore(value)))
-          }))
+          })))
       }
       const attributionPanel = !wantAttribution ? null : h('section', { className: 'load-panel' },
         h('h4', null, '压力变化归因 · v0.1'),
@@ -4752,16 +5100,18 @@ window.__ModuleLoader__.load({
           // issue #32：`counts.utterance` 含对话行（flags 带 uncommitted），把它们减掉之后
           // 才是「她自己写下、不是答他的话」的句数；那些行单列成「聊天」。
           rowTip('互动计数', `说 ${Math.max(0, (s.counts.utterance ?? 0) - (s.counts.chat ?? 0))} · 改口 ${s.counts.revise} · 拒绝 ${s.counts.refusal} · 重聚 ${s.counts.reunion}${s.counts.chat ? ` · 聊天 ${s.counts.chat}` : ''}`, S('说=她写过几句自己的判断（含留话）；改口=按照规则推翻或修正历史认知并指明改的是哪条（确认还成立也算一次）；拒绝=她明确登记拒绝过什么；重聚=久别之后她自己写下的感受。聊天=对话里她回你的话，单列，不算进「说」。')),
-          s.quality ? h('div', { style: { marginTop: '4px', marginBottom: '2px' } },
+          // 2026-12-04（issue #184）：这一块由「状态」页签自己取（/quality）。
+          // 退回到 s.quality 只是兜底——老数据、离线回放里它还可能挂在 state 上。
+          ((qv) => (qv ? h('div', { style: { marginTop: '4px', marginBottom: '2px' } },
             h('div', {
               style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '13px', marginBottom: '5px' },
             },
               h('span', { style: { opacity: 0.65, flex: '0 0 auto', minWidth: '84px' } }, '判断漂移'),
               h('span', { style: { flex: '1', opacity: 0.8 } }, QUALITY_TITLE,
                 h('span', { title: QUALITY_HELP, style: { opacity: 0.45, marginLeft: '5px', cursor: 'help' } }, 'ⓘ'))),
-            rowTip('稳定', qStability(s.quality.stability), stabilityTip(s.quality.stability)),
-            rowTip('一致', qConsistency(s.quality.consistency), CONSISTENCY_HELP),
-            rowTip('新鲜', qNovelty(s.quality.novelty), NOVELTY_HELP)) : null) : null,
+            rowTip('稳定', qStability(qv.stability), stabilityTip(qv.stability)),
+            rowTip('一致', qConsistency(qv.consistency), CONSISTENCY_HELP),
+            rowTip('新鲜', qNovelty(qv.novelty), NOVELTY_HELP)) : null))(quality ?? s.quality)) : null,
 
         // ---- 规则（R3，2026-10-24） ----
         // 这一块**只读 + 裁决**：没有新建、没有编辑。
@@ -4840,7 +5190,7 @@ window.__ModuleLoader__.load({
           '醒来通常带一张事件卡。定时醒来取「每天定时醒几次」和「每天几张事件卡」里小的；主动搭话另算，不占这个数。这是上限，不是保证：没有可出的事、或落点太靠后，可能少醒一次。',
           h('div', { className: 'grid2' },
             Num({ label: '每天定时醒几次', value: wakes, onChange: setWakes, min: 0, max: 12, unit: '次',
-              hint: S('只限定时醒来（含空醒）。你手动叫醒会记一次、挤掉后面的定时醒来，但手动本身随时能按（每天醒 0 次时除外）。0 为关掉定时醒来，右上角「现在叫醒大肥鱼」也叫不醒；直接跟她说话不受影响。范围 0–12：每醒一次都是一次模型调用，开得越密越慢、越费钱；醒来时段只有 3 小时，12 次已经接近每 15 分钟一次。') }),
+              hint: S('只限定时醒来（含空醒）。你手动叫醒会记一次、挤掉后面的定时醒来，但手动本身随时能按（每天醒 0 次时除外）。0 为关掉定时醒来，右上角「现在叫醒大肥鱼」也叫不醒；直接跟她说话不受影响。范围 0–12：每醒一次都是一次模型调用，开得越密越慢、越费钱。醒来时段有几段时，这几下会按段长分到各段里——两段都开、次数却只有 1，就只会醒在其中一段。') }),
             Num({ label: '每天几张事件卡', value: eventsPerDay, onChange: setEventsPerDay, min: 0, max: 12, unit: '张',
               hint: S('只限定时醒来；和「每天定时醒几次」取小的（两个都调大才有效）。0 为关掉定时醒来，手动按钮也叫不醒；直接跟她说话不受影响。范围 0–12。') }),
             Num({ label: '对话停下来多久才叫醒', value: quietMin, onChange: setQuietMin, min: 0, max: 60, unit: '分钟',
@@ -4848,8 +5198,36 @@ window.__ModuleLoader__.load({
             Sel({ label: '每天问题卡数', value: questionsPerDay, onChange: setQuestionsPerDay, options: [0, 1, 2, 3, 4, 5, 6],
               fmt: (v) => (Number(v) === 0 ? '0 张 · 不出问题卡' : `${v} 张`),
               hint: S('每天最多几张问答类事件卡；她向你提请求的卡不归它管。') }),
-            TimeRange({ label: S('她醒着的时间段'), from: wakeFrom, to: wakeTo, onFrom: setWakeFrom, onTo: setWakeTo,
-              hint: S('只在这段里自己醒：定时醒来、空醒、主动搭话都算。过了结束时间，她不会再自己醒；你发消息、有人 @ 她、你按「叫醒」，任何时间都能把她叫醒。开始和结束不能相同。') }))),
+            // 醒来时段可以有多段（2026-11-30，用户 m01985）：有人的作息是
+            // 「中午醒一段、晚上醒一段」。段与段之间她不会自己醒，定时醒来按段长
+            // 分配，所以两段都要至少留够醒一次的时长。
+            h('div', { className: 'fld' },
+              h('div', { className: 'fl' },
+                h('span', { className: 'flabel' }, S('她醒着的时间段')),
+                h('span', { className: 'fhint' }, S('只在这些段里自己醒：定时醒来、空醒、主动搭话都算。可以加几段——中午一段、晚上一段；段与段之间她不会自己醒。过了结束时间，她不会再自己醒；你发消息、有人 @ 她、你按「叫醒」，任何时间都能把她叫醒。每段的开始和结束不能相同，最多 4 段。'))),
+              (Array.isArray(wakeSegs) ? wakeSegs : []).map((seg, i) => h('div', { key: `wake-${i}`, style: { display: 'flex', gap: '8px', alignItems: 'flex-start' } },
+                h('div', { style: { flex: '1' } },
+                  TimeRange({
+                    label: (Array.isArray(wakeSegs) && wakeSegs.length > 1) ? `第 ${i + 1} 段` : '',
+                    from: seg[0],
+                    to: seg[1],
+                    onFrom: (v) => setWakeSegAt(i, 0, v),
+                    onTo: (v) => setWakeSegAt(i, 1, v),
+                  })),
+                (Array.isArray(wakeSegs) && wakeSegs.length > 1)
+                  ? h('button', {
+                      className: 'ghost',
+                      style: { marginTop: '22px' },
+                      onClick: () => setWakeSegs((list) => list.filter((_, j) => j !== i)),
+                    }, '删掉这段')
+                  : null)),
+              (Array.isArray(wakeSegs) && wakeSegs.length < 4)
+                ? h('button', {
+                    className: 'ghost',
+                    style: { marginTop: '6px' },
+                    onClick: () => setWakeSegs((list) => [...list, ['12:00', '14:00']]),
+                  }, '再加一段')
+                : null))),
         // 说话（1.0，用户 m04784）：把两件跟「她怎么说话」有关的事放到一处。
         // 「纠正鱼八股」是强行约束说话方式，和「不硬性规定她怎么说」的规矩相冲突，
         // 所以默认关、标实验性，文案必须直说。
@@ -4884,7 +5262,7 @@ window.__ModuleLoader__.load({
             Num({ label: '安静多久才搭话', value: proactiveIdle,
               onChange: pickProactiveIdle,
               min: QUIET_MINUTES[0], max: QUIET_MINUTES[1], unit: '分钟',
-              hint: S('离上一句话（你的或她的）不到这么多分钟，她不会开口。10 分钟–24 小时；她真的开了口之后重新计时，空醒只隔 30 分钟。') })),
+              hint: S('离上一句话（你的或她的）不到这么多分钟，她不会开口。10 分钟–24 小时；她真的开了口之后重新计时。空醒隔 30 分钟，醒了只做了件事、没跟你说话隔 60 分钟。') })),
           adv('高级',
             Text({ label: '发话工具', value: proactiveTools, wide: true,
               placeholder: '工具名，逗号分隔；不填就只认正文',
@@ -5306,13 +5684,15 @@ window.__ModuleLoader__.load({
         )
 
       // ---------------------------- 上网 ----------------------------
-      // 视频观看历史分页（2026-10-28 用户 m00416；当晚按用户反馈改成「随量自适应」）：
+      // 视频观看历史分页（2026-10-28 用户 m00416；当晚按用户反馈改成「随量自适应」；
+      // 2026-12-01 改成两列大图卡片之后重排档位）：
       // 0.6.6 之前是「按天分组、每页三天」——一天刷 10 条、查 3 天就是 30 条挤在一屏。
       // 现在**按条翻页**，并且每页条数不是一个死数字，而是按「一天实际刷几条」分档：
       //   一共 ≤ 8 条 → 一页全放下，连翻页条都不出（别让人看到「第 1 / 1 页」这种噪音）；
-      //   日均 > 20 条 → 6 条/页；> 10 → 8 条；> 5 → 10 条；其余 12 条。
-      // 也就是刷得越密、每页越短：重度用户一屏不会顶到十几条，轻度用户又不用为翻页而翻页。
-      const HIST_PAGE_MAX = 12
+      //   日均 > 20 条 → 6 条/页（3 行）；> 10 → 8 条/页（4 行）；其余 8 条。
+      // 两列之后一页要凑成偶数，否则最后一行只挂一张、看着像缺了东西。
+      // 也就是刷得越密、每页越短：重度用户一屏不会顶到十几张封面，轻度用户又不用为翻页而翻页。
+      const HIST_PAGE_MAX = 8
       const histFlat = (hist?.groups || []).flatMap((g) =>
         (g.items || []).map((it) => ({ ...it, date: g.date })))
       const histDayCount = (hist?.groups || []).length
@@ -5330,21 +5710,39 @@ window.__ModuleLoader__.load({
       const histTotal = histErr ? 0 : histFound.length
       const histPerDay = histDayCount ? histFlat.length / histDayCount : 0
       const histPageSize = histTotal === 0 ? HIST_PAGE_MAX
-        : histTotal <= 8 ? histTotal
+        : histTotal <= 8 ? histTotal + (histTotal % 2)
           : histPerDay > 20 ? 6
-            : histPerDay > 10 ? 8
-              : histPerDay > 5 ? 10
-                : HIST_PAGE_MAX
+            : HIST_PAGE_MAX
       const histPages = Math.max(1, Math.ceil(histTotal / histPageSize))
       const histAt = Math.min(histPage, histPages - 1)
       const histSlice = histFound.slice(histAt * histPageSize, histAt * histPageSize + histPageSize)
+      // 大图卡片一页就能顶出屏幕，翻完页得把列表顶端带回视野，否则看到的还是页面底部，
+      // 会以为没翻过去。只在点翻页时滚，敲搜索词时不动（否则每按一个字页面就往下跳）。
+      const histListRef = useRef(null)
+      const histGo = (p) => {
+        setHistPage(p)
+        const node = histListRef.current
+        if (node && typeof node.scrollIntoView === 'function') {
+          setTimeout(() => node.scrollIntoView({ block: 'start', behavior: 'smooth' }), 0)
+        }
+      }
       const histPager = histPages > 1
         ? h('div', { className: 'row' },
-          h('button', { disabled: histAt <= 0, onClick: () => setHistPage(histAt - 1) }, '较新'),
+          h('button', { disabled: histAt <= 0, onClick: () => histGo(histAt - 1) }, '较新'),
           h('span', { className: 'dim' }, `第 ${histAt + 1} / ${histPages} 页 · 一页 ${histPageSize} 条`),
-          h('button', { disabled: histAt >= histPages - 1, onClick: () => setHistPage(histAt + 1) }, '更早'))
+          h('button', { disabled: histAt >= histPages - 1, onClick: () => histGo(histAt + 1) }, '更早'))
         : null
       const histHow = (how) => (how === 'watch' ? '看过画面' : how === 'look' ? '点开读过' : '只是翻到过')
+      // 一天有几十条时，一页装不下：按日期把这一页重新切成几块，每块自己带日期头。
+      // 头里报「本页 n / 共 N 条」，这样翻到第二页也知道后面还有这一天。
+      const histDayTotal = new Map()
+      for (const it of histFound) histDayTotal.set(it.date, (histDayTotal.get(it.date) || 0) + 1)
+      const histPageGroups = []
+      for (const it of histSlice) {
+        const g = histPageGroups[histPageGroups.length - 1]
+        if (g && g.date === it.date) g.items.push(it)
+        else histPageGroups.push({ date: it.date, items: [it] })
+      }
 
       const biliPage = h('div', { className: 'page' },
         // 第二个参数是这一组的说明（note），控件从第三个起。0.9.5 把装控件的 grid2 填进了 note 位，
@@ -5372,6 +5770,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'grid2' },
             Num({ label: '每天最多刷几次', value: browsePerDay, onChange: setBrowsePerDay, min: 0, max: 10, unit: '次',
               hint: S('自动逛一天最多走几趟；一趟 = 逛一圈首页/排行，挑几条看。她自己去翻不算在里面；0 为不自动逛。范围 0–10：每趟都是一串 B 站接口请求，调太高容易被风控。') }),
+            Num({ label: '整理只看最近几天', value: browsePendingDays, onChange: setBrowsePendingDays, min: 1, max: 60, unit: '天',
+              hint: S('自动整理只翻这段时间里刷到、还没给她看的；一个月前那些翻到过又没判过的旧视频，不会再被重新摆出来。范围 1–60。\n手动按「现在去看积压的视频」不受它限制——那次就是要清干净，摆完的会记一笔「清掉了」，以后都不再提。') }),
             Num({ label: '每次翻几条', value: browseTopN, onChange: setBrowseTopN, min: 1, max: 20, unit: '条',
               hint: S('一次最多挑几条给她；挑中的每条都整条取来，简介、标签和热评一起给她。') }),
             Num({ label: '每条读几条热评', value: browseDeepRead, onChange: setBrowseDeepRead, min: 0, max: 20, unit: '条',
@@ -5481,7 +5881,7 @@ window.__ModuleLoader__.load({
               hint: '算一次单独的叫醒，不占每天的叫醒次数。' })),
           atStatus ? h('p', { className: 'hint', style: { marginTop: '8px' } },
             `今天递了 ${atStatus.usedToday}/${atStatus.perDayMax} 条。`,
-            `${SELF_SHE}主动回了别人 ${atStatus.repliedToOthers} 次。`,
+            `${SELF_SHE}今天主动回了别人 ${atStatus.repliedToOthers} 次。`,
             atStatus.online === false ? S(' 「允许她上网」关着，没去查。') : '') : null),
         group('领养人验证',
           S('填你自己的号，一般是大号：昵称用来在评论开头 @ 你，uid 用来认出你在她评论下的回复。它和下面登录用的号可以不是同一个。这两格要点「保存这两格」才存（「保存 cookie」会顺带存上填了的）；没存就去点测试、清除登录这些按钮，页面重读后会换回已存的值。'),
@@ -5569,7 +5969,7 @@ window.__ModuleLoader__.load({
         groupFull('看过的视频',
           // 三种关系分开说（2026-11-24，用户 m01923）：以前只剩「看过画面」一种标，
           // 另外两类（她自己点开读过、自动逛时只是翻到过）在列表里长得一样，只能猜。
-          S('按天从近到远，点标题打开原视频。「看过画面」是抽帧看过的，「点开读过」是她自己点开的，「只是翻到过」是自动逛时翻到的。'),
+          S('按天从近到远，点卡片打开原视频。「看过画面」是抽帧看过的，「点开读过」是她自己点开的，「只是翻到过」是自动逛时翻到的。'),
           h('div', { className: 'grid2', style: { marginBottom: '6px' } },
             Text({ label: '找一条', value: histQ,
               onChange: (v) => { setHistQ(v); setHistPage(0); searchHist(v) },
@@ -5641,39 +6041,48 @@ window.__ModuleLoader__.load({
                 : histPick
                   ? `这一天没有记录（${histPick}）。把日子放宽，或者清掉筛选。`
                   : (histBusy ? '正在读…' : '还没有记录。'))
-            : h('div', null, histSlice.map((it, i) => h('div', {
-                // 列表按时间从新到旧摊平；换天时插一条日期标签（一页 12 条，不是一天一页）
-                key: `${it.date}|${it.bvid}|${i}`,
-                style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' },
-              },
-                i === 0 || histSlice[i - 1].date !== it.date
-                  ? h('div', { className: 'tag', style: { flex: '0 0 auto', minWidth: '86px' } }, it.date.slice(5))
-                  : h('span', { style: { flex: '0 0 auto', width: '86px' } }),
-                h('img', {
-                  src: `${API}/cover/${it.bvid}`,
-                  alt: '',
-                  loading: 'lazy',
-                  onError: (e) => { e.currentTarget.style.display = 'none' },
-                  style: {
-                    width: '80px',
-                    height: '50px',
-                    objectFit: 'cover',
-                    borderRadius: '4px',
-                    flex: '0 0 auto',
-                    background: 'rgba(128,128,128,.15)',
-                  },
-                }),
-                // 2026-10-30：真的抽帧看过画面的那几条要能一眼认出来，
-                // 否则它跟"只扫了眼标题"在列表里长得一样（客户反馈的原点）。
-                // 2026-11-24（用户 m01923）：三类分开标，「看过画面」不再吃掉另两类的区别。
-                h('span', { className: 'tag', style: { flex: '0 0 auto' } }, histHow(it.how)),
-                h('a', {
+            : h('div', { className: 'histdays', ref: histListRef }, histPageGroups.map((g) => {
+              const dayAll = histDayTotal.get(g.date) || g.items.length
+              return h('section', { key: `day|${g.date}`, className: 'histday' },
+                h('div', { className: 'histdayhd' },
+                  h('b', null, g.date.slice(5)),
+                  h('span', null, g.items.length < dayAll
+                    ? `本页 ${g.items.length} / 共 ${dayAll} 条`
+                    : `${g.items.length} 条`),
+                  // 一天刷满几十条时会连着翻好几页；从这一页直接收窄到这一天，不用再开月历。
+                  h('button', {
+                    style: {
+                      marginLeft: 'auto', height: '22px', padding: '0 8px',
+                      fontSize: '11.5px', borderRadius: '6px',
+                    },
+                    onClick: () => { setHistPick(g.date); setHistOpen(false); setHistPage(0) },
+                  }, '只看这天')),
+                h('div', { className: 'histgrid' }, g.items.map((it) => h('a', {
+                  key: `${g.date}|${it.bvid}`,
+                  className: 'histcard',
                   href: it.url,
                   target: '_blank',
                   rel: 'noreferrer',
-                  style: { color: 'inherit' },
-                }, esc(it.title) || it.bvid),
-                h('span', { className: 'tag' }, it.up ? esc(it.up) : '')))),
+                  title: esc(it.title) || it.bvid,
+                },
+                  // 封面缺了就把 img 藏掉，外面那格按 16:9 留着灰底，卡片高度不会跟着抖。
+                  h('span', { className: 'histcoverwrap' },
+                    h('img', {
+                      className: 'histcover',
+                      src: `${API}/cover/${it.bvid}`,
+                      alt: '',
+                      loading: 'lazy',
+                      onError: (e) => { e.currentTarget.style.display = 'none' },
+                    })),
+                  h('span', { className: 'histbody' },
+                    h('span', { className: 'histtitle' }, esc(it.title) || it.bvid),
+                    h('span', { className: 'histsub' },
+                      // 2026-10-30：真的抽帧看过画面的那几条要能一眼认出来，
+                      // 否则它跟"只扫了眼标题"在列表里长得一样（客户反馈的原点）。
+                      // 2026-11-24（用户 m01923）：三类分开标，「看过画面」不再吃掉另两类的区别。
+                      h('span', { className: `tag histhow ${it.how}` }, histHow(it.how)),
+                      it.up ? h('span', { className: 'tag histup' }, esc(it.up)) : null))))))
+            })),
           histPages > 1
             ? h('div', { className: 'row', style: { marginTop: '10px' } }, histPager)
             : null,
@@ -5755,6 +6164,11 @@ window.__ModuleLoader__.load({
           Toggle({ label: S('摆一句她最近说过的话'), on: echoOn,
             onChange: (v) => { setEchoOn(v); patchGroup('memory', { echo: v }) },
             hint: S('身份段末尾摆一句她自己说过、但没认领的话，最多 1 条、21 天内。关掉只是这一节消失，那些话仍在事件流里，她用 her_recall 翻得到。') }),
+          // 2026-12-05（用户 m02670 / m02712）：只读的「这一阵我接得上什么」。
+          // 不进身份段、不写账、只在长间隔给她一句指路；关着时工具只回「没开」。
+          Toggle({ label: S('连续记忆（只读）'), on: soulOn,
+            onChange: (v) => { setSoulOn(v); patchGroup('soul', { enabled: v }) },
+            hint: S('打开后多一个 her_soul：长间隔、换房或接不上时，她自己看一眼「站住什么、最近怎么看、下次先接什么」。只读，不改判断、不进群房、不写新账。默认关；关着时她不知道有这个工具。') }),
           // 群聊里的话（认识人 S2，2026-11-23，用户 m03903）：两颗开关，默认都关。
           // 只有接了群聊桥的人才有数据——本机不接桥时，打开这两颗也不会有任何东西落盘，
           // 所以它们是「谁想用谁自己开」，不是必需品。下面那颗动的是别人的隐私，文案必须写明。
@@ -6372,10 +6786,10 @@ window.__ModuleLoader__.load({
                 border: '0.5px solid var(--dsw-alias-border-l2)',
               },
             }),
-            // 2026-11-17：换到 3 群。这个群没开「搜群号进群」，只支持扫码，
-            // 所以下面不写群号——写了反而让人去搜一个搜不到的东西。
+            // 2026-12-01：换回 1 群（615628177）。这个群开着「搜群号进群」，
+            // 两种进法都写上——扫码扫不出来时，复制群号去搜也行。
             h('div', { className: 'hint', style: { margin: '10px 0 0' } },
-              '只能扫码进群。扫不出来就截图放大一点再扫。'))))
+              '群号：615628177 —— 扫码进群，或者复制这个号去搜。'))))
 
       // 顺序是用户定的：①手上能用什么 ②为什么默认只放这几个 ③关于（版本 / 检查更新 / GitHub）。
       // 「关于」放最后——它是这个页的收尾，不是打开就要看的东西。
@@ -7055,6 +7469,49 @@ window.__ModuleLoader__.load({
           failSave(e.message)
         }
       }
+      // 桥建会话的目录（1.1.4）：有些桥不写 rpcId / 时区，直接 append 一条 kind:'user'。
+      // 只有在这些目录里，插件才把那种来信当桥来信认领并记账；目录之外仍判 unknown。
+      async function saveBridgeDirs() {
+        const list = String(bridgeDirsText || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean).slice(0, 20)
+        try {
+          const r = await jpost('/config', { bridge: { dirs: list } })
+          const saved = Array.isArray(r?.config?.bridge?.dirs) ? r.config.bridge.dirs.map(String) : list
+          setBridgeDirsText(saved.join('\n'))
+          flashSaved()
+        } catch (e) {
+          failSave(e.message)
+        }
+      }
+      // 一键把提示里那条会话的目录填进输入框（不直接存，让用户确认后点保存）。
+      const addBridgeDir = (dir) => {
+        const d = String(dir || '').trim()
+        if (!d) return
+        const list = String(bridgeDirsText || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+        if (!list.some((x) => x.toLowerCase() === d.toLowerCase())) list.push(d)
+        setBridgeDirsText(list.slice(0, 20).join('\n'))
+      }
+      const unclaimedBox = (Array.isArray(unclaimed) && unclaimed.length)
+        ? h('div', {
+          style: {
+            marginTop: '10px', padding: '8px 10px', borderRadius: '8px',
+            border: '1px solid var(--warn-border, #8a6d3b)', background: 'var(--warn-bg, rgba(138,109,59,.12))',
+            fontSize: '12.5px', lineHeight: '1.8',
+          },
+        },
+        h('div', { style: { fontWeight: 600, marginBottom: '4px' } },
+          S(`有 ${unclaimed.length} 条会话在说话，却没被认成她的`)),
+        ...unclaimed.slice(0, 5).map((x) => h('div', {
+          key: x.sessionId,
+          style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
+        },
+        h('span', { style: { fontFamily: 'monospace', fontSize: '12px' } }, String(x.sessionId || '').slice(0, 24)),
+        h('span', { className: 'dim' }, x.cwd || '（没有目录）'),
+        x.cwd ? h('button', { style: { padding: '0 6px', fontSize: '12px' }, onClick: () => addBridgeDir(x.cwd) }, '填入目录') : null)),
+        h('div', { className: 'hint', style: { margin: '4px 0 0' } },
+          S('如果是桥，把它的目录填到下面再保存；如果不是桥（比如你别的工具开的会话），可以不管。')),
+        )
+        : null
+
       const bridgeCard = group(S('桥接投递口'),
         S('外面的桥（QQ 群、别的 IM）要往她这儿投递消息时走这条。宿主里那条 /dsh-fish/say 只有 App 自己打得到，外面的程序一律 401，所以单独开了这个口子——只绑 127.0.0.1，只认 /say 与 /whoami 两条路，浏览器里的网页发不过来。'),
         Num({
@@ -7067,12 +7524,104 @@ window.__ModuleLoader__.load({
               ? `现在开着：${bridgeUrlLive}/whoami（GET，看它在不在）·${bridgeUrlLive}/say（POST，投递一句话）`
               : `端口 ${bridgePort} 上没起来——可能被别的程序占了，换一个。`)
             : '0 = 不开。填一个没人用的端口（比如 17888）就开；只有本机连得进来。',
-        }),        bridgePort > 0
+        }),        h('div', { style: { marginTop: '12px' } },
+          unclaimedBox,
+          h('div', { style: { fontSize: '13px', marginBottom: '4px' } }, '桥建会话的目录'),
+          h('div', { className: 'dim', style: { fontSize: '12px', marginBottom: '6px', lineHeight: '1.7' } },
+            S('有些桥会在自己的目录里开会话，再把消息直接写进去——不经过宿主 prompt，也没有时区、没有 rpcId。把那个目录写在这里，插件才会把它认成桥的会话：认领、涨轮、写她的回复。一行一个，最多 20 条；改完重启 DSH 生效。留空 = 不认。')),
+          h('textarea', {
+            value: bridgeDirsText,
+            rows: 3,
+            placeholder: 'D:\\path\\to\\bridge-workspace',
+            style: { width: '100%', boxSizing: 'border-box', fontFamily: 'inherit', fontSize: '12.5px' },
+            onChange: (e) => setBridgeDirsText(e.target.value),
+          }),
+          h('div', { className: 'row', style: { gap: '8px', marginTop: '6px' } },
+            h('button', { onClick: saveBridgeDirs }, '保存目录')),
+          h('details', { style: { marginTop: '10px' } },
+            h('summary', { style: { cursor: 'pointer', fontSize: '12.5px' } },
+              S('为什么要填这个？什么时候需要填、什么时候不用？')),
+            h('div', { className: 'dim', style: { fontSize: '12px', lineHeight: '1.9', marginTop: '6px' } },
+              h('p', { style: { margin: '0 0 6px' } }, S('1.0.8 起，插件改成按「会话 id」认她，不再按「会话开在哪个目录」认。以前按目录认，你把普通会话开在她家目录里也会被当成她，工具被收窄成「这件事我做不了」——1.0.6 的误伤就是这么来的。改成按 id 之后普通会话安全了；代价是：桥自己建的会话 id 不在册，需要你（或桥）明确指认一次。')),
+              h('p', { style: { margin: '0 0 6px' } }, S('需要填：桥自己建 DSH 会话，而且会话目录不是她家（~/.dsh-fish/home）。第三方 QQ / IM 桥常是这种。页面上方出现「有会话在说话，却没被认成她的」时，也看这里。')),
+              h('p', { style: { margin: '0 0 6px' } }, S('不用填：桥走 POST /say 投递；桥复用了她原来那条会话；桥把会话建在她家目录里（1.1.4 起这种自动认，不必配）；你根本没接桥。')),
+              h('p', { style: { margin: 0 } }, S('不填会怎样：身份段可能还挂着、她也照常回，但对方的话不进记忆、轮数不涨、冷落钟照涨——久了会变成「她以为你很久没来」。已经断掉的那些天不会补记，填好之后从新消息开始恢复。'))))),
+        bridgePort > 0
           ? h('p', { className: 'hint', style: { margin: 0 } },
             '投递的写法：POST JSON 到 /say，正文 {"text":"要说的话"}；可选 scene、channel、room、speaker、speakerId、guest、owner、image。'
             + '不传 scene 就是私聊、进家里那条会话。')
           : null)
 
+      // ---- 群聊场景隐私保护（2026-12-04，用户 m01166）----
+      // 接上桥之后她就可能出现在群里，而她还记得你们俩私下说过什么。
+      // 两颗开关，都是布尔、不用填东西：判定按**这一轮从哪来**走，桥递消息时已经带了场次。
+      // 上面那颗默认没配过（服务端 privacyAuto 为真时界面就是亮着的，那是「接上桥了，替你打开」）；
+      // 一点就把结果写成 true/false，从此听你的、不再自动。
+      async function patchPrivacy(patch) {
+        const before = [privShared, privOnlyGroup]
+        if ('sharedSession' in patch) setPrivShared(patch.sharedSession)
+        if ('hideOnlyInGroup' in patch) setPrivOnlyGroup(patch.hideOnlyInGroup)
+        try {
+          await jpost('/config', { privacy: patch })
+          flashSaved()
+        } catch (e) {
+          setPrivShared(before[0])
+          setPrivOnlyGroup(before[1])
+          failSave(e.message)
+        }
+      }
+      const privOn = privShared ?? privAuto === true
+      const privacyCard = group(S('群聊场景隐私保护'),
+        S('桥接到多人场景时，打开开关后她将不会在群聊场景下透露私聊的任何内容。'),
+        h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', margin: '4px 0 10px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: privOn,
+            onChange: (e) => patchPrivacy({ sharedSession: e.target.checked }),
+            style: { marginTop: '3px', flex: 'none' },
+          }),
+          h('span', null,
+            h('div', null, '打开保护'),
+            h('div', { className: 'dim', style: { fontSize: '12px', lineHeight: '1.7', marginTop: '2px' } },
+              privShared === null
+                ? (privAuto ? '现在替你开着（检测到你在接桥）。点一下就由你说了算。' : '还没接桥，所以先关着；接上桥会自动打开。')
+                : '由你定着：关着就是关着，接上桥也不会自己打开。'))),
+        h('label', {
+          style: {
+            display: 'flex', gap: '8px', alignItems: 'flex-start',
+            opacity: privOn ? 1 : 0.55,
+          },
+        },
+        h('input', {
+          type: 'checkbox',
+          checked: privOnlyGroup,
+          disabled: !privOn,
+          onChange: (e) => patchPrivacy({ hideOnlyInGroup: e.target.checked }),
+          style: { marginTop: '3px', flex: 'none' },
+        }),
+        h('span', null,
+          h('div', null, '只在群里有人时藏'),
+          h('div', { className: 'dim', style: { fontSize: '12px', lineHeight: '1.7', marginTop: '2px' } },
+            S('关着（默认）= 保守：私聊轮也不提，最稳。打开只有群消息那几轮才藏——你一个人在电脑前跟她说话时，她照常提起你们以前说过什么。需要上面那颗开着。')))))
+
+      // 一次性提示（1.1.4）：点「知道了」先本地收起，再记到 notice-seen.json。
+      const dismissNotice = async (id) => {
+        setNotices((prev) => (Array.isArray(prev) ? prev.filter((n) => n.id !== id) : prev))
+        try { await jpost('/notices', { id }) } catch { /* 存不上就下次再提示，界面先收起 */ }
+      }
+      const noticeBanner = (Array.isArray(notices) && notices.length)
+        ? h('div', {
+          style: {
+            marginBottom: '12px', padding: '10px 12px', borderRadius: '8px',
+            border: '1px solid var(--warn-border, #8a6d3b)', background: 'var(--warn-bg, rgba(138,109,59,.12))',
+            fontSize: '12.5px', lineHeight: '1.8',
+          },
+        },
+        ...notices.slice(0, 2).map((n) => h('div', { key: n.id },
+          h('div', { style: { fontWeight: 600, marginBottom: '4px' } }, S(n.title)),
+          ...n.body.map((t, i) => h('p', { key: i, style: { margin: '0 0 6px' } }, S(t))),
+          h('button', { style: { marginTop: '2px' }, onClick: () => dismissNotice(n.id) }, '知道了'))))
+        : null
       const envPage = h('div', { className: 'page' },
         toolsCard,
         // ---- 桥接投递口（2026-11-19，用户 m00805）----
@@ -7081,6 +7630,9 @@ window.__ModuleLoader__.load({
         // 一个只在本机回环上的投递口，默认关着，要接桥的人自己在这里填端口。
         // 端口存进 config.bridge.port，/config 的保存分支会当场起/停，不用重启。
         bridgeCard,
+        // ---- 群聊场景隐私保护（2026-12-04，用户 m01166）----
+        // 紧挨着桥那一张：只有接了桥才会用上它，两件事在同一屏里才讲得通。
+        privacyCard,
         group('为什么默认只放这几个',
           null,
           h('ul', { style: { margin: 0, paddingLeft: '18px', fontSize: '13px', lineHeight: '1.9', opacity: 0.85 } },
@@ -7089,6 +7641,10 @@ window.__ModuleLoader__.load({
             h('li', null, '有些工具会真的动到外面：发消息、下文件、跑命令。'))),
         aboutCard,
         )
+
+
+
+
 
       // ---------------------------- 数据 ----------------------------
       // 用户 m03440：原来的「危险」页改名「数据」。数据文件夹、每日报告、
@@ -7581,7 +8137,7 @@ window.__ModuleLoader__.load({
       }
 
       const moveHint = moveInfo
-        ? `现在住在 ${moveInfo.root}（${moveInfo.files} 个文件，约 ${Math.max(1, Math.round((moveInfo.bytes || 0) / 1024))}KB）${moveInfo.moved ? '——已经搬过一次了' : ''}。`
+        ? `现在住在 ${moveInfo.root}（${moveInfo.files} 个文件${moveInfo.sizing ? '，正在量大小…' : `，约 ${Math.max(1, Math.round((moveInfo.bytes || 0) / 1024))}KB`}）${moveInfo.moved ? '——已经搬过一次了' : ''}。`
         : ''
 
       const moveCard = h('div', { style: { marginTop: '14px' } },
@@ -7994,6 +8550,14 @@ window.__ModuleLoader__.load({
           showReport && reports.md ? h('pre', { style: { marginTop: '8px', maxHeight: '320px', overflow: 'auto' } }, reports.md) : null)
       }
 
+      // 判决账里的时间：给人看的短格式（月-日 时:分），坏时间就给空。
+      const decisionWhen = (iso) => {
+        const t = new Date(iso)
+        if (Number.isNaN(t.getTime())) return ''
+        const p = (n) => String(n).padStart(2, '0')
+        return `${p(t.getMonth() + 1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}`
+      }
+
       const dataPage = h('div', { className: 'page' },
         group('数据在哪',
           '一个文件夹装全部。想备份、想搬走、想看原始记录，都在这一格里。',
@@ -8237,6 +8801,55 @@ window.__ModuleLoader__.load({
             }, '清空日志')),
           h('p', { className: 'hint' }, S('导出的是纯文本：版本、自检结果、脱敏后的配置、日志末尾。没有 cookie，没有她说过的话。'))),
 
+        // ---- 判决账（2026-11-29，用户 m00311）----
+        // 单独一张卡：它回答的是「她为什么醒 / 为什么没醒」，不是「插件运行时报了什么错」。
+        // 只读，不参与任何判定，也不进她的提示词。放在数据列，不和运行日志混。
+        group('判决账',
+          S('她每一次醒来、没醒，为什么，回没回。只记账，不参与她的判断，也不进她的提示词。'),
+          !decisions
+            ? h('p', { className: 'empty' }, decisionsBusy ? '读取中…' : '还没读。')
+            : h('div', null,
+                h('p', { className: 'hint' },
+                  `近 ${decisions.days} 天一共 ${decisions.total} 条。`),
+                decisions.groups?.length
+                  ? h('div', { style: { marginTop: '8px' } },
+                      h('div', {
+                        className: 'row',
+                        style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', padding: '3px 0' },
+                      },
+                        h('span', { style: { flex: '1' } }, '原因'),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, '次数'),
+                        h('span', { style: { width: '40px', textAlign: 'right' } }, '醒'),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, '开口')),
+                      ...decisions.groups.map((g) => h('div', {
+                        key: g.code,
+                        className: 'row',
+                        style: { padding: '3px 0', borderTop: '0.5px solid var(--dsw-alias-border-l2)' },
+                      },
+                        h('span', { style: { flex: '1' } }, g.label || g.code),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, String(g.count)),
+                        h('span', { style: { width: '40px', textAlign: 'right' } }, String(g.woke || 0)),
+                        h('span', { style: { width: '48px', textAlign: 'right' } }, String(g.replied || 0)))))
+                  : h('p', { className: 'empty' }, S('近七天还没有账。')),
+                decisions.recent?.length
+                  ? h('details', { style: { marginTop: '10px' } },
+                      h('summary', { style: { cursor: 'pointer', fontSize: '12px' } },
+                        `最近 ${Math.min(20, decisions.recent.length)} 条`),
+                      h('div', { style: { maxHeight: '180px', overflow: 'auto', marginTop: '6px' } },
+                        ...decisions.recent.slice(0, 20).map((d, i) => h('p', {
+                          key: `${d.at || ''}-${i}`,
+                          className: 'hint',
+                          style: { margin: '2px 0' },
+                        }, `${decisionWhen(d.at)}　${d.woke ? (d.replied ? '开口' : '醒了没说') : '没醒'}　${d.why || ''}`))))
+                  : null),
+          h('div', { className: 'row' },
+            h('button', {
+              onClick: () => {
+                setDecisionsBusy(true)
+                jget('/decisions?days=7').then(setDecisions).catch(() => {}).finally(() => setDecisionsBusy(false))
+              },
+            }, decisionsBusy ? '读取中…' : '刷新判决账'))),
+
         importCard,
 
         // 宿主旧了（0.8.1）：比升级自检更基础——先告诉它为什么有个功能没反应。
@@ -8270,6 +8883,42 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'dfish', ref: (el) => { topEl = el } },
         h('h2', null, '大肥鱼'),
+        // 观测站入口（2026-12-04）：本地 beta，默认关。只有 /state 说它开着才摆这条——
+        // 关着时后端连 /dsh-fish-webui 都没注册，摆出来就是一个点开 404 的按钮。
+        state?.webui?.enabled === true
+          ? h('a', { href: API.replace(/\/dsh-fish$/, '/dsh-fish-webui/'), onClick: (event) => {
+          event.preventDefault()
+          const link = event.currentTarget
+          const existing = document.querySelector('dialog[data-fish-webui]')
+          if (existing) { existing.focus(); return }
+          const dialog = document.createElement('dialog')
+          dialog.setAttribute('data-fish-webui', '')
+          dialog.setAttribute('aria-label', '大肥鱼观测站')
+          dialog.style.cssText = 'width:96vw;height:94vh;max-width:none;max-height:none;padding:0;border:1px solid #b8c3d0;border-radius:8px;overflow:hidden'
+          const close = document.createElement('button')
+          close.type = 'button'
+          close.textContent = '×'
+          close.title = '关闭观测站'
+          close.setAttribute('aria-label', '关闭观测站')
+          close.style.cssText = 'position:absolute;right:12px;top:12px;width:32px;height:32px;z-index:1;border:1px solid #b8c3d0;background:white;color:#243041;border-radius:6px;font-size:22px;cursor:pointer'
+          close.onclick = () => dialog.close()
+          const frame = document.createElement('iframe')
+          frame.src = API.replace(/\/dsh-fish$/, '/dsh-fish-webui/')
+          frame.title = '大肥鱼观测站'
+          frame.style.cssText = 'width:100%;height:calc(100% - 44px);margin-top:44px;border:0'
+          dialog.append(close, frame)
+          dialog.addEventListener('close', () => { dialog.remove(); link?.focus?.() }, { once: true })
+          document.body.appendChild(dialog)
+          dialog.showModal()
+        },
+          className: 'webui-entry' },
+          h('span', { className: 'webui-entry-icon', 'aria-hidden': true },
+            h('svg', { viewBox: '0 0 24 24' }, h('use', { href: API.replace(/\/dsh-fish$/, '/dsh-fish-webui/icons.svg#i-map') }))),
+          h('span', { className: 'webui-entry-copy' },
+            h('span', { className: 'webui-entry-title' }, '打开观测站'),
+            h('span', { className: 'webui-entry-detail' }, '总览 · 记忆星图 · 日记 · 事件流')),
+          h('span', { className: 'webui-entry-arrow', 'aria-hidden': true }, '→'))
+          : null,
         h('p', {
           className: 'sub',
           // issue #32：这个数字（counts.total = countEvents().real）从来不只是「她写的」——
@@ -8311,9 +8960,11 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'err', style: { margin: '0 0 10px' } },
               // 数字框只在失焦时才收回范围内；打字打到一半越界，也会落到这个框里。那时确实是数填错了。
               // 看的是这一次失败的原因（saveFailRange），不是渲染这一刻输入框里的数。
-              h('div', null, saveFailRange
-                ? '这个数超出了允许的范围，所以没存。改回下面括号里的范围就会自动再存；已经保存的内容没丢。'
-                : '这一项没存上。不是你填错了——已经保存的内容没丢，调整之后再改一次就会重试；实在不行重启 DSH 看看。'),
+              h('div', null, saveFail === CFG_MISSING
+                ? '设置没从盘上读全：页面上的数字是初值，不是你的设置。这时候改哪一项都不会写盘（盘上的东西没丢）。刷新这一页，或者重启 DSH 再看。'
+                : saveFailRange
+                  ? '这个数超出了允许的范围，所以没存。改回下面括号里的范围就会自动再存；已经保存的内容没丢。'
+                  : '这一项没存上。不是你填错了——已经保存的内容没丢，调整之后再改一次就会重试；实在不行重启 DSH 看看。'),
               h('div', { className: 'dim', style: { marginTop: '4px' } }, `技术信息：${saveFail}`),
               h('div', { className: 'row', style: { marginTop: '6px' } },
                 h('button', { onClick: () => setSaveFail('') }, '知道了')))
@@ -8343,6 +8994,7 @@ window.__ModuleLoader__.load({
             }, '重新检测'))
           : null,
 
+        noticeBanner,
         showTab('now') ? nowPage : null,
         showTab('grow') ? growPage : null,
         showTab('home') ? homePage : null,
@@ -8360,6 +9012,7 @@ window.__ModuleLoader__.load({
         qrOverlay,
       )
     }
+
 
 
     // ---------------------------------------------------------------- 会话压力（对话页）
@@ -8675,8 +9328,10 @@ window.__ModuleLoader__.load({
                 whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
               },
             }, cell)))))))
-      const stat = (label, value) => h('div', {
+      // 第三参是悬停说明：账面上有两套「轮数」，口径不同，别让它们看起来像同一个数。
+      const stat = (label, value, title = '') => h('div', {
         key: label,
+        title,
         style: { padding: '8px 10px', borderRadius: '8px', background: 'var(--pf-chip)' },
       },
         h('div', { style: { fontSize: '11px', color: 'var(--pf-dim)' } }, label),
@@ -8775,6 +9430,20 @@ window.__ModuleLoader__.load({
             },
           }, S('换一间…')) : null),
         h('div', { style: { fontSize: '13px', fontWeight: 400, lineHeight: '19px' } }, verdict.hint),
+        // 上一次压缩压掉了多少、压完还剩多少（2026-11-29，外部报告 B8）。
+        // 只在真压过的会话里出现；「保留」只有 tokenMeter 配到才说量到，否则说没测到。
+        data?.lastCompaction ? h('div', { style: { fontSize: '12px', color: 'var(--pf-dim)', lineHeight: '18px' } },
+          h('div', null, '上一次压缩' + (data.lastCompaction.manual ? '（手动 /compact）' : '') + '：'
+            + ([data.lastCompaction.count != null ? data.lastCompaction.count + ' 条历史' : null,
+              data.lastCompaction.shadowed != null ? pressureK(data.lastCompaction.shadowed) + ' Token' : null,
+            ].filter(Boolean).join(' · ') || '数字没留下')),
+          h('div', null, data.lastCompaction.retained != null
+            ? '压完量到 ' + pressureK(data.lastCompaction.after) + ' Token（压缩前 ' + pressureK(data.lastCompaction.before)
+              + '，剩 ' + Math.round(data.lastCompaction.retained * 100) + '%）'
+            : data.lastCompaction.nextInput?.tokens != null
+              ? '压完下一轮开头请求 ' + pressureK(data.lastCompaction.nextInput.tokens) + ' Token（含那一轮新说的话，不是净剩下）'
+              : '压完剩多少宿主没留这个数，没测到'),
+          h('div', null, '手动 /compact 与自动压缩走同一后端、同一档留尾，不是手动就更狠；身份段每轮现算，不受影响。')) : null,
         h('div', { style: { display: 'grid', gap: '5px' } },
           h('div', { style: { height: '6px', borderRadius: '999px', background: 'var(--pf-chip)', overflow: 'hidden' } },
             h('div', { style: { width: Math.round(ratio ?? 0) + '%', height: '100%', background: tone, borderRadius: '999px' } })),
@@ -8782,7 +9451,8 @@ window.__ModuleLoader__.load({
             h('span', null, ratio === null ? S('上下文占用未知') : `上下文已用 ${Math.round(ratio)}%`),
             h('span', null, `${pressureK(tokens)} / ${pressureK(windowSize)} Token`))),
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' } },
-          stat(S('轮数'), String(completedRounds || usageRows.length)),
+          stat(S('完成轮'), String(completedRounds || usageRows.length),
+            S('这条会话里跑完的模型轮数，含她主动开口、定时唤醒的轮次。设置页那句「N / 120 轮」只数你说话的轮数，两个不是同一个数。')),
           stat(S('样本'), ref.count ? String(ref.count) : S('不足')),
           stat(S('请求'), String(requestsTotal)),
           stat(S('报错'), String(toolErrorsTotal))))

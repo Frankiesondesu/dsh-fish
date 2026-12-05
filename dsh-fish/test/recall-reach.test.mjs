@@ -92,7 +92,10 @@ test('门槛只影响"能不能取出来"，不改账本、不改返回结构', 
   // 0.8.8 起行里多了 chatOnly / clock / refs / verdict（来源、时间到分钟、改口关系）。
   // 上游 0.9.3：再加 anchor——这句话的来路（引用了谁、出自哪条聊天原话）。
   // 上游 0.9.6（#51/#96）：再加 scene——heard 渲染要分得清群里/私聊。
-  assert.deepEqual(Object.keys(rows[0]).sort(), ['ago', 'anchor', 'chatOnly', 'clock', 'date', 'id', 'refs', 'scene', 'text', 'type', 'verdict'])
+  // 上游 1.1.4（B7）：再加 digest——群房要点按「不是谁的原话」渲染，别把她自己拢的当引语。
+  // 上游 1.1.5：再加 sourceTag——亲见/转述/我推的/自记/未验，只加在结果行上，不改存储。
+  // 上游 1.1.9：recordTag（记法）、relay（转来的）、to（发到哪儿）也只加在结果行上。
+  assert.deepEqual(Object.keys(rows[0]).sort(), ['ago', 'anchor', 'chatOnly', 'clock', 'date', 'digest', 'id', 'recordTag', 'refs', 'relay', 'scene', 'sourceTag', 'text', 'to', 'type', 'verdict'])
 })
 
 test('默认值就是 30 天 / 0.45（改默认值要同时改这里的意图说明）', () => {

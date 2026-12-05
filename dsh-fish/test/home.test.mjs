@@ -470,6 +470,18 @@ test('preset：配置里写的那套会被 talkSessionId 读出来并传下去',
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
 })
 
+test('preset：没配就按 standard 建，不跟宿主当前选中走（2026-12-04 外部报告）', async () => {
+  const root = await tmpRoot()
+  try {
+    const { ctx, created } = fakeCtx()
+    const r = await bootstrapHome(ctx, { root })
+    assert.equal(r.ok, true)
+    assert.equal(created.length, 1)
+    assert.equal(created[0].agentPreset, 'standard', '留空 = 按标准打开；不能跟着宿主当前选中的 PTC 走')
+    assert.equal(r.preset, 'standard')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
 // ---------- 老档改名（2026-10-25）----------
 
 test('早先建的工作区叫「鱼」：用实体的 setTitle 改成「大肥鱼的家」', async () => {

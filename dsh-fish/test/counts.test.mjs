@@ -20,6 +20,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { Worker } from 'node:worker_threads'
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,6 +28,7 @@ import { join } from 'node:path'
 import { paths, readEvents, writeConfig, pruneDiary } from '../lib/store.js'
 import { normalizeConfig } from '../lib/settings.js'
 import { deriveSelf } from '../lib/derive.js'
+import { stability, clearStabilityCache } from '../lib/quality.js'
 import { personaBudget } from '../lib/persona.js'
 import { selfDocPath, writeSelfDoc } from '../lib/selfdoc.js'
 import { rememberGroupWord } from '../lib/hear.js'
@@ -249,10 +251,10 @@ test('第 1 条：状态页的「稳定」量的是她真读到的那份身份�
     const text = await doc(root)
     const inDoc = twelve.filter((t) => text.includes(t)).length
     assert.equal(inDoc, 3, `前提：上限 2、眼前 3 条时，身份文档里只看得到眼前那 3 条，实际 ${inDoc}`)
-    const st = await call(root, '/state')
+    const st = await call(root, '/quality')
     assert.equal(st.status, 200)
     // 抽样池就是「这会儿真写进自我描述的几条」：要和她真读到的那份对得上
-    assert.equal(st.json.quality.stability.visible, inDoc, `稳定的抽样池按 ${st.json.quality.stability.visible} 条算，她读到的只有 ${inDoc} 条`)
+    assert.equal(st.json.stability.visible, inDoc, `稳定的抽样池按 ${st.json.stability.visible} 条算，她读到的只有 ${inDoc} 条`)
   })
 })
 
@@ -270,12 +272,53 @@ test('第 1 条：事件流没变、只改了「总共留几条自述」，状�
       await writeSelfDoc(root)
       const text = await doc(root)
       const inDoc = twelve.filter((t) => text.includes(t)).length
-      const st = await call(root, '/state')
+      const st = await call(root, '/quality')
       seen.push(inDoc)
-      assert.equal(st.json.quality.stability.visible, inDoc, `sleepKeep=${sleepKeep}：抽样池按 ${st.json.quality.stability.visible} 条算，她读到的是 ${inDoc} 条`)
+      assert.equal(st.json.stability.visible, inDoc, `sleepKeep=${sleepKeep}：抽样池按 ${st.json.stability.visible} 条算，她读到的是 ${inDoc} 条`)
     }
     assert.notEqual(seen[0], seen[1], `前提：两种设置下她读到的条数不一样（${seen.join(' / ')}）`)
   })
+})
+
+// ---------------------------------------------------------------- 判断漂移挪出首屏（issue #184）
+
+test('「判断漂移」从 /state 拆到 /quality：首屏不再替它等，页签自己取', async () => {
+  await withRoot(async (root) => {
+    await twentyBeliefs(root, { beliefsShown: 3, sleepKeep: 0 })
+    const state = await call(root, '/state')
+    assert.equal(state.status, 200)
+    assert.equal(state.json.quality, undefined, '/state 不该再带 quality：它只给「状态」页签看')
+    const q = await call(root, '/quality')
+    assert.equal(q.status, 200)
+    for (const key of ['stability', 'consistency', 'novelty']) assert.ok(q.json[key], `要有 ${key}`)
+  })
+})
+
+test('抽样交给 worker 之后结果不变：在别的线程上整段算完，和本进程算的一模一样', async () => {
+  const t0 = Date.now() - 3 * DAY
+  const six = TWENTY.slice(0, 6)
+  const events = [
+    line('seed', '你不是助手。', t0),
+    ...six.map((text, i) => line('utterance', text, t0 + (i + 1) * 60_000)),
+  ]
+  const opts = { growthDays: 14 }
+  clearStabilityCache()
+  const local = stability(events, opts, {})
+  assert.ok(local.sample > 0, '前提：这段账本能抽出样')
+  clearStabilityCache()
+  const worker = new Worker(new URL('../lib/quality-worker.js', import.meta.url))
+  try {
+    const got = await new Promise((resolve, reject) => {
+      worker.once('message', resolve)
+      worker.once('error', reject)
+      worker.postMessage({ events, opts, ablate: {}, from: 0, to: local.sample })
+    })
+    assert.equal(got.ok, true, String(got.why))
+    assert.equal(got.sample, local.sample, '抽样次数要和本进程一致，少了就是有一段没跑')
+    assert.ok(Math.abs(got.sum / got.sample - local.score) < 1e-12, `分数要一致，实际 ${got.sum / got.sample} 对 ${local.score}`)
+  } finally {
+    await worker.terminate()
+  }
 })
 
 // ---------------------------------------------------------------- 2

@@ -674,6 +674,49 @@
           failSave(e.message)
         }
       }
+      // 桥建会话的目录（1.1.4）：有些桥不写 rpcId / 时区，直接 append 一条 kind:'user'。
+      // 只有在这些目录里，插件才把那种来信当桥来信认领并记账；目录之外仍判 unknown。
+      async function saveBridgeDirs() {
+        const list = String(bridgeDirsText || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean).slice(0, 20)
+        try {
+          const r = await jpost('/config', { bridge: { dirs: list } })
+          const saved = Array.isArray(r?.config?.bridge?.dirs) ? r.config.bridge.dirs.map(String) : list
+          setBridgeDirsText(saved.join('\n'))
+          flashSaved()
+        } catch (e) {
+          failSave(e.message)
+        }
+      }
+      // 一键把提示里那条会话的目录填进输入框（不直接存，让用户确认后点保存）。
+      const addBridgeDir = (dir) => {
+        const d = String(dir || '').trim()
+        if (!d) return
+        const list = String(bridgeDirsText || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+        if (!list.some((x) => x.toLowerCase() === d.toLowerCase())) list.push(d)
+        setBridgeDirsText(list.slice(0, 20).join('\n'))
+      }
+      const unclaimedBox = (Array.isArray(unclaimed) && unclaimed.length)
+        ? h('div', {
+          style: {
+            marginTop: '10px', padding: '8px 10px', borderRadius: '8px',
+            border: '1px solid var(--warn-border, #8a6d3b)', background: 'var(--warn-bg, rgba(138,109,59,.12))',
+            fontSize: '12.5px', lineHeight: '1.8',
+          },
+        },
+        h('div', { style: { fontWeight: 600, marginBottom: '4px' } },
+          S(`有 ${unclaimed.length} 条会话在说话，却没被认成她的`)),
+        ...unclaimed.slice(0, 5).map((x) => h('div', {
+          key: x.sessionId,
+          style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
+        },
+        h('span', { style: { fontFamily: 'monospace', fontSize: '12px' } }, String(x.sessionId || '').slice(0, 24)),
+        h('span', { className: 'dim' }, x.cwd || '（没有目录）'),
+        x.cwd ? h('button', { style: { padding: '0 6px', fontSize: '12px' }, onClick: () => addBridgeDir(x.cwd) }, '填入目录') : null)),
+        h('div', { className: 'hint', style: { margin: '4px 0 0' } },
+          S('如果是桥，把它的目录填到下面再保存；如果不是桥（比如你别的工具开的会话），可以不管。')),
+        )
+        : null
+
       const bridgeCard = group(S('桥接投递口'),
         S('外面的桥（QQ 群、别的 IM）要往她这儿投递消息时走这条。宿主里那条 /dsh-fish/say 只有 App 自己打得到，外面的程序一律 401，所以单独开了这个口子——只绑 127.0.0.1，只认 /say 与 /whoami 两条路，浏览器里的网页发不过来。'),
         Num({
@@ -686,12 +729,104 @@
               ? `现在开着：${bridgeUrlLive}/whoami（GET，看它在不在）·${bridgeUrlLive}/say（POST，投递一句话）`
               : `端口 ${bridgePort} 上没起来——可能被别的程序占了，换一个。`)
             : '0 = 不开。填一个没人用的端口（比如 17888）就开；只有本机连得进来。',
-        }),        bridgePort > 0
+        }),        h('div', { style: { marginTop: '12px' } },
+          unclaimedBox,
+          h('div', { style: { fontSize: '13px', marginBottom: '4px' } }, '桥建会话的目录'),
+          h('div', { className: 'dim', style: { fontSize: '12px', marginBottom: '6px', lineHeight: '1.7' } },
+            S('有些桥会在自己的目录里开会话，再把消息直接写进去——不经过宿主 prompt，也没有时区、没有 rpcId。把那个目录写在这里，插件才会把它认成桥的会话：认领、涨轮、写她的回复。一行一个，最多 20 条；改完重启 DSH 生效。留空 = 不认。')),
+          h('textarea', {
+            value: bridgeDirsText,
+            rows: 3,
+            placeholder: 'D:\\path\\to\\bridge-workspace',
+            style: { width: '100%', boxSizing: 'border-box', fontFamily: 'inherit', fontSize: '12.5px' },
+            onChange: (e) => setBridgeDirsText(e.target.value),
+          }),
+          h('div', { className: 'row', style: { gap: '8px', marginTop: '6px' } },
+            h('button', { onClick: saveBridgeDirs }, '保存目录')),
+          h('details', { style: { marginTop: '10px' } },
+            h('summary', { style: { cursor: 'pointer', fontSize: '12.5px' } },
+              S('为什么要填这个？什么时候需要填、什么时候不用？')),
+            h('div', { className: 'dim', style: { fontSize: '12px', lineHeight: '1.9', marginTop: '6px' } },
+              h('p', { style: { margin: '0 0 6px' } }, S('1.0.8 起，插件改成按「会话 id」认她，不再按「会话开在哪个目录」认。以前按目录认，你把普通会话开在她家目录里也会被当成她，工具被收窄成「这件事我做不了」——1.0.6 的误伤就是这么来的。改成按 id 之后普通会话安全了；代价是：桥自己建的会话 id 不在册，需要你（或桥）明确指认一次。')),
+              h('p', { style: { margin: '0 0 6px' } }, S('需要填：桥自己建 DSH 会话，而且会话目录不是她家（~/.dsh-fish/home）。第三方 QQ / IM 桥常是这种。页面上方出现「有会话在说话，却没被认成她的」时，也看这里。')),
+              h('p', { style: { margin: '0 0 6px' } }, S('不用填：桥走 POST /say 投递；桥复用了她原来那条会话；桥把会话建在她家目录里（1.1.4 起这种自动认，不必配）；你根本没接桥。')),
+              h('p', { style: { margin: 0 } }, S('不填会怎样：身份段可能还挂着、她也照常回，但对方的话不进记忆、轮数不涨、冷落钟照涨——久了会变成「她以为你很久没来」。已经断掉的那些天不会补记，填好之后从新消息开始恢复。'))))),
+        bridgePort > 0
           ? h('p', { className: 'hint', style: { margin: 0 } },
             '投递的写法：POST JSON 到 /say，正文 {"text":"要说的话"}；可选 scene、channel、room、speaker、speakerId、guest、owner、image。'
             + '不传 scene 就是私聊、进家里那条会话。')
           : null)
 
+      // ---- 群聊场景隐私保护（2026-12-04，用户 m01166）----
+      // 接上桥之后她就可能出现在群里，而她还记得你们俩私下说过什么。
+      // 两颗开关，都是布尔、不用填东西：判定按**这一轮从哪来**走，桥递消息时已经带了场次。
+      // 上面那颗默认没配过（服务端 privacyAuto 为真时界面就是亮着的，那是「接上桥了，替你打开」）；
+      // 一点就把结果写成 true/false，从此听你的、不再自动。
+      async function patchPrivacy(patch) {
+        const before = [privShared, privOnlyGroup]
+        if ('sharedSession' in patch) setPrivShared(patch.sharedSession)
+        if ('hideOnlyInGroup' in patch) setPrivOnlyGroup(patch.hideOnlyInGroup)
+        try {
+          await jpost('/config', { privacy: patch })
+          flashSaved()
+        } catch (e) {
+          setPrivShared(before[0])
+          setPrivOnlyGroup(before[1])
+          failSave(e.message)
+        }
+      }
+      const privOn = privShared ?? privAuto === true
+      const privacyCard = group(S('群聊场景隐私保护'),
+        S('桥接到多人场景时，打开开关后她将不会在群聊场景下透露私聊的任何内容。'),
+        h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', margin: '4px 0 10px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: privOn,
+            onChange: (e) => patchPrivacy({ sharedSession: e.target.checked }),
+            style: { marginTop: '3px', flex: 'none' },
+          }),
+          h('span', null,
+            h('div', null, '打开保护'),
+            h('div', { className: 'dim', style: { fontSize: '12px', lineHeight: '1.7', marginTop: '2px' } },
+              privShared === null
+                ? (privAuto ? '现在替你开着（检测到你在接桥）。点一下就由你说了算。' : '还没接桥，所以先关着；接上桥会自动打开。')
+                : '由你定着：关着就是关着，接上桥也不会自己打开。'))),
+        h('label', {
+          style: {
+            display: 'flex', gap: '8px', alignItems: 'flex-start',
+            opacity: privOn ? 1 : 0.55,
+          },
+        },
+        h('input', {
+          type: 'checkbox',
+          checked: privOnlyGroup,
+          disabled: !privOn,
+          onChange: (e) => patchPrivacy({ hideOnlyInGroup: e.target.checked }),
+          style: { marginTop: '3px', flex: 'none' },
+        }),
+        h('span', null,
+          h('div', null, '只在群里有人时藏'),
+          h('div', { className: 'dim', style: { fontSize: '12px', lineHeight: '1.7', marginTop: '2px' } },
+            S('关着（默认）= 保守：私聊轮也不提，最稳。打开只有群消息那几轮才藏——你一个人在电脑前跟她说话时，她照常提起你们以前说过什么。需要上面那颗开着。')))))
+
+      // 一次性提示（1.1.4）：点「知道了」先本地收起，再记到 notice-seen.json。
+      const dismissNotice = async (id) => {
+        setNotices((prev) => (Array.isArray(prev) ? prev.filter((n) => n.id !== id) : prev))
+        try { await jpost('/notices', { id }) } catch { /* 存不上就下次再提示，界面先收起 */ }
+      }
+      const noticeBanner = (Array.isArray(notices) && notices.length)
+        ? h('div', {
+          style: {
+            marginBottom: '12px', padding: '10px 12px', borderRadius: '8px',
+            border: '1px solid var(--warn-border, #8a6d3b)', background: 'var(--warn-bg, rgba(138,109,59,.12))',
+            fontSize: '12.5px', lineHeight: '1.8',
+          },
+        },
+        ...notices.slice(0, 2).map((n) => h('div', { key: n.id },
+          h('div', { style: { fontWeight: 600, marginBottom: '4px' } }, S(n.title)),
+          ...n.body.map((t, i) => h('p', { key: i, style: { margin: '0 0 6px' } }, S(t))),
+          h('button', { style: { marginTop: '2px' }, onClick: () => dismissNotice(n.id) }, '知道了'))))
+        : null
       const envPage = h('div', { className: 'page' },
         toolsCard,
         // ---- 桥接投递口（2026-11-19，用户 m00805）----
@@ -700,6 +835,9 @@
         // 一个只在本机回环上的投递口，默认关着，要接桥的人自己在这里填端口。
         // 端口存进 config.bridge.port，/config 的保存分支会当场起/停，不用重启。
         bridgeCard,
+        // ---- 群聊场景隐私保护（2026-12-04，用户 m01166）----
+        // 紧挨着桥那一张：只有接了桥才会用上它，两件事在同一屏里才讲得通。
+        privacyCard,
         group('为什么默认只放这几个',
           null,
           h('ul', { style: { margin: 0, paddingLeft: '18px', fontSize: '13px', lineHeight: '1.9', opacity: 0.85 } },
@@ -708,3 +846,7 @@
             h('li', null, '有些工具会真的动到外面：发消息、下文件、跑命令。'))),
         aboutCard,
         )
+
+
+
+

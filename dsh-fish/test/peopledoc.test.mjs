@@ -35,7 +35,7 @@ async function tmpRoot() {
 function model() {
   return {
     day: 5,
-    firstMetAt: T1,
+    firstHeardAt: T1,
     people: peopleOf([
       ev({ id: 'e1', type: 'heard', ts: T1, text: '今天有点累。', who: OWNER }),
       ev({ id: 'e2', type: 'voice', ts: T2, text: '我一般两点才睡。', who: WANG }),
@@ -95,3 +95,15 @@ test('一个人都没有时说的是人话', () => {
   assert.match(text, /还没有/)
   assert.doesNotMatch(text, /undefined/)
 })
+
+test('主人那一页的「第一次见到」认 startAt，不认最早一条 heard（issue #181 第三条）', () => {
+  // 报告人那台：seed 10-28、第一条 heard 11-04。升级后身份文档改对了，
+  // 这份抄本却还写着 11-04——因为 renderPerson() 直接用了 p.firstAt。
+  const m = model()
+  m.startAt = '2026-10-28T11:48:00.000Z'
+  m.firstHeardAt = T1
+  const doc = renderPeopleDoc(m, { pronoun: '他', others: true })
+  assert.match(doc, /第一次见到：10 月 28 日/)
+  assert.doesNotMatch(doc, /第一次见到：11 月 1 日/)
+})
+

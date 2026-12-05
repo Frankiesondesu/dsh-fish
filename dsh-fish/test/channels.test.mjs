@@ -26,6 +26,7 @@ import {
 } from '../lib/channels.js'
 import { addExchange, recentExchanges, BUCKET_HOME, BUCKET_GROUP } from '../lib/talkmem.js'
 import { sayToHer } from '../lib/say.js'
+import { deriveSelf } from '../lib/derive.js'
 import { bumpTurns, homeStatus } from '../lib/home.js'
 import { handoffArmed, markHandoffShown, resetHandoff } from '../lib/handoff.js'
 import { registerObserve } from '../lib/observe.js'
@@ -818,7 +819,11 @@ test('/say 递进换过的新房：交接页要认领（这条路进不了 turns
 
     const say = at.find((x) => x.rid.startsWith('say-'))
     assert.equal(say?.armed, true, '递进去之前就要认领：身份段是在宿主组装 prompt 那一刻求值的')
-    assert.equal(handoffArmed('s-house'), false, '这一轮结完开关要撤')
+    assert.equal(
+      handoffArmed('s-house'),
+      true,
+      '没读到就不撤开关：arm 永远晚于这一轮的装配，撤了就白认领一次（2026-11-28，外部反馈 m00618）',
+    )
 
     const saved = JSON.parse(await readFile(join(root, 'home.json'), 'utf8'))
     assert.match(String(saved.carry ?? ''), /我要去睡了/, '她这一轮没读到（没 handoffShown），carry 留着下一轮再摆')
@@ -859,5 +864,52 @@ test('群聊里的那句不摆交接页：那不是他回书房（carry 原样�
     assert.equal(say?.armed, false, '群聊不摆交接页——书房才是「他回来了」')
     const saved = JSON.parse(await readFile(join(root, 'home.json'), 'utf8'))
     assert.match(String(saved.carry ?? ''), /我要去睡了/)
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+// ------------------------------------------------------------------ 改称呼（/say 这条路）
+
+/** 她正式给他起过一次名——之后「他改口」那条通道才开。 */
+async function sheNamedHim(root) {
+  await appendEvent(
+    { type: 'utterance', text: '他给自己的名字是时梦尘。' },
+    { day: 1, stage: 2, source: 'her' },
+    root,
+  )
+}
+
+test('/say 私聊里他说「以后叫我 X」：这条通道也要落盘（进不了 turns 的 onHuman）', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    await sheNamedHim(root)
+    const { ctx } = fakeCtx()
+
+    const r = await sayToHer(ctx, '以后叫我俊儇。', { root, waitMs: 5_000, sessionId: 's-house' })
+    assert.equal(r.ok, true)
+
+    const { events } = await readEvents(root)
+    const renamed = events.filter((e) => e.type === 'meta' && String(e.text).startsWith('owner-name:'))
+    assert.equal(renamed.length, 1, '经 /say 递进来的改口必须落一条 owner-name:')
+    assert.equal(String(renamed[0].text), 'owner-name:俊儇')
+    assert.equal(deriveSelf(events).name, '俊儇', '下一轮身份段就得按新称呼叫她')
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+})
+
+test('/say 群里那句「喊我汐就好」不改称呼：那不是他本人说的', async () => {
+  const root = await tmpRoot()
+  try {
+    await seed(root)
+    await sheNamedHim(root)
+    const { ctx } = fakeCtx()
+
+    const r = await sayToHer(ctx, '我是林汐，喊我汐就好。', {
+      root, waitMs: 5_000, sessionId: 's-house', channel: 'qq-group:1', scene: 'group', speaker: '林汐',
+    })
+    assert.equal(r.ok, true)
+
+    const { events } = await readEvents(root)
+    const renamed = events.filter((e) => e.type === 'meta' && String(e.text).startsWith('owner-name:'))
+    assert.equal(renamed.length, 0, '群里别人的自我介绍不能写成他的称呼')
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
 })

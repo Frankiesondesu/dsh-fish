@@ -10,8 +10,9 @@
  * 叶子从中轴斜岔出去，四种扇区固定在四个 90° 象限里。
  * 位置是稳定的——同样的数据画两次长得一样，第二次打开还认得哪块是哪块。
  */
-import { deriveSelf } from './derive.js'
+import { deriveSelf, similarity, nameForDisplay } from './derive.js'
 import { buildStances } from './stance.js'
+import { withoutRejectedHeard } from './shared.js'
 
 /**
  * 她自己的名字——从事件流里取，不写死。
@@ -52,6 +53,7 @@ export function herNameOf(events) {
 /** 图例里四个扇区的名字（2026-11-27 用户要求：「人」→「对人的了解」、「听说的」→「听说的事」）。 */
 import { MEMORY_MAP_HTML_B64 } from './memorymap-html.js'
 import { readEvents } from './store.js'
+import { loadConfig } from './settings.js'
 import { examine } from './health.js'
 
 /**
@@ -61,10 +63,18 @@ import { examine } from './health.js'
  * @param {number} [now]
  */
 export function buildViewData(events, model, stances, now = Date.now()) {
+  events = withoutRejectedHeard(Array.isArray(events) ? events : [])
   // who 在 S1 之后可能是 {id, name}：渲染层只会印字符串，这里统一折成名字
   const whoName = (w) => (w && typeof w === 'object' ? (w.name || w.id || '') : (w || ''))
   const at = (ev) => Date.parse(ev.ts || ev.at || 0) || 0
-  const t0 = Math.min(...events.map(at).filter(Boolean))
+  const ticks = []
+  let t0 = Infinity
+  for (const ev of events) {
+    const t = at(ev)
+    if (!t) continue
+    ticks.push(t)
+    if (t < t0) t0 = t
+  }
   if (!Number.isFinite(t0)) return { meta: { t0: now, t1: now, counts: {} }, sectors: [], spines: {}, tracks: [], nodes: [], edges: [] }
 
   // ── 扇区定义：角度从 -90°（正上）开始顺时针
@@ -79,10 +89,42 @@ export function buildViewData(events, model, stances, now = Date.now()) {
   // ── 收集节点
   const nodes = []
   const edgeMap = new Map()
+
+  // 2026-12-03（外部报告）：同一件事说了两遍，图上会并排长出两个点。
+  // 真机 60 条判断里有 3 组 5 对相似度 ≥0.9（两句完全相同、一句是另一句的前缀变体）。
+  // 派生层不改她的判断（那会动她的记忆），只在**视图**上并片：最早那条当代表，
+  // mentions / verified 累加，其余 id 记在 mergedIds 里，所有边改指向代表。
+  const BELIEF_MERGE_SIM = 0.9
+  const beliefAlias = new Map()
+  const mergedBeliefs = new Map()
+  {
+    const rankedById = new Map((model.ranked || []).map((r) => [String(r.id), r]))
+    const reps = []
+    const history = [...(model.beliefsHistory || [])]
+      .sort((a, b) => (Date.parse(a.since) || 0) - (Date.parse(b.since) || 0))
+    for (const b of history) {
+      const text = String(b.text ?? '').trim()
+      if (!text) continue
+      const rep = reps.find((r) => similarity(text, r.text) >= BELIEF_MERGE_SIM)
+      if (!rep) { reps.push({ id: String(b.id), text }); continue }
+      beliefAlias.set(String(b.id), rep.id)
+      const ref = rankedById.get(String(b.id)) || b
+      const agg = mergedBeliefs.get(rep.id) || { count: 1, mentions: 0, verified: 0, ids: [rep.id] }
+      agg.count += 1
+      agg.mentions += Number(ref.mentions || 0)
+      agg.verified += Number(ref.verified || 0)
+      agg.ids.push(String(b.id))
+      mergedBeliefs.set(rep.id, agg)
+    }
+  }
+  const canonId = (id) => beliefAlias.get(String(id)) ?? String(id)
+
   const addEdge = (a, b, kind) => {
     if (!a || !b || a === b) return
-    const k = a < b ? a + '|' + b + '|' + kind : b + '|' + a + '|' + kind
-    if (!edgeMap.has(k)) edgeMap.set(k, { a: a < b ? a : b, b: a < b ? b : a, kind })
+    const ca = canonId(a), cb = canonId(b)
+    if (ca === cb) return
+    const k = ca < cb ? ca + '|' + cb + '|' + kind : cb + '|' + ca + '|' + kind
+    if (!edgeMap.has(k)) edgeMap.set(k, { a: ca < cb ? ca : cb, b: ca < cb ? cb : ca, kind })
   }
 
   const beliefIds = new Set((model.beliefs || []).map((b) => b.id))
@@ -91,8 +133,11 @@ export function buildViewData(events, model, stances, now = Date.now()) {
 
   // 1. 判断（含被推翻的旧句）
   for (const b of model.beliefsHistory || []) {
+    // 同一件事的重复句已经在上面并进了代表片，不再单独长点。
+    if (beliefAlias.has(String(b.id))) continue
     const t = Date.parse(b.since) || 0
     const ref = (model.ranked || []).find((r) => r.id === b.id) || b
+    const agg = mergedBeliefs.get(String(b.id))
     nodes.push({
       id: b.id, kind: 'belief',
       text: b.text, at: t,
@@ -103,13 +148,21 @@ export function buildViewData(events, model, stances, now = Date.now()) {
       // who 现在可能是 {id,name} 这样的对象（S1「谁说的」之后）：面板直接印会出一个
       // [object Object]。这里就折成名字，别把这个坑留给渲染层。
       who: whoName(b.who),
-      mentions: Number(ref.mentions || 0),
-      verified: Number(ref.verified || 0),
-      solid: solidIds.has(b.id),
+      mentions: Number(ref.mentions || 0) + Number(agg?.mentions || 0),
+      verified: Number(ref.verified || 0) + Number(agg?.verified || 0),
+      // 并片之后，牢度/在用/最后一次想起都按「这一片」里最亮的那个算：
+      // 只看代表 id 的话，别名是实心或还活着时，代表点会被画成空心/已归档。
+      solid: solidIds.has(b.id) || (agg?.ids || []).some((id) => solidIds.has(id)),
       stale: Boolean(ref.stale),
       // 最后一次被想起的时间——「快忘了」要按观察时刻现算，不能读死的 stale 布尔
-      lastTouch: Number(ref.lastTouchedAt || 0),
-      active: beliefIds.has(b.id),
+      lastTouch: Math.max(Number(ref.lastTouchedAt || 0), ...(agg?.ids || []).map((id) => {
+        const hit = (model.ranked || []).find((r) => r.id === id)
+        return Number(hit?.lastTouchedAt || 0)
+      })),
+      active: beliefIds.has(b.id) || (agg?.ids || []).some((id) => beliefIds.has(id)),
+      // 并了几片（>1 时图上可以标一个数，让人知道这里不是漏画）
+      merged: agg?.count || 1,
+      mergedIds: agg?.ids || [],
     })
     // 两条判断互相矛盾（derive 的 clash：同一周内、方向相反）——这是唯一一种
     // 「她自己跟自己过不去」的边，画面上要能一眼看见。
@@ -120,7 +173,9 @@ export function buildViewData(events, model, stances, now = Date.now()) {
   for (const v of model.voices || []) {
     nodes.push({
       id: v.id, kind: 'heard', text: v.text, at: Date.parse(v.at) || 0,
-      from: v.bvid ? `BV ${v.bvid}` : '', echoed: Boolean(v.echoed),
+      // 先说这话的是谁，其次才是它在哪条视频下（bvid 只做兜底）。
+      // 2026-12-03：voice 事件带 who 之后，评论区的字也能连到那个人。
+      from: whoName(v.who) || (v.bvid ? `BV ${v.bvid}` : ''), echoed: Boolean(v.echoed),
     })
   }
   for (const e of events.filter((x) => x.type === 'heard')) {
@@ -128,12 +183,15 @@ export function buildViewData(events, model, stances, now = Date.now()) {
     nodes.push({ id: e.id, kind: 'heard', text: e.text, at: at(e), from: whoName(e.who) })
   }
 
-  // 3. 人物（界面上不写主人的真名——公开版不该把用户的名字烙进图里）
+  // 3. 人物（2026-12-01 用户 m01252：不预设「主人」——她怎么叫{T}，节点就写什么；
+  // 还没有称呼时写「你」。改名不回写旧名字：`model.people` 的 name 取最近一次生效的称呼）
   for (const p of model.people || []) {
     const pid = 'person:' + (p.id || p.name)
+    // 2026-12-03（外部报告）：`model.name` 可能是低置信猜出来的残段（真机上是单字「用」），
+    // 直接印就等于把她对他的称呼写歪；拿不出手时退回「你」。
     nodes.push({
       id: pid, kind: 'person',
-      text: p.id === 'owner' ? '主人' : (p.name || '一个人'),
+      text: p.id === 'owner' ? nameForDisplay(p.name, '你') : (p.name || '一个人'),
       at: p.firstAt || t0,
       judged: Number(p.judged || 0),
       judgmentIds: p.judgmentIds || [],
@@ -147,20 +205,25 @@ export function buildViewData(events, model, stances, now = Date.now()) {
     // since 可能是 ISO 字符串（buildStances 直接给的）：不转成毫秒的话，
     // 后面按时间算半径会得到 NaN，节点就静默消失了——HUD 上数得到、图上没有。
     const since = typeof s.since === 'number' ? s.since : (Date.parse(s.since) || now)
+    // 2026-12-03（外部报告）：buildStances 输出的是 `members`（判断 id 数组），
+    // 这里原来读 `s.group`，于是立场节点全是孤点、卫星边一条也没有。两个名字都认，
+    // 老数据（若有 group）不至于断掉。
+    const members = Array.isArray(s.members) ? s.members : (Array.isArray(s.group) ? s.group : [])
     nodes.push({
       id, kind: 'stance', text: s.text || s.title || '', at: since,
-      kindOf: s.kind || '', group: s.group || [],
+      kindOf: s.kind || '', group: members,
     })
-    for (const m of s.group || []) {
+    for (const m of members) {
       const mid = typeof m === 'string' ? m : m && m.id
       if (mid) addEdge(id, mid, 'stance')
     }
   }
 
   // 5. 原话：所有 utterance（其中已是判断的复用，其余标记为未认领）
-  const beliefNodeIds = new Set(nodes.filter((n) => n.kind === 'belief').map((n) => n.id))
+  // 并片之后，被并掉的那几条也不再以「原话」身份单独长点——它们已经算进代表片。
+  const beliefNodeIds = new Set((model.beliefsHistory || []).map((b) => String(b.id)))
   for (const e of events.filter((x) => x.type === 'utterance')) {
-    if (beliefNodeIds.has(e.id)) continue
+    if (beliefNodeIds.has(String(e.id))) continue
     nodes.push({
       id: e.id, kind: 'said', text: e.text, at: at(e),
       confidence: Number(e.confidence ?? 0.5),
@@ -185,6 +248,25 @@ export function buildViewData(events, model, stances, now = Date.now()) {
     if (!v.bvid) continue
     const bid = matByBvid.get(v.bvid)
     if (bid) addEdge(v.id, bid, 'about')
+  }
+  // 2026-12-01（用户 m01484，A+C 的 C）：听来的话连到人。
+  // 以前人物节点只有「判断」这一种边，`voice` / `heard` 只是带一行 `from` 的孤立点——
+  // 她在群里听来的、在评论区读到的，明明记在某个人名下，星图上却看不出和谁有关。
+  // 只在名字能唯一对上时连（人物名来自 `model.people`，同名的那一行本来就不猜）。
+  {
+    const byPersonName = new Map()
+    for (const p of model.people || []) {
+      const name = String(p?.name ?? '').trim()
+      if (!name) continue
+      const pid = 'person:' + (p.id || p.name)
+      // 同名多个人时不猜（与 people.js 的「同名不猜」同一条取舍）。
+      byPersonName.set(name, byPersonName.has(name) ? '' : pid)
+    }
+    for (const n of nodes) {
+      if (n.kind !== 'heard' || !n.from) continue
+      const pid = byPersonName.get(String(n.from).trim())
+      if (pid) addEdge(n.id, pid, 'hearsay')
+    }
   }
   // 同 topic / 同 who
   const byTopic = new Map(), byWho = new Map()
@@ -337,6 +419,8 @@ export function buildViewData(events, model, stances, now = Date.now()) {
   // ── 统计
   const counts = {}
   for (const n of nodes) counts[n.kind] = (counts[n.kind] || 0) + 1
+  // 并掉的片数（视图层合并，不是删数据）：图上判断点少了这么多，但一条都没丢。
+  counts.merged = [...mergedBeliefs.values()].reduce((n, g) => n + (g.count - 1), 0)
 
   // ── 横轴曲线：一条线 = 一条判断的命
   // 出生（第一次说出口）→ 被想起时的起伏 → 被改写/被推翻时的转折。
@@ -351,19 +435,24 @@ export function buildViewData(events, model, stances, now = Date.now()) {
 
   const tracks = []
   for (const b of model.beliefsHistory || []) {
+    // 并进代表片的那几条不再各画一条曲线：图上只有一个点，曲线也要只有一条。
+    if (beliefAlias.has(String(b.id))) continue
     const born = Date.parse(b.since)
     if (!Number.isFinite(born)) continue
+    const agg = mergedBeliefs.get(String(b.id))
+    const mentions = Number(b.mentions || 0) + Number(agg?.mentions || 0)
+    const isSolid = solidIds.has(b.id) || (agg?.ids || []).some((id) => solidIds.has(id))
     const pivots = (reviseAt.get(b.id) || []).filter(Number.isFinite).sort((a, c) => a - c)
     const base = typeof b.confidence === 'number' ? b.confidence : 0.6
     const pts = [[born, Math.max(0.06, base * 0.5)]]
-    const recalls = Math.min(6, b.mentions || 0)
+    const recalls = Math.min(6, mentions)
     for (let i = 1; i <= recalls; i++) {
       pts.push([born + (now - born) * (i / (recalls + 1)), Math.min(0.92, base * 0.5 + 0.08 * i)])
     }
     for (const p of pivots) pts.push([p, Math.min(0.95, base + 0.15)])
     const tail = b.verdict === 'refuted' ? 0.04 : b.verdict === 'refined' ? base * 0.75 : Math.min(0.98, base + 0.2)
     pts.push([pivots.length ? Math.max(pivots[pivots.length - 1], now - 86400000) : now, tail])
-    tracks.push({ id: b.id, text: String(b.text || ''), solid: solidIds.has(b.id), verdict: b.verdict || null, pts })
+    tracks.push({ id: b.id, text: String(b.text || ''), solid: isSolid, verdict: b.verdict || null, pts })
   }
 
   const view = {
@@ -386,7 +475,7 @@ export function buildViewData(events, model, stances, now = Date.now()) {
       growth: Math.max(1, Number(model.growthDays) || 30),
       // 她经历过的每一个事件（含系统记账）的时间戳。用来在外圈刻刻度——
       // 密的那几天就是她活得最凶的那几天，这是真数据，不是装饰。
-      ticks: events.map(at).filter(Boolean),
+      ticks,
       // 他不在的那几段。absence.ts 是「发现他不在」的那一刻，days 是空了几天，
       // 所以区间是 [ts - days*DAY, ts]——那几天她一个人待着。
       absences: events
@@ -438,19 +527,41 @@ export function buildViewData(events, model, stances, now = Date.now()) {
 }
 
 /**
+ * 嵌进 <script> 里的一段 JSON（2026-11-27）：
+ * JSON.stringify 不会转义 `<`，她的发言里只要出现一个 `</script>`，这段数据就把
+ * <script> 提前关掉，后面的字直接变成 HTML/JS 执行——那是从「别人写的评论」
+ * 到她记忆页的一条注入路径。所以这里把 < > & 与行分隔符都写成 \u 形式：
+ * 解析出来完全一样，但字符串里不再有任何能闭合标签的字符。
+ * @param {any} v
+ */
+export function scriptJson(v) {
+  return JSON.stringify(v)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
+/**
  * 拼出完整页面：模板（base64 内嵌）+ 实时数据（替换掉模板里那行 view.js 引用）。
  * @param {string} root 插件数据家（~/.dsh-fish）
+ * @param {{ config?: any }} [opts] 可传入只读加载的配置，避免读取路径触发文件修复。
  */
-export async function renderMemoryMapHtml(root) {
-  const { events } = await readEvents(root)
-  const model = deriveSelf(events, { growthDays: 30 })
+export async function renderMemoryMapHtml(root, opts = {}) {
+  const { events: rawEvents } = await readEvents(root)
+  const config = opts.config ?? (await loadConfig(root).catch(() => ({ config: null }))).config
+  // 图是一张本机的全景（2026-12-04，用户 m01140）：**不按共用会话档裁**。
+  // 打开它的人只能是他自己，这里要的是「她一共被说过什么」，裁掉 heard 等于图缺一块。
+  const events = withoutRejectedHeard(rawEvents)
+  const model = deriveSelf(events, { growthDays: config?.growthDays ?? 30, owner: config?.owner })
   const stances = buildStances(model)
   const view = buildViewData(events, model, stances)
   // 体检页要和图上用同一份 events，否则页面里的数字和图上的点对不上
-  const health = examine(events, { growthDays: 30 })
+  const health = examine(events, { growthDays: config?.growthDays ?? 30 })
   const html = Buffer.from(MEMORY_MAP_HTML_B64, 'base64').toString('utf8')
   const data =
-    '<script>window.__VIEW__=' + JSON.stringify(view) +
-    ';window.__HEALTH__=' + JSON.stringify(health) + ';</script>'
+    '<script>window.__VIEW__=' + scriptJson(view) +
+    ';window.__HEALTH__=' + scriptJson(health) + ';</script>'
   return html.replace('<script src="view.js"></script>', data)
 }

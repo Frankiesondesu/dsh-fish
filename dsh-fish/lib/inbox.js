@@ -161,24 +161,33 @@ const TYPE_LABEL = {
  *
  * 2026-10-24 起只写**留话**：她在对话框里说的话本来就能在对话里看到，
  * 这个文件只负责「她特意留的那几句」。
+ * @param {string} [root]
+ * @param {{ limit?: number, box?: any }} [opts]
  */
-export async function writeInboxFile(root = rootDir(), { limit = 60 } = {}) {
-  const box = await readInbox(root, { limit, lettersOnly: true })
+export async function writeInboxFile(root = rootDir(), { limit = 60, box = null } = {}) {
+  // 2026-12-02（issue #184 第四条）：同一个请求里已经读过一遍的，直接复用。
+  // `/inbox` 原来先 readInbox(200) 再 writeInboxFile（内部又 readInbox(60)），
+  // 两千多条事件时这一条路由要多花一倍时间。
+  const data = box ?? (await readInbox(root, { limit, lettersOnly: true }))
   const lines = []
   lines.push('# 大肥鱼留给你的话')
   lines.push('')
-  lines.push(`共 ${box.total} 封，未读 ${box.unread} 封。最新在上。`)
+  lines.push(`共 ${data.total} 封，未读 ${data.unread} 封。最新在上。`)
   lines.push('')
   lines.push('这里只有特意留给你的。平常说的话在对话框里，不在这儿。')
   lines.push('')
-  if (!box.rows.length) {
+  if (!data.rows.length) {
     lines.push('> 还没有。这是起点，不是故障。')
     lines.push('')
     const empty = join(paths(root).root, 'inbox.md')
-    await writeAtomic(empty, lines.join('\n'))
+    const next = lines.join('\n')
+    try {
+      if ((await fs.readFile(empty, 'utf8')) === next) return empty
+    } catch { /* 没有就照常写 */ }
+    await writeAtomic(empty, next)
     return empty
   }
-  for (const r of box.rows) {
+  for (const r of data.rows) {
     // 2026-11-03（issue #19）：走本地钟，别直接切 ISO 串——切出来是 UTC。
     const when = localStamp(r.ts)
     const label = r.type === 'utterance' && r.letter ? '她留给你的话' : (TYPE_LABEL[r.type] ?? r.type)
@@ -192,7 +201,14 @@ export async function writeInboxFile(root = rootDir(), { limit = 60 } = {}) {
     lines.push('')
   }
   const file = join(paths(root).root, 'inbox.md')
-  await writeAtomic(file, lines.join('\n'))
+  const next = lines.join('\n')
+  // 2026-12-02（issue #184 第四条）：内容没变就不写盘。开一次设置页就重写一遍
+  // 这个文件，在 Windows 上要几十毫秒；而它一天才变一次。
+  try {
+    const cur = await fs.readFile(file, 'utf8')
+    if (cur === next) return file
+  } catch { /* 没有就照常写 */ }
+  await writeAtomic(file, next)
   return file
 }
 

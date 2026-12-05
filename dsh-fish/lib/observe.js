@@ -37,6 +37,8 @@ import { buildOutingRoutes } from './observe-outing.js'
 // 本地通路（fork，2026-11-01）：给进程外的 IM 网关一条回环 + 共享密钥的路。
 // 1.1.2 上游把 observe.js 拆薄后，这套东西整体住进 fork 自有的 observe-local.js。
 import { mountLocalRoutes } from './observe-local.js'
+// 观测站（上游 1.1.7+）：默认关，开时才挂路由；和 fork 的本地通路各管各的，两条都留。
+import { registerWebUiRoutes } from './webui/server.js'
 
 export { metaIdLines, settleTripReview, resolveSessionAgent }
 // fork 符号原从本文件导出（1.1.2 前的 observe.js 是巨石文件）；实现搬进 observe-local.js
@@ -185,10 +187,13 @@ export function registerObserve(ctx, deps = {}) {
     ...buildDataRoutes(env),
     ...buildOutingRoutes(env),
     ['/memory-map', async (_req, res) => {
-      // 页面本身在独立端口上，这里只把地址告诉前端
+      // 记忆星图不随共用会话档关闭（2026-12-04，用户 m01140）：那张图只有本机看得见——
+      // 地址是 127.0.0.1、口令每次启动换一枚、她的工具面上也没有取它的手，外泄路径不成立。
+      // 页面本身在独立端口上，这里只把地址告诉前端。地址里带着这次启动的口令
+      // （lib/mapserve.js），只从这条栅栏后面的路由交出去，也不许被缓存。
       const url = mapUrl()
       try {
-        res.writeHead(url ? 200 : 503, { 'content-type': 'application/json; charset=utf-8' })
+        res.writeHead(url ? 200 : 503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         res.end(JSON.stringify(url ? { url } : { error: '记忆图没起来' }))
       } catch { /* ignore */ }
     }],
@@ -196,6 +201,20 @@ export function registerObserve(ctx, deps = {}) {
 
   const webServer = safeGet(ctx, 'webServer')
   if (!webServer?.register) return { dispose: pressure.dispose }
+
+  // 观测站（2026-12-04）：默认关，只有 `config.webui.enabled === true` 才挂路由。
+  // 读配置是异步的，这里等它一下——**关着就一条路由都不注册**，不是注册完再挡回去：
+  // 一个默认开着的第二套界面，等于替他决定「这插件现在长什么样」。
+  let observeStopped = false
+  void loadConfig(root)
+    .then(({ config: wc }) => {
+      if (observeStopped || wc?.webui?.enabled !== true) return
+      const webui = registerWebUiRoutes(ctx, { root, version: deps.version, syncBridgePort })
+      disposers.push(() => webui.dispose())
+    })
+    .catch((err) => {
+      logLine('warn', ['观测站开关没读出来，按关闭处理：', String(/** @type {any} */ (err)?.message ?? err).slice(0, 120)], root)
+    })
 
   for (const [p, h] of routes) {
     const ex = p === '/' ? { kind: 'exact', path: PREFIX, handler: guarded(h) } : { kind: 'prefix', path: PREFIX + p, handler: guarded(h) }
@@ -224,16 +243,20 @@ export function registerObserve(ctx, deps = {}) {
   })
   disposers.push(() => { try { closeWikiServer() } catch { /* ignore */ } })
 
-  startMapServer({
-    getHtml: async () => {
-      try {
-        return await renderMemoryMapHtml(root)
-      } catch (err) {
-        logLine('warn', ['记忆图生成失败', String(/** @type {any} */ (err)?.message ?? err)], root)
-        throw err
-      }
-    },
-  })
+  // 记忆星图照旧起（同上，不退）。端口没变、口令没变，只是不再按共用会话档关。
+  {
+    startMapServer({
+      root,
+      getHtml: async () => {
+        try {
+          return await renderMemoryMapHtml(root)
+        } catch (err) {
+          logLine('warn', ['记忆图生成失败', String(/** @type {any} */ (err)?.message ?? err)], root)
+          throw err
+        }
+      },
+    })
+  }
   disposers.push(() => { try { closeMapServer() } catch { /* ignore */ } })
 
   void (async () => {
@@ -248,6 +271,7 @@ export function registerObserve(ctx, deps = {}) {
 
   return {
     dispose() {
+      observeStopped = true
       try { qrLogin.clear() } catch { /* ignore */ }
       for (const d of disposers) { try { d() } catch { /* ignore */ } }
     },

@@ -1,20 +1,10 @@
 /**
- * 来源登记（1.0，2026-11-12）
- *
- * 契约定了「一条素材长什么样」，这里定「有哪些来源、各自是哪一类」。
- *
- * 为什么要有这一层：来源分级不能由来源自己说。B 站是 `fact`（它有可核对的事实项：
- * 时长、UP 主、播放量）；知乎回答、贴吧帖子是 `opinion`（只有观点）；小说是
- * `fiction`（只能当素材）。这一层就是那张表。
- *
- * 现在的状态：
- *   - `bili` 是内置来源，走自己的 `toMaterial()`（数据是 `absorb()` 抓的）；
- *   - 外面的插件可以在设置里登记一个来源（名字 + 它自己的工具名 + 类别），
- *     但**接进来还需要一个收口工具**（还没做，见 `docs/素材契约.md` 末尾）。
- *     在那之前，登记只是登记，不会自动把第三方内容变成素材。
+ * 来源登记与契约适配。登记的类别优先于返回内容的声明，同名内置来源优先。
+ * bili 由内置抓取流程生成素材；第三方登记仅提供名称、工具名和类别。
+ * 调用方需明确调用 sourceMaterial 并完成防护、渲染与记账，不自动捕获工具结果。
  */
 
-import { KIND_GRADE, SOURCE_KINDS, coerceMaterial, fromPlainText, materialFromToolText } from './contract.js'
+import { KIND_GRADE, SOURCE_KINDS, coerceMaterial, fromPlainText } from './contract.js'
 
 /** 内置来源。`tool` 为空表示不走外部工具、由本插件自己抓。 */
 export const BUILTIN_SOURCES = Object.freeze([{ name: 'bili', kind: 'fact', tool: '' }])
@@ -80,12 +70,16 @@ export function sourceMaterial(raw, o = {}) {
   const at = o.now ?? Date.now()
 
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const r = coerceMaterial(raw, { source: name, kind, now: at })
+    const input = SOURCE_KINDS.includes(o.kind) ? { ...raw, kind } : raw
+    const r = coerceMaterial(input, { source: name, kind, now: at })
     return r.ok ? r.material : null
   }
   if (typeof raw === 'string') {
-    const parsed = materialFromToolText(raw, { source: name, kind, now: at })
-    if (parsed) return parsed
+    // 结构化返回走同一道登记类别；不合规的 JSON 不能再包装成普通素材。
+    try {
+      const object = JSON.parse(raw)
+      if (object && typeof object === 'object') return sourceMaterial(object, o)
+    } catch { /* 普通文本照旧 */ }
     const text = raw.trim()
     if (!text) return null
     return fromPlainText({ source: name, kind, text, at, key: `${name}:${text.slice(0, 40)}` })

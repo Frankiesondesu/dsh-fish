@@ -28,10 +28,13 @@ import { rootDir, paths, readEvents, readJson, writeAtomic, listDiary, diaryDate
 import { cleanText, clipText } from './clip.js'
 import { localDayIndex } from './schema.js'
 import { loadConfig, biliOn, dateKey } from './settings.js'
-import { DEFAULT_PRONOUN, fillOwner, pronounOf } from './pronoun.js'
-import { PRONOUN_ASK_BRIEF } from './pronounask.js'
+// 上游 1.1.9 的称呼/隐私符号（ownerWordOf/primePronoun/slotNameOf/sharedNow…）都要留，
+// 非冲突区的 renderSelfDoc 已在用；fork.31 的缓存版 deriveSelfCached 并存（derive.js re-export）。
+import { DEFAULT_PRONOUN, fillOwner, ownerWordOf, primePronoun, pronounOf, slotNameOf } from './pronoun.js'
+import { PRONOUN_ASK_BRIEF, pronounAskState } from './pronounask.js'
 import { deriveSelfCached, rememberGateStage } from './derive.js'
-import { personaLine, toolBrief, RECALL_BRIEF, SPEAK_BRIEF, SPEAK_OFF_BRIEF, LETTER_BRIEF, NOTE_BRIEF, MAKE_BRIEF, APPOINT_BRIEF, ASK_BRIEF, proactiveBrief, DREAM_BRIEF, scheduleBrief, SCHEDULE_NAMES, DIARY_BRIEF, SLEEP_BRIEF } from './persona.js'
+import { sharedNow, currentScene } from './shared.js'
+import { personaLine, toolBrief, toolHints, RECALL_BRIEF, SPEAK_BRIEF, SPEAK_OFF_BRIEF, LETTER_BRIEF, NOTE_BRIEF, MAKE_BRIEF, APPOINT_BRIEF, ASK_BRIEF, proactiveBrief, DREAM_BRIEF, scheduleBrief, SCHEDULE_NAMES, DIARY_BRIEF, SLEEP_BRIEF } from './persona.js'
 import { resumeLines } from './use.js'
 import { proactiveConfig } from './proactive.js'
 import { LOOK_BRIEF, LOOK_OFF_BRIEF, WATCH_RULE } from './browse.js'
@@ -73,7 +76,7 @@ const OWN_NAMES = new Set([...HER_TOOLS, 'her_say', 'bring_back'])
  * 那句话会前后改口（白名单里填了 her_say 时，注册前念它、注册后又不念）。
  * 白名单里她自己的名字（见 `OWN_NAMES`）两种情况下都不念。
  *
- * @returns {{extra: string[], dream: boolean, schedule: string[]}}
+ * @returns {{extra: string[], dream: boolean, schedule: string[], hints: Record<string, string>}}
  */
 export function toolSectionsNow(config) {
   const cfgAllow = (config?.tools?.allow ?? []).map((n) => String(n).trim()).filter(Boolean)
@@ -81,7 +84,7 @@ export function toolSectionsNow(config) {
   const running = currentAllowTools()
   const notOwn = (n) => !OWN_NAMES.has(n)
   if (!running) {
-    return { extra: cfgAllow.filter(notOwn), dream: dreamCfg, schedule: cfgAllow.filter((n) => SCHEDULE_NAMES.includes(n)) }
+    return { extra: cfgAllow.filter(notOwn), dream: dreamCfg, schedule: cfgAllow.filter((n) => SCHEDULE_NAMES.includes(n)), hints: toolHints(config) }
   }
   // 运行中的名单 = 她自己的那几件 + 启动时白名单里额外放行的；念给她听的只是后者里别人的工具。
   const startExtra = currentAllowExtra() ?? []
@@ -90,6 +93,8 @@ export function toolSectionsNow(config) {
     // 关掉梦当场生效（her_dream 自己也会答「梦这一项关着」）；打开要等重启，名单里有了才算。
     dream: dreamCfg && running.includes('her_dream'),
     schedule: running.filter((n) => SCHEDULE_NAMES.includes(n)),
+    // 处境句（2026-12-05，issue #208）：内置默认盖不过用户填的，见 lib/persona.js 的 toolHints。
+    hints: toolHints(config),
   }
 }
 
@@ -332,7 +337,7 @@ export async function continuityOf(root = rootDir(), now = Date.now(), events) {
  * @param {object} model deriveSelf 的结果
  * @returns {string}
  */
-export function renderSelfDoc(model, { sendTools = [], budget, continuity, browse = true, speak = false, grants = [], shown, sleepKeep, diary = true, sleepEveryDays = 0, bansMuted = false, extraTools = [], restricted = true, dream = false, schedule = [], proactive = false, resume = '', echo = true, anchor = false, pronoun = DEFAULT_PRONOUN, works = null, peopleOthers = false } = {}) {
+export function renderSelfDoc(model, { sendTools = [], budget, continuity, browse = true, speak = false, grants = [], shown, sleepKeep, diary = true, sleepEveryDays = 0, bansMuted = false, extraTools = [], hints = {}, restricted = true, dream = false, schedule = [], proactive = false, resume = '', echo = true, anchor = false, pronoun = DEFAULT_PRONOUN, pronounSet = true, works = null, peopleOthers = false, soul = false } = {}) {
   // issue #64：schedule 传的是「白名单里真的放行的 schedule_*」。只放一个就只写一个，
   // 不能告诉她有四个——另外三个会被守卫挡回「这件事我做不到」。
   // 老调用方传 true/false 也认：true = 四个都有。
@@ -352,7 +357,7 @@ export function renderSelfDoc(model, { sendTools = [], budget, continuity, brows
   // sleepKeep 要一路传到 buildSections：漏传就等于不限制，设置页改了文档一个字都不变（issue #67）。
   // S3-d（1.1.0）：peopleOthers 同理——开关管的是「她能不能看见别人」，不只是要不要落盘。
   // 关着的时候「你认识的{T}」只有主人那一行（`lib/people.js` 的 peopleSection 里滤掉其余人）。
-  let identity = personaLine(model, { withBans: !bansMuted, budget, shown, sleepKeep, continuity, echo, anchor, pronoun, works, peopleOthers })
+  let identity = personaLine(model, { withBans: !bansMuted, budget, shown, sleepKeep, continuity, echo, anchor, pronoun, works, peopleOthers, soul })
   // 导入的人设不追加「你已经可以了」——那句是我们的成长叙事，对方的人设里没有这一段。
   if (!bansMuted && grants.includes('learn-affection')) {
     identity = identity
@@ -364,7 +369,7 @@ export function renderSelfDoc(model, { sendTools = [], budget, continuity, brows
     identity,
     '',
     '## 我手上有什么',
-    toolBrief(extraTools, { restricted }),
+    toolBrief(extraTools, { restricted, soul, hints }),
     // 履历（2026-11-07，用户 m00493 的「履历式」）：从 use: 账反推「我做过这些事」。
     // 没有账就整节不写——空白比一句「你还没做过什么」好。
     ...(resume ? [resume, ''] : []),
@@ -394,6 +399,10 @@ export function renderSelfDoc(model, { sendTools = [], budget, continuity, brows
     // 代词（issue #127 C 案，2026-11-12）：称呼由人定、由她自己问一次。
     // 常驻注册（不像梦/定时那样有开关），所以说明也常驻。
     PRONOUN_ASK_BRIEF,
+    // 2026-11-29（外部反馈：她写日记一直把主人写成「他」）：那个字没人定过的时候，
+    // 得让她知道文档里的「他」只是默认写法。不说，她会把它当成事实照着写，
+    // 也就永远想不起问这一次。
+    ...(pronounSet ? [] : ['文档里写着的那个字是默认的——{T}没说过要用它。要是不对，问一次就好。']),
     '',
     // 梦（2026-10-30，本机实验 A 案，用户 m02837）：只有 `.dev` 存在时才挂这一段。
     // 挂不挂跟工具装没装必须是同一个判据——否则公开版里她会被告诉「你有这个工具」，
@@ -425,8 +434,9 @@ export function renderSelfDoc(model, { sendTools = [], budget, continuity, brows
   body.push(
     // 2026-10-26（用户 m00507）：原来的触发语是「……」，她当成用户发来的一句话去猜，
     // reasoning 里写「用户发来的只有一个省略号，没有实质请求」，侧栏标题还被生成成 Error。
-    // 说明必须常驻：手动唤醒走 wake()（那段会带 WAKE_HINT），启动时的 wakeIfBlank 不带，
-    // 所以只有放进身份文档，两个入口才都盖得住。
+    // 说明必须常驻：这一段是身份文档的一部分，每一轮都在；2026-11-28 起
+    // 手动唤醒的那句说明（lib/identity.js 的 WAKE_HINT）也常驻 system 段，
+    // 两条路互不依赖，两个入口都盖得住。
     '## 被叫醒的时候',
     // 2026-11-04（用户 m01112）：正式唤醒改走 deliver.js 之后，对话里落下的正文是一个空格，
     // 不再是「（醒一醒）」那样的句子。这一段如果只说「括号里的短句」，她会去找一句不存在的话，
@@ -524,7 +534,14 @@ export async function writeSelfDoc(root = rootDir(), { log, exec, tenant } = {})
     // 插件包的窗口里，壳那边拿到 ECONNRESET → 「应用无法启动」弹窗。缓存键是
     // 账本指纹 + growthDays + 分钟桶，同一本账本同一分钟内只算一次，语义不变。
     const t0 = Date.now()
-    const model = deriveSelfCached(events, { growthDays: config.growthDays })
+    // 不传 now（缓存键按分钟分桶，见 derivecache.js 的 stamp）——传了 Date.now() 永远不命中，
+    // 上面「同一分钟只算一次」当场作废。deriveSelf 默认就是 Date.now()，等价。
+    // 上游 1.1.9：按这一轮场次决定隐私档（sharedNow + currentScene），primePronoun 让称呼
+    // 从盘上读进来。两者都是派生前的副作用/参数，fork 的缓存版照做，只是把函数换成缓存版。
+    // sharedSession 已进缓存键（derivecache.js），群聊档与私聊档不会串。
+    const sharedSession = sharedNow(config, events, currentScene())
+    primePronoun(root)
+    const model = deriveSelfCached(events, { growthDays: config.growthDays, owner: config.owner, sharedSession })
     // issue #128：写事件的地方（capture.js / turns.js）要靠这次派生拿阶段门，
     // 用来把信封上的 stage 压到门上；信封本身不再派生一遍。
     rememberGateStage(root, model.stageGate?.gateStage)
@@ -555,13 +572,21 @@ export async function writeSelfDoc(root = rootDir(), { log, exec, tenant } = {})
       // 0.9.7 T1：她自己说过的那句话要不要摆回她眼前。默认开；
       // 关掉只是这一节消失，事件流与 her_recall 都还在。
       echo: config?.memory?.echo !== false,
+      // 2026-12-05（用户 m02670 / m02712）：连续记忆默认关；开关只管
+      // 「她知不知道有 her_soul」和这张卡能不能读，不改身份段其他内容。
+      soul: config?.soul?.enabled === true,
       // 说话设置「纠正鱼八股」（1.0，用户 m04784）：默认关；开了也不计入身份段预算。
       anchor: config?.chat?.anchor === true,
       // 「平常会做的事」两节按开关出现（2026-10-26）：关掉的日记不该在身份里
       // 留一句「每天我会记一笔」——那等于给了她一件做不了的事。
       diary: config?.diary?.enabled !== false,
       // issue #127：主人的代词（他 / 她 / TA），写进身份文档的那份就要对。
-      pronoun: pronounOf(config),
+      // 配置里明写了称呼（owner.slotName）就填称呼（ownerWordOf）。
+      pronoun: ownerWordOf(config),
+      // 2026-11-29：这个字有没有出处——问过并答了，或者配置里本来就不是默认值。
+      // 没有出处时文档要多一句「这是默认的」，否则她会把「他」当成他本人说过的话。
+      // 明写了称呼也算有出处，「那个字是默认的」那句不出。
+      pronounSet: Boolean(pronounAskState(events).answered) || pronounOf(config) !== DEFAULT_PRONOUN || Boolean(slotNameOf(config)),
       sleepEveryDays: Number(config?.memory?.sleepEveryDays ?? 0),
       // 2026-10-27：导进来的这一位跳过我方那两条提示词禁令（用户 m03170 要求）。
       // 判定只看 model（事件流），**不读 config**——用户 m03769 明确要求
@@ -572,6 +597,9 @@ export async function writeSelfDoc(root = rootDir(), { log, exec, tenant } = {})
       // 收窄开着时念运行中的那份（见 toolSectionsNow）：0.9.8 起设置页存白名单会当场换刀
       // （refreshToolRestrict），这份同一轮就跟着变；手改 config.json 仍要重启。
       extraTools: hand.extra,
+      // 那几样额外放行的工具的「什么时候想起它」（2026-12-05，issue #208）。
+      // 来自内置默认 + config.tools.hints，只写处境；没写的仍只念名字。
+      hints: hand.hints,
       // issue #77：收窄关着时工具面是完整的，不能说「眼下手边就这些」。
       // 这里看**运行中的**收窄状态，不看 config：收窄要等下次启动才生效，
       // 拿配置会提前说一句与手上工具不符的话。

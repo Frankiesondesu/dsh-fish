@@ -33,11 +33,13 @@ import { appendEvent, readEvents, writeAtomic, paths } from '../lib/store.js'
 import { recentExchanges } from '../lib/talkmem.js'
 import { saveChannel } from '../lib/channels.js'
 import { setWakeSection, getWakeSection, clearWakeSection } from '../lib/identity.js'
-import { armHandoff, handoffArmed, markHandoffShown, resetHandoff } from '../lib/handoff.js'
-import { deriveSelf } from '../lib/derive.js'
-import { markBridgeSession } from '../lib/claim.js'
+import { armHandoff, handoffArmed, handoffShown, markHandoffShown, resetHandoff } from '../lib/handoff.js'
+import { deriveSelf, NAME_SET_PREFIX } from '../lib/derive.js'
+import { forgetClaimed, markBridgeSession, setBridgeDirs } from '../lib/claim.js'
+import { listUnclaimed } from '../lib/unclaimed.js'
 
 const HER_SESSION = 's-her'
+const pendingCallbacks = new Set()
 
 async function tmpRoot(home = {}) {
   const root = await mkdtemp(join(tmpdir(), 'fish-turns-'))
@@ -70,7 +72,16 @@ function fakeCtx() {
       return () => set.delete(fn)
     },
     emit(ev, ...args) {
-      for (const fn of handlers.get(ev) ?? []) fn(...args)
+      const tasks = []
+      for (const fn of handlers.get(ev) ?? []) {
+        const task = fn(...args)
+        if (task?.then) {
+          pendingCallbacks.add(task)
+          task.finally(() => pendingCallbacks.delete(task))
+          tasks.push(task)
+        }
+      }
+      return Promise.all(tasks)
     },
     sessionController: {
       async create() {
@@ -101,6 +112,14 @@ function fakeCtx() {
 }
 
 const session = (id = HER_SESSION) => ({ header: { id }, id })
+
+/**
+ * 带事件日志的会话（2026-12-04）：「这一轮调过几次工具」要按 session.eventAt 往下数，
+ * 所以这条会话得能按序号回放这一轮的事件。
+ */
+function sessionWithLog(id, entries) {
+  return { header: { id }, id, eventAt: (i) => entries[i] }
+}
 
 /** 真机形态：source 带 clientTimeZone —— 只有客户端亲手打的字才有 */
 function humanMsg(text, extra = {}) {
@@ -165,12 +184,49 @@ async function waitFor(fn, timeout = 15000) {
 
 /** 给异步结账留一点时间，再断言"确实没记" */
 async function settled() {
+  while (pendingCallbacks.size) await Promise.all([...pendingCallbacks])
   await new Promise((r) => setTimeout(r, 80))
 }
+
+test('人话读盘尚未完成时连续收到回复与两次结束：按原顺序结账，不丢原话或轮数', async (t) => {
+  const fs = (await import('node:fs')).promises
+  const root = await tmpRoot()
+  const read = fs.readFile.bind(fs)
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  t.mock.method(fs, 'readFile', async (path, ...args) => {
+    if (String(path) === join(root, 'home.json')) await gate
+    return read(path, ...args)
+  })
+  const { ctx } = fakeCtx()
+  const off = registerTurns(ctx, { root, log: () => {} })
+  try {
+    ctx.emit('session/event', session(), humanMsg('第一轮的问题'))
+    ctx.emit('session/event', session(), herMsg([{ type: 'text', text: '第一轮的回答。' }]))
+    ctx.emit('session/event', session(), TURN_END)
+    ctx.emit('session/event', session(), humanMsg('第二轮的问题'))
+    ctx.emit('session/event', session(), herMsg([{ type: 'text', text: '第二轮的回答。' }]))
+    const done = ctx.emit('session/event', session(), TURN_END)
+    release()
+    await done
+    assert.equal((await homeStatus(root)).turns, 2)
+    const rows = await recentExchanges(root)
+    assert.equal(rows.length, 2)
+    assert.deepEqual(rows.map((r) => r.her).sort(), ['第一轮的回答。', '第二轮的回答。'].sort())
+  } finally {
+    release()
+    await settled()
+    off()
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
 
 test('来源判据：真人 / 插件 / 上下文 / 外渠道 分得清', () => {
   assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'uuid-1', clientTimeZone: 'Asia/Shanghai' } }), 'human')
   assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'wake-abc' } }), 'plugin')
+  // 显式声明的桥目录里，桥直接 append 的 kind:user（无时区、无 rpcId）当成他。
+  assert.equal(classifyMessage({ source: { kind: 'user' } }, { inBridgeDir: true }), 'human')
+  assert.equal(classifyMessage({ source: { kind: 'user' } }), 'unknown')
   assert.equal(classifyMessage({ source: { kind: 'user', rpcId: 'say-abc' } }), 'plugin')
   // 2026-11-06：换会话前问她留不留话那条也要认出来。原来 PLUGIN_RPC 漏了
   // carry，它掉进 unknown 分支——不进轮数（对），但每换一次会话就多一行
@@ -501,6 +557,8 @@ test('桥用 plugin: 前缀 followup 的话：只认「认领它的那个 kind�
       assert.equal(last.events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:')).length, 1, '也不写 seen')
     } finally {
       off()
+      // 别把 HER_SESSION 的认领账留给后面的用例：它会改变「是不是桥的房间」这条判据。
+      forgetClaimed(HER_SESSION)
     }
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
@@ -678,8 +736,7 @@ test('她屋里真人说一句 → turn/end 结账：turns +1、原话进 talkme
   }
 })
 
-test('她在侧栏里说出口的话，也要进 talkmem（原来 her 永远是空的）', async () => {
-  const root = await tmpRoot()
+test('她在侧栏里说出口的话，也要进 talkmem（原来 her 永远是空的）', async () => {  const root = await tmpRoot()
   try {
     await writeCfg(root, { chat: { rotateAfter: 40 } })
     const { ctx } = fakeCtx()
@@ -703,6 +760,84 @@ test('她在侧栏里说出口的话，也要进 talkmem（原来 her 永远是�
       assert.equal(list.length, 1)
       assert.match(list[0].me, /外面下雨了吗/)
       assert.match(list[0].her, /下了，我把窗关上了/, '她说的原话要跟着这一轮一起存下来')
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('她说「查过了」而这一轮一个工具都没调 → 落一条 unchecked（阿留的请示，2026-12-04）', async () => {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, { chat: { rotateAfter: 40 } })
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      // 这一轮：turn/start → 她的话（没有 tool-call）→ turn/end
+      const entries = [
+        { type: 'turn/start' },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '查过了，三个都能用。' }] } } },
+      ]
+      const s = sessionWithLog(HER_SESSION, entries)
+      ctx.emit('session/event', s, humanMsg('那三个文件你都看过了吗'))
+      await waitFor(async () => {
+        const { events } = await readEvents(root)
+        return events.some((e) => e.type === 'meta' && String(e.text ?? '').startsWith('seen:'))
+      })
+      ctx.emit('session/event', s, herMsg([{ type: 'text', text: '查过了，三个都能用。' }]))
+      ctx.emit('session/event', s, { type: 'turn/end', seq: entries.length })
+      await waitFor(async () => {
+        const { events } = await readEvents(root)
+        return events.find((e) => e.type === 'meta' && String(e.text ?? '').includes(' unchecked '))
+      })
+      const { events } = await readEvents(root)
+      const line = events.find((e) => e.type === 'meta' && String(e.text ?? '').includes(' unchecked '))
+      // 成长日在合成事件流里是数字（`claim:1`），真机是日期；两处都不该带宾语。
+      assert.match(String(line.text), /^claim:\S+ unchecked 查过了$/)
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('她调过工具的那一轮说「查过了」→ 不落 unchecked（数的是宿主日志，不是她说的话）', async () => {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, { chat: { rotateAfter: 40 } })
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      const entries = [
+        { type: 'turn/start' },
+        {
+          type: 'assistant/message',
+          data: {
+            message: {
+              content: [
+                { type: 'tool-call', toolName: 'grep', input: {} },
+                { type: 'text', text: '查过了，三个都能用。' },
+              ],
+            },
+          },
+        },
+      ]
+      const s = sessionWithLog(HER_SESSION, entries)
+      ctx.emit('session/event', s, humanMsg('那三个文件你都看过了吗'))
+      await waitFor(async () => {
+        const { events } = await readEvents(root)
+        return events.some((e) => e.type === 'meta' && String(e.text ?? '').startsWith('seen:'))
+      })
+      ctx.emit('session/event', s, herMsg([{ type: 'text', text: '查过了，三个都能用。' }]))
+      ctx.emit('session/event', s, { type: 'turn/end', seq: entries.length })
+      // 等这一轮真的结完账（轮数涨了），再看有没有误记
+      await waitFor(async () => (await homeStatus(root)).turns === 1)
+      await settled()
+      const { events } = await readEvents(root)
+      assert.ok(!events.some((e) => String(e.text ?? '').includes(' unchecked ')), '调过工具就不该记')
     } finally {
       off()
     }
@@ -1566,7 +1701,8 @@ test('换会话之后人还在旧的那条里说话 → 屋子认回它，轮数
     )
 
     const { ctx } = fakeCtx()
-    const off = registerTurns(ctx, { root, log: () => {} })
+    const logs = []
+    const off = registerTurns(ctx, { root, log: (...args) => logs.push(args.join(' ')) })
     try {
       // 人在旧会话里说话——原来这里会被静默丢掉
       ctx.emit('session/event', session(HER_SESSION), humanMsg('我还在旧窗口里说话'))
@@ -1575,6 +1711,8 @@ test('换会话之后人还在旧的那条里说话 → 屋子认回它，轮数
       const h = await waitFor(async () => {
         const st = await homeStatus(root)
         return st.turns > 0 ? st : null
+      }).catch((err) => {
+        throw new Error(`${err.message}\n插件日志：\n${logs.join('\n') || '（空）'}`, { cause: err })
       })
       assert.equal(h.sessionId, HER_SESSION, '屋子该认回他实际在说话的那条')
       assert.equal(h.turns, 1, '轮数接着数，不该停')
@@ -1951,11 +2089,20 @@ test('交接页没进她的上下文：这一轮结完不许清 carry，下一�
       assert.equal(first.turns, 1, '轮次照常结')
       let raw = JSON.parse(await readFile(join(paths(root).root, 'home.json'), 'utf8'))
       assert.equal(raw.carry, '## 上次停在这\n- 旧话', '没进上下文就不能清——这一轮她根本没看到')
-      assert.equal(handoffArmed(HER_SESSION), false, '这一轮结完照常撤开关，下一轮他开口再认领')
+      assert.equal(
+        handoffArmed(HER_SESSION),
+        true,
+        '没读到的这一轮不撤开关，下一次组装 prompt 时直接就能读到（2026-11-28，外部反馈 m00618）',
+      )
 
       // 下一轮他再开口：这一回宿主真组装了 prompt（身份段把页面读出来）。看到之后才撤。
+      //
+      // 注意顺序：armed 从上一轮起就是 true，而 onHuman 里的 armHandoff 会顺手清掉
+      // 「她看到了」那个记号（新的一轮重新算）。所以先假装她看到过、再等这个记号被
+      // 清掉——它变假就说明第二轮真认领完了，这时再标一次才算数。
+      markHandoffShown(HER_SESSION)
       ctx.emit('session/event', session(HER_SESSION), humanMsg('你看到我说的了吗'))
-      await waitFor(async () => handoffArmed(HER_SESSION))
+      await waitFor(async () => !handoffShown(HER_SESSION))
       markHandoffShown(HER_SESSION)
       ctx.emit('session/event', session(HER_SESSION), TURN_END)
       const gone = await waitFor(async () => {
@@ -2250,7 +2397,9 @@ test('真的超过一条事件的上限时才切开，每段都不超（issue #9
       ctx.emit('session/event', session(), herMsg([{ type: 'text', text: first }]))
       ctx.emit('session/event', session(), herMsg([{ type: 'text', text: second }]))
       ctx.emit('session/event', session(), TURN_END)
-      await waitFor(async () => (await homeStatus(root)).turns === 1)
+      // 这一轮要切开再写好几条 utterance，Windows CI 上并行跑别的文件时磁盘一挤，
+      // 15 秒的默认等待会偶发不够（2026-11-29 的 1.1.4 发布里红过一次）。放宽到 60 秒。
+      await waitFor(async () => (await homeStatus(root)).turns === 1, 60000)
 
       const { events } = await readEvents(root)
       const rows = events.filter((e) => e.type === 'utterance')
@@ -2627,5 +2776,216 @@ test('检验卡的回话算不算一次检验：编号和材料都要（2026-11-
   assert.equal(testAnswerCredit(`${id} 今天没碰上什么新东西。`, id).ok, false)
   // 引了材料但没带编号 → 不记（没法知道她说的是哪条）
   assert.equal(testAnswerCredit('视频里那句「先看结果」让我改口了。', id).ok, false)
+})
+
+test('bridge.dirs 里桥直接 append 的 kind:user 也算他来过（issue #180 后续）', async () => {
+  const root = await tmpRoot()
+  const bridgeDir = 'D:\\fish-bridge-ws'
+  setBridgeDirs([bridgeDir])
+  try {
+    await writeCfg(root, { memory: { hearEvery: 1 } })
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      const at = (id, cwd) => ({ header: { id, cwd }, id })
+      const raw = (text, id) => ({
+        type: 'user/message',
+        data: { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } },
+      })
+      // 声明的目录 + 已认领：三样都没有的 kind:user 当成桥来信。
+      markBridgeSession('s-bridge', '')
+      ctx.emit('session/event', at('s-bridge', bridgeDir), raw('今天下班路上看见一家新开的面馆，晚上想去试试', 'm-dir-a'))
+      await settled()
+      ctx.emit('session/event', at('s-bridge', bridgeDir), herMsg([{ type: 'text', text: '面条吧。' }]))
+      ctx.emit('session/event', at('s-bridge', bridgeDir), TURN_END)
+      await waitFor(async () => (await homeStatus(root)).turns === 1)
+      await settled()
+      const after = await readEvents(root)
+      assert.equal(after.events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:')).length, 1, '他来过')
+      assert.equal(
+        after.events.filter((e) => e.type === 'utterance' && Array.isArray(e.flags) && e.flags.includes('uncommitted')).length,
+        1,
+        '她的回复记成 uncommitted',
+      )
+      // 同样的来信，但会话不在声明的目录里：仍退回 unknown，不涨轮。
+      markBridgeSession('s-bridge-2', '')
+      ctx.emit('session/event', at('s-bridge-2', 'D:\\somewhere-else'), raw('这句话不该算', 'm-dir-b'))
+      await settled()
+      assert.equal((await homeStatus(root)).turns, 1, '目录没声明就不认')
+    } finally {
+      off()
+      forgetClaimed('s-bridge')
+      forgetClaimed('s-bridge-2')
+    }
+  } finally {
+    setBridgeDirs([])
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+
+
+test('她家目录里的桥会话：不填 bridge.dirs 也认（1.1.4，用户 m04091）', async () => {
+  const root = await tmpRoot()
+  try {
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      setBridgeDirs([])
+      const cwd = paths(root).herDir
+      const s = { header: { id: 's-home-bridge', cwd }, id: 's-home-bridge' }
+      ctx.emit('session/event', s, {
+        type: 'user/message',
+        data: {
+          id: 'hb-1',
+          role: 'user',
+          content: [{ type: 'text', text: '今天下班路上看见一家新开的面馆，晚上想去试试' }],
+          source: { kind: 'user' },
+        },
+      })
+      await settled()
+      const { events } = await readEvents(root)
+      assert.equal(events.filter((e) => e.type === 'meta' && String(e.text).startsWith('seen:')).length, 1)
+      ctx.emit('session/event', s, herMsg([{ type: 'text', text: '那就去试试。' }]))
+      ctx.emit('session/event', s, TURN_END)
+      // 2026-12-01：这里原来只 `await settled()`（80ms 死等）。结账这条路要连着写
+      // 事件流、talkmem、talklog 再 bumpTurns，机器一忙 80ms 就不够——文件其实写对了，
+      // 只是断言跑在写之前（本地偶发，跑全量时更容易撞上）。改成等条件出现，最多 1 秒。
+      for (let i = 0; i < 40 && (await homeStatus(root)).turns !== 1; i++) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.equal((await homeStatus(root)).turns, 1, '桥的话算一轮')
+      const ex = await recentExchanges(root)
+      assert.equal(ex.length, 1, '她的回复写成聊天行')
+      // 另一个目录里同形状的会话：不算她的，但要被记进「未认领」，设置页才看得见。
+      const other = { header: { id: 's-other-bridge', cwd: 'D:\\somewhere-else' }, id: 's-other-bridge' }
+      ctx.emit('session/event', other, {
+        type: 'user/message',
+        data: { id: 'ob-1', role: 'user', content: [{ type: 'text', text: '在别处说一句' }], source: { kind: 'user' } },
+      })
+      await settled()
+      assert.equal((await homeStatus(root)).turns, 1, '别处的会话不涨她的轮数')
+      const un = await listUnclaimed(root)
+      assert.equal(un.length, 1)
+      assert.equal(un[0].sessionId, 's-other-bridge')
+    } finally {
+      off()
+      forgetClaimed('s-home-bridge')
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 2026-11-30（外部报告：导入时写错的称呼再也改不回来；用户 m01825 拍板 A+B）：
+// 他本人在会话里说「以后叫我 X」，落一条 name-set —— 但只在她起过名之后。
+// 这两条钉的是「真机上那条路真的接上了」：事件从 session/event 进来、走 onHuman。
+test('他本人在会话里改口：她起过名之后，那句「以后叫我」才写成称呼（2026-11-30）', async () => {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, {})
+    await appendEvent({ type: 'seed', text: '起点' }, { day: 1, stage: 1, source: 'system' }, root)
+    await appendEvent({ type: 'utterance', text: '以后叫你「阿辰」。' }, { day: 1, stage: 1, source: 'tool' }, root)
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      ctx.emit('session/event', session(), humanMsg('以后叫我俊儇。'))
+      await settled()
+      const { events } = await readEvents(root)
+      const sets = events.filter((e) => e.type === 'meta' && String(e.text).startsWith(NAME_SET_PREFIX))
+      assert.equal(sets.length, 1, '他说了一句，就该落一条')
+      assert.equal(String(sets[0].text), `${NAME_SET_PREFIX}俊儇`)
+      assert.equal(deriveSelf(events).name, '俊儇', '身份文档下一轮就按这个名字喊他')
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('还没起过名的时候，他那句「以后叫我」不会自己变成称呼（2026-11-30）', async () => {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, {})
+    await appendEvent({ type: 'seed', text: '起点' }, { day: 1, stage: 1, source: 'system' }, root)
+    // 只有导入带来的猜测，她还没正式起过名
+    await appendEvent({ type: 'meta', text: 'import-name:林汐' }, { day: 1, stage: 1, source: 'system' }, root)
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      ctx.emit('session/event', session(), humanMsg('以后叫我俊儇。'))
+      await settled()
+      const { events } = await readEvents(root)
+      assert.equal(
+        events.filter((e) => e.type === 'meta' && String(e.text).startsWith(NAME_SET_PREFIX)).length,
+        0,
+        '起名这件事留给她，他不能绕过',
+      )
+      assert.equal(deriveSelf(events).name, '林汐')
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+// 2026-12-02（外部反馈：群里别人自我介绍「我是林汐，喊我汐就好」被当成他改称呼）：
+// 改称呼这条路只能在他本人私聊/书房说话时开。群聊、外客、以及桥没声明场次时
+// 递进来的「他在群里跟你说话了…」那种转述，一律不算。
+const renameMetas = (events) => events.filter(
+  (e) => e.type === 'meta' && String(e.text).startsWith(NAME_SET_PREFIX),
+)
+
+async function withNamedRoot(fn) {
+  const root = await tmpRoot()
+  try {
+    await writeCfg(root, {})
+    await appendEvent({ type: 'seed', text: '起点' }, { day: 1, stage: 1, source: 'system' }, root)
+    await appendEvent({ type: 'utterance', text: '以后叫你「阿辰」。' }, { day: 1, stage: 1, source: 'tool' }, root)
+    const { ctx } = fakeCtx()
+    const off = registerTurns(ctx, { root, log: () => {} })
+    try {
+      return await fn(root, ctx)
+    } finally {
+      off()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+}
+
+test('群聊里别人说「喊我汐就好」：不算他改称呼（2026-12-02）', async () => {
+  await withNamedRoot(async (root, ctx) => {
+    ctx.emit('session/event', session(), humanMsg('以后叫我俊儇。', { scene: 'group' }))
+    await settled()
+    const { events } = await readEvents(root)
+    assert.equal(renameMetas(events).length, 0, '群聊不是他本人在改口')
+    assert.equal(deriveSelf(events).name, '阿辰', '她起的名字照旧')
+  })
+})
+
+test('外客那句「以后叫我」不算他改称呼（2026-12-02）', async () => {
+  await withNamedRoot(async (root, ctx) => {
+    ctx.emit('session/event', session(), humanMsg('以后叫我俊儇。', { guest: true }))
+    await settled()
+    assert.equal(renameMetas((await readEvents(root)).events).length, 0)
+  })
+})
+
+test('桥没声明场次、正文是群消息转述：不从他人口中认他的称呼（2026-12-02）', async () => {
+  await withNamedRoot(async (root, ctx) => {
+    const relayed = [
+      '他在群里跟你说话了（汐）。这个群是 132942808。',
+      '',
+      '沐点你好，我是林汐，喊我汐就好。',
+    ].join('\n')
+    ctx.emit('session/event', session(), humanMsg(relayed))
+    await settled()
+    const { events } = await readEvents(root)
+    assert.equal(renameMetas(events).length, 0, '群里别人的自我介绍不该写成他的称呼')
+    assert.equal(deriveSelf(events).name, '阿辰')
+  })
 })
 

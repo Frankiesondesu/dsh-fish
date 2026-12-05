@@ -138,7 +138,10 @@ export function coerceMaterial(raw, o = {}) {
   for (const q of quoteList) {
     if (quotes.length >= LIMITS.quotes) break
     if (!q || typeof q !== 'object') continue
-    const text = clean(q.text, LIMITS.text)
+    const text = String(q.text ?? '').trim()
+    if (text.length > LIMITS.text) {
+      return { ok: false, material: null, problems: [...problems, 'too-long'] }
+    }
     if (!text || seen.has(text)) continue
     seen.add(text)
     // 声明的级别不能比「它说自己是哪一类」更硬：观点不能自称证据。

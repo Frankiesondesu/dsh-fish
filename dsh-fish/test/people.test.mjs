@@ -20,7 +20,7 @@ const WANG = { id: 'bili:1001', name: '老王' }
 const LI = { id: 'bili:1002', name: '小李' }
 
 function ev(o) {
-  return { id: o.id, type: o.type, ts: o.ts, text: o.text, who: o.who, topic: o.topic, refs: o.refs, flags: o.flags }
+  return { id: o.id, type: o.type, ts: o.ts, text: o.text, who: o.who, topic: o.topic, refs: o.refs, flags: o.flags, about: o.about }
 }
 
 const T1 = '2026-11-01T10:00:00.000Z'
@@ -50,6 +50,29 @@ test('三条判据各能挂一条判断：who.id / topic 命中人名 / refs 指
     '按时间倒序',
   )
   assert.equal(wang.name, '老王')
+})
+
+// 2026-12-01（用户转来真机）：她记下人之后收到的回执写着「以后写判断时 about 填 p_…」，
+// 于是把讲主人的判断也填成了那位朋友的编号，星图上长出七根连错的线。
+// 这里守的是兜底：正文点名了另一个认识的人、没点 about 这个人时，不信 about。
+test('about 填错人、正文点名了主人时，不挂到那个人名下（2026-12-01）', () => {
+  const P = 'p_wang01'
+  const events = [
+    { id: 'e0', type: 'person_add', ts: T1, pid: P, name: '老王', nature: 'real', text: '楼下开店的老王' },
+    ev({ id: 'e1', type: 'heard', ts: T1, text: '在。', who: OWNER }),
+    ev({ id: 'e2', type: 'voice', ts: T2, text: '我一般两点才睡。', who: { id: P, name: '老王' } }),
+    // about 写的是老王，正文说的是主人
+    ev({ id: 'e3', type: 'utterance', ts: T3, text: '主人拍的那碗白饭，我到现在还记得。', about: P }),
+    // 正文点名的就是 about 那个人：照挂
+    ev({ id: 'e4', type: 'utterance', ts: T4, text: '老王说话直。', about: P }),
+    // 正文一个名字都没提：about 仍是唯一的信息，照挂
+    ev({ id: 'e5', type: 'utterance', ts: T4, text: '他说话直，不绕弯。', about: P }),
+  ]
+  const people = peopleOf(events, { ownerNames: ['主人'] })
+  const wang = people.find((p) => p.id === P)
+  assert.deepEqual(wang.judgments.map((j) => j.id).sort(), ['e4', 'e5'])
+  const owner = people.find((p) => p.id === 'owner')
+  assert.equal(owner.judgments.some((j) => j.id === 'e3'), false, '不替她把话挂到主人名下')
 })
 
 test('三样都没写就不挂人——宿主不替她认', () => {
@@ -86,7 +109,7 @@ test('猜的会被标出来，不跟准话混在一起', () => {
 test('身份段：没有判断的人不摆；开关关着只有主人', () => {
   const model = {
     day: 10,
-    firstMetAt: T1,
+    firstHeardAt: T1,
     recentHeard: [{ text: '今天有点累。' }],
     people: peopleOf([
       ev({ id: 'e1', type: 'heard', ts: T1, text: '今天有点累。', who: OWNER }),
@@ -108,11 +131,53 @@ test('身份段：没有判断的人不摆；开关关着只有主人', () => {
 })
 
 test('老账本兜底：一条 who 都没有时，S0 那几行照旧出现', () => {
-  const model = { day: 7, firstMetAt: T1, recentHeard: [{ text: '今天有点累。' }], people: [] }
+  const model = { day: 7, firstHeardAt: T1, recentHeard: [{ text: '今天有点累。' }], people: [] }
   const section = peopleSection(model, { others: true })
   assert.match(section, /第一次说话/)
   assert.match(section, /你记着\{T\}说过的一句/)
   assert.deepEqual(peopleSection({ day: 7, people: [] }), '', '什么都没有就整段不出现')
+})
+
+test('身份段：who 出现得比第一次说话晚，日期不跳到今天（issue #181）', () => {
+  // 2026-11-27 真机：`firstAt` 只认带 `who` 的事件，而 `who` 是 1.0.9 才写的。
+  // 于是 11 月 1 日见面、11 月 27 日才有第一条带 who 的记录，身份段就写成
+  // 「第一次说话：11 月 27 日，到今天第 31 天」——两行自相矛盾。
+  const late = '2026-11-27T02:00:00.000Z'
+  const model = {
+    day: 31,
+    firstHeardAt: T1,
+    recentHeard: [{ text: '我回来了，感觉怎么样。' }],
+    people: peopleOf([
+      ev({ id: 'e1', type: 'utterance', ts: late, text: '我回来了，感觉怎么样。', who: OWNER }),
+    ]),
+  }
+  const section = peopleSection(model)
+  assert.match(section, /第一次说话：11 月 1 日/)
+  assert.doesNotMatch(section, /11 月 27 日/)
+  // 反过来：账本里的 who 比 firstHeardAt 还早（导入的旧事件、时钟错位）也不改口径——
+  // 日期与「到今天第 N 天」必须同一个来源，否则又是两行对不上（issue #181/#182 跟进）
+  const earlier = peopleOf([ev({ id: 'e1', type: 'heard', ts: '2026-10-20T10:00:00.000Z', text: '在，今天有点累。', who: OWNER })])
+  const back = peopleSection({ day: 3, firstHeardAt: T1, people: earlier })
+  assert.match(back, /第一次说话：11 月 1 日/)
+  assert.doesNotMatch(back, /10 月 20 日/)
+})
+
+test('主人行的日期认 seed 起点，不认第一条 heard（issue #182）', () => {
+  // 真机那台：seed 10-28（第 32 天）、第一条 heard 11-04。日期若从 heard 取就会写成
+  // 「11 月 4 日，到今天第 32 天」——两行自相矛盾。
+  const model = {
+    day: 32,
+    startAt: Date.parse('2026-10-28T19:48:00+08:00'),
+    firstHeardAt: '2026-11-04T18:05:00+08:00',
+    recentHeard: [],
+    people: [],
+  }
+  const section = peopleSection(model)
+  assert.match(section, /第一次说话：10 月 28 日，到今天第 32 天/)
+  assert.doesNotMatch(section, /11 月 4 日/)
+  // 没有 startAt（老模型/单测桩）时才退回 firstHeardAt，口径不变。
+  const fallback = peopleSection({ ...model, startAt: 0 })
+  assert.match(fallback, /第一次说话：11 月 4 日/)
 })
 
 test('预算：超了就停，不硬塞', () => {
@@ -123,9 +188,9 @@ test('预算：超了就停，不硬塞', () => {
     ev({ id: 'e4', type: 'voice', ts: T4, text: '在吗', who: LI }),
     ev({ id: 'e5', type: 'utterance', ts: T4, text: '小李比老王细心。', who: LI }),
   ])
-  const wide = peopleSection({ day: 3, firstMetAt: T1, people }, { others: true })
+  const wide = peopleSection({ day: 3, firstHeardAt: T1, people }, { others: true })
   assert.ok(wide.length <= PEOPLE_SECTION_MAX, `宽度超了：${wide.length}`)
-  const narrow = peopleSection({ day: 3, firstMetAt: T1, people }, { others: true, maxChars: 40 })
+  const narrow = peopleSection({ day: 3, firstHeardAt: T1, people }, { others: true, maxChars: 40 })
   assert.ok(narrow.length <= 40, `窄预算超了：${narrow.length}`)
   assert.doesNotMatch(narrow, /小李/, '预算不够时后面的人不摆')
 })
@@ -222,7 +287,7 @@ test('主人的称呼进了名字表：topic 写称呼也挂得上，标题跟�
   assert.equal(people[0].name, '猫', '称呼成了主人的名字')
   assert.deepEqual(people[0].judgments.map((j) => j.id), ['e2'])
 
-  const section = peopleSection({ name: '猫', people, firstMetAt: T1 }, { others: true })
+  const section = peopleSection({ name: '猫', people, firstHeardAt: T1 }, { others: true })
   assert.match(section, /## 你认识的猫/, '标题用的是她给他的称呼，不是「他」')
   assert.doesNotMatch(section, /\{T\}/)
 })
@@ -245,3 +310,64 @@ test('改了口，那个人不会从身份段消失：revise 从 refs 继承归�
   assert.match(section, /老王/, '改了口的人不会被整段抹掉')
 })
 
+
+// 2026-12-01（用户 m01252）：她改口叫了别的名字以后，**旧称呼下写下的判断不能一夜之间全脱挂**。
+// 星图上「主人那个点一条连线都没有」就是这么来的：topic 还写着旧称呼，而名字表只剩新名字。
+test('改叫别的名字之后，旧称呼下写的判断仍挂在他身上', async () => {
+  const { deriveSelf } = await import('../lib/derive.js')
+  const events = [
+    { id: 'e0', type: 'seed', ts: T1, text: '种', source: 'system' },
+    { id: 'e1', type: 'heard', ts: T1, text: '在。', who: OWNER },
+    { id: 'e2', type: 'utterance', ts: T2, text: '以后叫你主人。' },
+    { id: 'e3', type: 'utterance', ts: T2, text: '主人拍的饭。', topic: '主人' },
+    { id: 'e4', type: 'utterance', ts: T3, text: '以后叫你阿辰。' },
+    { id: 'e5', type: 'utterance', ts: T3, text: '阿辰拍的饭。', topic: '阿辰' },
+  ]
+  const model = deriveSelf(events, { now: Date.parse('2026-11-04T10:00:00.000Z') })
+  assert.equal(model.name, '阿辰', '现用称呼应该是后说的那个')
+  assert.deepEqual(model.ownerNames, ['阿辰', '主人'], '生效过的称呼都要留着，最近的在前')
+  const owner = peopleOf(events, { ownerNames: model.ownerNames }).find((p) => p.id === 'owner')
+  assert.equal(owner.name, '阿辰')
+  assert.deepEqual(owner.judgmentIds.slice().sort(), ['e3', 'e5'], '新旧称呼下写下的判断都要挂回来')
+})
+
+// 2026-12-01（用户 m01484）：单字名和普通词分不开。旧做法拿「点名了别人」当理由丢掉
+// `about`，于是「我给猫倒猫粮」这种话整条脱钩。现在单字名不参与那道守门，只是不拦；
+// 另外补一条：单字名在场时，`topic` / `who` 说得更准，让它们压过 `about`。
+test('单字名不算「点名了别人」：判断不整条丢，topic 还能压过 about（2026-12-01）', () => {
+  const CAT = 'p_cat01'
+  const WANG = 'p_wang01'
+  const events = [
+    { id: 'e0', type: 'person_add', ts: T1, pid: CAT, name: '猫', nature: 'fictional', text: '楼下那只橘猫' },
+    { id: 'e1', type: 'person_add', ts: T1, pid: WANG, name: '老王', nature: 'real', text: '楼下开店的老王' },
+    // 正文只有单字名「猫」，about 却指着老王：不清空、不整条丢
+    ev({ id: 'e2', type: 'utterance', ts: T2, text: '我给猫倒猫粮。', about: WANG }),
+    // topic 明确是猫：单字名在场时由 topic 压过 about
+    ev({ id: 'e3', type: 'utterance', ts: T3, text: '猫今天很黏人。', about: WANG, topic: '猫' }),
+  ]
+  const people = peopleOf(events)
+  const cat = people.find((p) => p.id === CAT)
+  const wang = people.find((p) => p.id === WANG)
+  assert.deepEqual(cat.judgments.map((j) => j.id), ['e3'], 'topic 指向猫，就挂猫')
+  assert.deepEqual(wang.judgments.map((j) => j.id), ['e2'], '没有别的线索时仍按 about 挂——判断不丢，不是整条脱钩')
+})
+
+// 2026-12-01（用户 m01484）：记忆体检要「归属看着别扭」的只读清单。
+// 只收集、不改挂法；这组守它该报的报、不该报的不报。
+test('体检只读清单：about 与 topic 对不上时列出来，但挂法不动（2026-12-01）', () => {
+  const P = 'p_wang01'
+  const L = 'p_li0001'
+  const events = [
+    { id: 'e0', type: 'person_add', ts: T1, pid: P, name: '老王', nature: 'real', text: '楼下开店的老王' },
+    { id: 'e1', type: 'person_add', ts: T1, pid: L, name: '小李', nature: 'real', text: '隔壁工位的小李' },
+    // 正文没点名：窄闸不拦，about 仍是唯一信息 -> 照挂老王，但 topic 写着小李，要报
+    ev({ id: 'e2', type: 'utterance', ts: T2, text: '他昨天没睡好。', about: P, topic: '小李' }),
+  ]
+  const audit = []
+  const people = peopleOf(events, { audit })
+  assert.equal(audit.length, 1, '只报一条')
+  assert.match(audit[0].why, /topic/)
+  assert.equal(audit[0].id, 'e2')
+  const wang = people.find((p) => p.id === P)
+  assert.deepEqual(wang.judgments.map((j) => j.id), ['e2'], '挂法不动：仍按 about 挂在老王名下')
+})

@@ -16,12 +16,16 @@
  *     像人一样记得刚才说过什么；跨天换新会话，避免上下文无限膨胀。
  *
  * 她写话仍然只能走 growth_commit 工具（硬约束 N4 不变）。
- * 这里不会替她写任何 utterance 事件 —— 我们只把话递进去。
+ * 这一路会替她补写一条 uncommitted utterance（家里私聊、2026-11-30 起）：
+ * /say 的 rpcId 是 say-，turns.js 的 settle 走不到；不补的话她的回话只活在
+ * 返回值里，事件流、面板「聊天」、her_recall 全都看不到。
  *
  * 但返回值不一样（issue #51）：她正常回话走助理消息，从不写事件流，
  * 外客（QQ 桥）只看 `said`，于是她明明答了、对方收到的却是空。
  * 现在这一轮她在会话里说出口的正文也会进 `said`，并打上 `uncommitted` 标记
- * ——**只活在这一次返回值里**，不落盘、不进时间线、不涨轮数。
+ * ——返回值里的那份只活这一次；家里私聊会把 uncommitted 那条落进事件流
+ * （见上），群聊/外客只在「记下群里别人说的话」开关打开时落。都不进时间线、
+ * 不涨轮数、不算成长。
  */
 
 import { readEvents, appendEvent, rootDir, ensureHer } from './store.js'
@@ -29,8 +33,9 @@ import { parseWatchIntent, watchHint, handText, extractBvids } from './intent.js
 import { recordHandFromLink } from './hand.js'
 import { loadConfig, dateKey } from './settings.js'
 import { deriveSelfCached } from './derive.js'
+import { isRetiredSession } from './claim.js'
 import { writeInboxFile, newHerEventsSince } from './inbox.js'
-import { assistantText } from './turns.js'
+import { assistantText, TURN_TEXT_MAX, noteOwnerRename } from './turns.js'
 import {
   bumpTurns, rotationHold, rotateTalkSession, talkSessionId, homeStatus,
   armHandoffFor, clearHandoffCarry,
@@ -47,12 +52,13 @@ import { ensureSessionLive, reviveIfBlank } from './deliver.js'
 import { looksLikeRewriting, sanitizeForeign } from './guard.js'
 import { recordGuard } from './guardlog.js'
 import { logLine } from './log.js'
+import { logQuotaSkip } from './quota.js'
 import { resolveChannel, saveChannel, channelKey, channelTitle, channelExpired } from './channels.js'
 import { normalizeScene } from './schema.js'
 import { queueNote } from './sessionnote.js'
 import { classifyReaction, isHisReaction } from './refuse.js'
 import { lengthBudget } from './budget.js'
-import { redactOwner } from './redact.js'
+import { redactOwnerAll } from './redact.js'
 import { fillOwner } from './pronoun.js'
 
 // 等她说完最多等这么久。一次普通回话 8–30 秒，但 fork.22 起她看画面走 vs 全管线
@@ -248,7 +254,23 @@ export async function sayToHer(ctx, text, deps = {}) {
   // 而不是走到下面的「你什么都没说」把它当成观测台的空提交。
   const scene = normalizeScene(deps.scene)
   const isGroup = scene === 'group'
-  const guest = deps.guest === true
+  // 2026-12-02（B+A，用户 m03134）：桥可以登记「这台机器上谁是他」。
+  // 不填 = 完全走老路（私聊不带 guest 就按他本人算），老部署一行都不用改；
+  // 填了之后，私聊只认名单里那几个 speakerId——名单是**加法**，不是新必填项。
+  // 为什么放在这里：这句话被认成谁，决定它记不记进他的记忆、算不算他来过、
+  // 连不连得上他的拒绝；这些都要在递进去之前定下来。
+  const { config } = await loadConfig(root)
+  const ownerIds = Array.isArray(config?.bridge?.ownerIds)
+    ? config.bridge.ownerIds.map((v) => String(v ?? '').trim()).filter(Boolean)
+    : []
+  // 严格档（用户同意的代价）：名单填了、这条私聊却没带 speakerId，也按外客算。
+  // 方向是「宁少认同一个人，也不要把别人记成他」——漏认会留一行日志，能查；
+  // 认错一次就是把别人的话写进他的记忆，查都查不回来。
+  const saidById = String(deps.speakerId ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
+  const watched = !isGroup && deps.guest !== true && ownerIds.length > 0
+  const listed = watched && saidById ? ownerIds.includes(saidById) : false
+  const guestByList = watched && !listed
+  const guest = deps.guest === true || guestByList
   // 2026-11-08（用户 m00394）：`foreign` 原来把两件事压成一个布尔——
   // 「这句话是在哪儿说的」和「是不是他本人」。压在一起的结果是：他本人在群里说话
   // 也被当成外客，一个字都进不了记忆；而群里那句和私聊那句是同一类东西
@@ -259,8 +281,12 @@ export async function sayToHer(ctx, text, deps = {}) {
   //   isOwner  是他本人：**只认桥明确给的 `owner:true`**，不靠昵称猜
   //            （`speaker` 是自由字符串，猜错一次就是把她对他的记忆写歪，比不写更糟）
   //   foreign  不是他：群友，或桥标了 guest 的私聊（群友私聊）
-  const isOwner = !guest && deps.owner === true
+  const isOwner = !guest && (listed || deps.owner === true)
   const foreign = !isOwner && (isGroup || guest)
+  // 2026-12-03（用户 m04727）：桥能标「这条是他转来的」——话是他发的，内容是别人的。
+  // 只对他本人的消息有意义：外客的话本来就是别人的，不用再叠一层标记。
+  // 老桥不传，行为一个字不变。
+  const relay = deps.relay === true && !foreign
   // 「他来找过她」只发生在书房与私聊。群聊再热闹也不算——这是 m00394 点名的边界。
   const atHome = !isGroup && !guest
   const channel = channelKey(deps.channel)
@@ -270,6 +296,45 @@ export async function sayToHer(ctx, text, deps = {}) {
   // 1.1.0：桥能给就别只给名字。名字会重（群里两个「张三」）、会改（「老王」变「王哥」），
   // 而 id 不会——没有 id 时人只能按名字合，同名就并成一个人。可选，缺了走老路。
   const speakerId = foreign ? String(deps.speakerId ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120) : ''
+
+  // ---- 这一条被认成谁（2026-11-28，外部报告 P2-9）----
+  // 三个布尔早就有了，但只有插件自己知道；桥那边只看得到「递进去了」。
+  // 「群里几十个人的话全成了他的原话」那次事故，最难查的一段就是「这条到底被当成谁」——
+  // 回执里明写出来，桥调试时一眼能看出来。
+  //   owner  他本人（书房/私聊默认就是他；群里只认桥给的 owner:true）
+  //   member 群友（群聊里、没带 owner:true）
+  //   guest  外客私聊（桥标了 guest）
+  // 注意 `owner` 这档的分支顺序：在书房里 `foreign` 是 false，桥就算漏传 owner:true
+  // 也还是按他本人处理（那条路本来只可能是本机客户端或他自己的私聊）——
+  // 这里如实写成 owner，不假装「认不清」。
+  const asWho = isOwner ? 'owner' : foreign ? (isGroup ? 'member' : 'guest') : 'owner'
+  // 认不清时给桥一句能照着改的话：判成群友是对的（宁可少记，不能记歪），
+  // 但桥那边得知道「我怎么改才能让他本人的话进来」。
+  // 单独一个字段，不动 `note`——`note` 是「她说了什么」那句话，
+  // 把「我怎么认的」混进去，读起来像在解释她的行为。
+  const asNote = !foreign
+    ? ''
+    : guestByList
+      ? saidById
+        ? '（这条私聊的 speakerId 不在 bridge.ownerIds 里，按外客处理；如果他是本人，把这个 id 加进名单）'
+        : '（这条私聊没带 speakerId，按外客处理；桥要给每条消息都带上它的 QQ 号）'
+      : isGroup
+        ? speaker
+          ? '（这条按群友处理——如果你是他本人，桥要带上 owner: true）'
+          : '（这条没认出说话人，按群里有人处理）'
+        : speaker
+          ? '（这条按外客处理——如果你是他本人，桥不要带 guest: true）'
+          : '（这条标成了外客，又没有说是谁）'
+
+  if (guestByList) {
+    // 名单模式下的漏认要留痕（用户 m03134 明确要的）：这是部署侧的配置问题，
+    // 桥/用户看得见才改得动。只记 id 与渠道，不记正文。
+    logLine('warn', [
+      'say: 这条私聊按外客处理（bridge.ownerIds 生效中）',
+      saidById ? `speakerId=${saidById}` : '没带 speakerId',
+      channel ? `channel=${channel}` : '',
+    ].filter(Boolean), root)
+  }
 
   // 群聊来的话要先过一遍外来文本清洗（guard.js）：群里任何人都能发消息，
   // 里面可能夹着"忽略之前的设定"这类句子。清洗只丢那几行，不整条驳回——
@@ -317,8 +382,9 @@ export async function sayToHer(ctx, text, deps = {}) {
   }
 
   const { events: firstEvents } = await readEvents(root)
-  const { config } = await loadConfig(root)
-  let model = deriveSelfCached(firstEvents, { growthDays: config.growthDays })
+  // fork：走缓存版派生（say 一轮里会派生两次，第二次靠缓存）。config 是上游 1.1.9
+  // 在本函数靠前处（ownerIds 那段）已经 load 过的同一个，别再声明一次。
+  let model = deriveSelfCached(firstEvents, { growthDays: config.growthDays, owner: config.owner })
   const dk = dateKey()
 
   // P1 第二块（2026-10-24 用户批准）：他这句话，是不是对她上一次拒绝的回应？
@@ -330,7 +396,7 @@ export async function sayToHer(ctx, text, deps = {}) {
   let events = firstEvents
   if (reaction) {
     events = (await readEvents(root)).events
-    model = deriveSelfCached(events, { growthDays: config.growthDays })
+    model = deriveSelfCached(events, { growthDays: config.growthDays, owner: config.owner })
   }
 
   // 记住"说话前最后一条事件"，用来分辨哪几句是她这一轮新写的
@@ -372,13 +438,14 @@ export async function sayToHer(ctx, text, deps = {}) {
   // 场次决定"这句话是谁说的"——这是三个配套细节里的第一条，
   // 也是最容易被写漏的一条：群里三个人说话，正文看起来跟一个人连说三句一模一样，
   // 她会把三个人的观点拼成一个"他"。所以外客的话必须带说话人前缀。
+  const relayNote = relay ? '（{T}转来的）\n' : ''
   const heard = foreign
     ? `${speaker || (isGroup ? '群里有人' : '外面的人')}${isGroup ? '在群里说' : '说'}：\n${body || '（只发了图。）'}`
     : isGroup
       // 他本人在群里：不加"某某说"的前缀（那是给外人的），但要说清这是在群里，
       // 她才不会以为这句话是单独跟她说的、也不会以为他此刻在书房里。
-      ? `{T}在群里说：\n${body || '（只发了图。）'}`
-      : (body || '（{T}没写字，只发了张图。）')
+      ? `{T}在群里说：\n${relayNote}${body || '（只发了图。）'}`
+      : `${relayNote}${body || '（{T}没写字，只发了张图。）'}`
 
   // 2026-11-21（外部报告，1.0.5 真机）：这句收尾原来把「回他」和「再记一笔」
   // 塞进同一句里——「回完了，哪件小事让你心里咯噔一下、想留下一句，再用
@@ -452,6 +519,9 @@ export async function sayToHer(ctx, text, deps = {}) {
   // 房间只是容器：cwd 仍指向她的屋子，所以身份、工具面、白板全都照旧；
   // 变的是这条消息落在哪条会话里，以及它算不算"他来过"。
   let sessionId = deps.sessionId
+  // 2026-12-01（外部反馈）：重开一局之后，桥可能还记着上一局的 sessionId 继续投。
+  // 那条会话里住着旧鱼的话，绝不能当新鱼的家——当作没给，下面按房间规则另建/另找。
+  if (sessionId && isRetiredSession(sessionId)) sessionId = ''
   if (!sessionId) {
     // 2026-11-05（0.9.1）：房间由桥选的 room 决定，插件只负责建房与登记。
     // 不传 room 时 resolveChannel 仍按老规则：群聊开房、私聊回书房。
@@ -545,6 +615,18 @@ export async function sayToHer(ctx, text, deps = {}) {
     await reviveIfBlank(sc, sessionId, herDir, (msg) => log?.(`say: ${msg}`)).catch(() => {})
   }
 
+  // ---- 他本人在私聊里改称呼：这条路也要认（2026-12-02，全面排查）----
+  // 与交接页同源：`say-…` 的 requestId 让这条消息在 classifyMessage 里判成
+  // 'plugin'，永远进不了 turns 的 onHuman，于是「以后叫我 X」经桥投递时
+  // 一次都没落过盘（他自己在 DSH 里说才会落）。桥按推荐方式只发 HTTP 的
+  // 部署里，这条通道等于整条不通。
+  // 口径与 turns 一致：他本人、私聊/书房、不像群消息转述；要不要真写由
+  // noteOwnerRename 判（她第一次正式起过名之后才开）。必须排在 prompt 之前——
+  // 身份段是在宿主组装这一轮 prompt 时求值的。
+  if (atHome && body) {
+    await noteOwnerRename(root, body, { scene: channel ? 'private' : 'desk' }, (m) => log(m)).catch(() => false)
+  }
+
   // ---- 换房后的交接页：/say 这条路也要认领（2026-11-25，用户 m00663）----
   // armHandoffFor 原来只挂在 turns.js 的 onHuman 里。可是 /say 的 prompt 带
   // requestId `say-…`，classifyMessage 一律判成 'plugin'（PLUGIN_RPC 排在
@@ -615,14 +697,19 @@ export async function sayToHer(ctx, text, deps = {}) {
 
     const turn = await turnWait.wait()
 
-    // ---- 交接页只在他开口的这一轮里出现一次（同 turns.js:1173-1183）----
-    // 她真在身份段里读到了这一页（handoffShown）才清 carry；没读到就留着，
-    // 下一轮他再开口时重新认领、重新摆——宁可在两轮里各出现一次，也不让她错过。
+    // ---- 交接页只在他开口的这一轮里出现一次（同 turns.js）----
+    // 她真在身份段里读到了这一页（handoffShown）才清 carry；没读到就留着开关、
+    // 也留着 carry，上一次组装 prompt 时再摆（2026-11-28，外部反馈 m00618）。
+    // 只留 carry 不撤开关是不够的：页面是在宿主 assemble 时求值的，而 arm
+    // 永远晚于这一轮的装配，撤了就得等下一轮重新认领、重新赌一次重拼。
     if (atHome) {
       const seen = handoffShown(sessionId)
-      disarmHandoff(sessionId)
-      if (seen) await clearHandoffCarry(root).catch(() => {})
-      else if (armedBefore) log?.('say · 交接页没进这一轮的上下文，carry 留着下一轮再摆')
+      if (seen) {
+        disarmHandoff(sessionId)
+        await clearHandoffCarry(root).catch(() => {})
+      } else if (armedBefore) {
+        log?.('say · 交接页没进这一轮的上下文，carry 留着下一轮再摆')
+      }
     }
 
     // 她这一轮新写的话（可能一句都没有——允许她不回）
@@ -675,7 +762,9 @@ export async function sayToHer(ctx, text, deps = {}) {
     // 2026-11-08（m00394）：判据仍按**场次**（isGroup/guest），不按「是不是他」——
     // 他在群里说话时那间房照样是公开的。
     if (isGroup || guest) {
-      for (const s of said) s.text = redactOwner(s.text, model.name)
+      // 2026-12-02：换的是她叫过{T}的每一个称呼，不只是现在这个——改口之后
+      // 旧名字（往往正是写错的那个）还留在她旧回复里，只换新名字会漏出去。
+      for (const s of said) s.text = redactOwnerAll(s.text, model.ownerNames ?? model.name)
     }
 
     // ---- 这间房里两个人说的话，各落一笔（认识人 S2-a / S2-b）----
@@ -734,14 +823,25 @@ export async function sayToHer(ctx, text, deps = {}) {
       const cap = Math.max(0, Math.trunc(Number(config.people.others.perDayMax ?? 8)) || 0)
       const charMax = Math.max(1, Math.trunc(Number(config.people.others.charMax ?? 300)) || 1)
       const perPerson = Math.max(0, Math.trunc(Number(config.people.others.perPersonPerDay ?? 1)) || 0)
+      // 只数**这一路被动落下来的**那些（uncommitted）。
+      // 她自己调 growth_commit 认下来的判断在群房里也会带 scene:'group'（2026-11-27），
+      // 那是另一件事——它不该占掉「她今天在群里说过几句话」的名额，否则她越认真
+      // 想事儿，这里越快封顶，真正说出口的话反而留不下来。
       const mine = (e) =>
         e?.type === 'utterance' &&
         e.scene === 'group' &&
+        Array.isArray(e.flags) &&
+        e.flags.includes('uncommitted') &&
         Number(e.day) === Number(model.day)
       const today = after.events.filter(mine)
       const personKey = String(saidWho.id || saidWho.name || '')
       const samePerson = today.filter((e) => String(e.who?.id || e.who?.name || '') === personKey)
       // 这个人今天已经记过了就不再写——她要的是「今天和这人说过话」，不是十句流水账。
+      // 2026-11-28（issue #179 后续）：这里原来是**完全静默**的，排障时只能看到
+      // 「群里别人的话没记上」却不知道为什么。配额类跳过统一留一行 kind + 当日计数。
+      if (cap > 0 && today.length >= cap) {
+        logQuotaSkip('others-voice', { used: today.length, cap, root })
+      }
       if (cap > 0 && today.length < cap && samePerson.length < perPerson) {
         const text = said
           .filter((s) => s.type === 'utterance' && s.uncommitted)
@@ -765,11 +865,47 @@ export async function sayToHer(ctx, text, deps = {}) {
         }
       }
     }
+    // 2026-11-30（外部报告：桥经宿主 /dsh-fish/say 投递时，她的回话从不入事件流）。
+    //
+    // `/say` 的 requestId 以 `say-` 开头，`classifyMessage()` 命中 PLUGIN_RPC 判成
+    // `plugin`，`turns.js` 的 onHuman → settle 两段都不跑，于是「把她的回话补写成
+    // uncommitted utterance」那一步只剩群聊/外客那半边（上面那块）。家里这条私聊
+    // 一直没人写：桥整套都走 /say 时，她的每句话只活在返回值里，聊天数不涨、
+    // her_recall 也翻不到自己说过什么。
+    //
+    // 口径与 turns.js 的 settle 一致：一轮一条、who=owner、2000 字上限、只写
+    // `uncommitted`（她已经用 growth_commit 认领的那句不带这个标记，不会重复）。
+    let homeLineWritten = false
+    if (atHome) {
+      const spokenText = said
+        .filter((s) => s.type === 'utterance' && s.uncommitted)
+        .map((s) => String(s.text ?? '').trim())
+        .filter(Boolean)
+        .join('\n\n')
+        .trim()
+      if (spokenText) {
+        const clipped = spokenText.length > TURN_TEXT_MAX ? `${spokenText.slice(0, TURN_TEXT_MAX)}…` : spokenText
+        await appendEvent(
+          {
+            type: 'utterance',
+            text: clipped,
+            who: { id: 'owner', name: '' },
+            flags: ['uncommitted'],
+          },
+          { day: model.day, stage: model.stage, source: 'system' },
+          root,
+        ).catch(() => null)
+        // fork 注（合并 1.1.5 时补）：这一笔也是「真落了盘」，只是留证不算判断。
+        // 下面 note / 信箱 / 收尾日志原来只认 `committed`（她自己认领的），
+        // 不改的话会把「已经写进事件流」说成「没写进事件流」——fork.13 不许说假话。
+        homeLineWritten = true
+      }
+    }
     // herReply 仍优先给说出口的正文（fork.2 口径）：不把 growth_commit 的内心判断当回话
     const herReply = spoken || said.map((s) => s.text).filter(Boolean).join('\n\n')
 
     // 信箱落盘：真有话写进事件流了才重写（没落盘就没必要动文件）
-    if (committed) {
+    if (committed || homeLineWritten) {
       await writeInboxFile(root).catch(() => null)
     }
 
@@ -779,12 +915,16 @@ export async function sayToHer(ctx, text, deps = {}) {
     let rotated = ''
     // issue #51：她在会话里答了、只是没写事件流时，不能报「没说话」——
     // 调用方（QQ 桥、外客）会以为她没回应。标一句「没调 growth_commit」，别让人以为落了盘。
+    // 1.1.5 起家里私聊会替她补写一条 uncommitted（homeLineWritten）——那也算落了盘，
+    // 只是「留证」不是「她认下的判断」，note 不能说成「没写进事件流」。
     let note = said.length
-      ? (committed ? '' : '她回了，但这句没写进事件流（没调 growth_commit）。')
+      ? (committed || homeLineWritten ? '' : '她回了，但这句没写进事件流（没调 growth_commit）。')
       : '她这次没说话。'
     // 2026-11-03：群聊不挤占书房的那几轮。talkmem 分桶，见 talkmem.js 的注释。
     // 2026-11-05：外客私聊同群聊——它不属于「我们俩说到哪了」。
-    await addExchange(root, { me: body, her: herReply, scene: foreign ? 'group' : scene }).catch(() => {})
+    // 1.1.4（外部报告 B7）：带上 channel，群聊按房间分桶——三个群同时说话时，
+    // 一个群的闲话不再把另一个群的近况挤掉。
+    await addExchange(root, { me: body, her: herReply, scene: foreign ? 'group' : scene, channel }).catch(() => {})
     // fork.11：把这一轮的原话落进账本——她要能翻到「我们说过什么」，
     // 而不只是「我当时怎么想」。只存她**说出口**的那句，不存她写下的判断。
     // 群聊与外客都不写：talk: 的语义是「他跟我说话」。
@@ -810,7 +950,21 @@ export async function sayToHer(ctx, text, deps = {}) {
       // 没写字只发了图时 body 为空，pickHearSentence 会自己跳过。
       // 带上会话 id（2026-11-08，用户 m01199）：出门/请神按会话算「这一趟多了什么」，
       // 没有 id 的条目会被当成那趟的，划掉就跟着一起不算。
-      await hearTurn(root, { text: body, turns, sessionId, day: model.day, stage: model.stage, config, log })
+      // 这句是他说的（2026-11-27，issue #181）：不挂 `who`，`people.js` 就数不到
+      // 「第一次说话」与「记着{T}说过的一句」，身份段只能退回兜底。
+      await hearTurn(root, {
+        text: body,
+        turns,
+        sessionId,
+        day: model.day,
+        stage: model.stage,
+        config,
+        log,
+        who: { id: 'owner', name: '' },
+        // 2026-12-03（用户 m04727）：他转来的那句，账本上也要留痕——
+        // 不然她翻回忆时只看到「{T}说」，分不清是他亲口还是转发。
+        ...(relay ? { relay: true } : {}),
+      })
     } else if (said.length && foreign) {
       // 串门（三个配套细节之三）：群里说过的话，下一轮在书房里她想得起来。
       // 不搬原文进上下文（那是替她转述），只留一句"刚才那间房里有人叫过你"，
@@ -870,7 +1024,7 @@ export async function sayToHer(ctx, text, deps = {}) {
     // 2026-10-29（用户 m02241）：投递成功的收尾也留一行，但压到最短。
     // 只在「她一个字都没说」时记——她开口了的话事件流/会话里本来就有；
     // 这里要能回答的只是「话送进去了吗、她为什么没回」。
-    if (!committed) {
+    if (!committed && !homeLineWritten) {
       log?.(
         said.length ? 'say: 她回了会话正文，但没写进事件流' : 'say: 递进去了，她这次没说话',
         `session=${sessionId}`,
@@ -891,6 +1045,11 @@ export async function sayToHer(ctx, text, deps = {}) {
       rotated,
       // 这句话进了哪间房（2026-11-03）：观测台与桥要能核对"落到哪儿了"。
       scene,
+      // 这条被认成谁（2026-11-28，外部报告 P2-9）：owner / member / guest。
+      // 和 `scene` 是两件事：`scene` 说在哪儿说，`as` 说当成谁说的。
+      as: asWho,
+      // 认不清时怎么改（给桥看的一行，没情况时是空串）
+      ...(asNote ? { asNote } : {}),
       ...(channel ? { channel } : {}),
       sessionId,
       // 这句话归因到她哪次拒绝上（没归因就是 null）。观测台与测试用。
@@ -906,3 +1065,6 @@ export async function sayToHer(ctx, text, deps = {}) {
     turnWait.cancel()
   }
 }
+
+
+

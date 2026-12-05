@@ -404,8 +404,37 @@ test('/config 收得下「一天最多几版」（用户 m01320）', async () =>
   }
 })
 
-test('设置界面面向用户的文案里不出现男字旁的「他」', async () => {
-  const src = await readFile(CLIENT, 'utf8')
+test('/config 收得下「没查就说查过」的观察开关（阿留的请示，2026-12-04）', async () => {
+  // 这一项也不挤进 buildConfig() 整表：设置页不放控件，它只是给人手改配置留的口子。
+  // 反查白名单查不到它，所以真发一次 POST——漏登记时这里会红，而不是等用户手动改配置时才发现。
+  const root = await mkdtemp(join(tmpdir(), 'fish-p5c-'))
+  try {
+    assert.equal(normalizeConfig({}).claim.unchecked, true, '默认开着：只落一行 meta，不改她的话')
+    assert.equal(normalizeConfig({ claim: { unchecked: 'no' } }).claim.unchecked, true, '只认明确的 false')
+
+    const ctx = fakeCtx(root)
+    ctx.cfg.connection = { requestRejection: () => null }
+    registerObserve(ctx, { root })
+    const route = ctx.routes.find((r) => String(r.path || '').endsWith('/config'))
+    let status = 0
+    let payload = null
+    const res = { writeHead: (s) => { status = s }, end: (s) => { payload = JSON.parse(s || '{}') }, setHeader: () => {} }
+    const body = JSON.stringify({ claim: { unchecked: false } })
+    const req = {
+      method: 'POST',
+      url: '/dsh-fish/config',
+      headers: { 'content-type': 'application/json' },
+      on: (ev, fn) => { if (ev === 'data') fn(Buffer.from(body, 'utf8')); if (ev === 'end') fn() },
+    }
+    await route.handler(req, res)
+    assert.equal(status, 200, `保存不该被挡回来：${JSON.stringify(payload)}`)
+    assert.equal(payload.config.claim.unchecked, false)
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('设置界面面向用户的文案里不出现男字旁的「他」', async () => {  const src = await readFile(CLIENT, 'utf8')
   // 只扫字符串字面量，注释不算（注释里保留原话便于追溯）。
   //
   // 口径在 2026-10-24 改过：早期要求「她/他」都为零，是想让界面完全不用

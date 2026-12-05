@@ -19,10 +19,13 @@
 import { similarity, deriveSelf } from './derive.js'
 import { dateKey, loadConfig } from './settings.js'
 import { rootDir, readEvents } from './store.js'
-import { fillOwner } from './pronoun.js'
+import { fillOwner, ownerWordOf } from './pronoun.js'
 import { clipText } from './clip.js'
+// 判断的来源（1.1.4，issue #183）：只在 her_stance 的明细里跟一句，不进身份文档。
+import { basisText } from './basis.js'
 import { defineTool } from './tool.js'
 import { toJsonSchema } from './toolschema.js'
+import { audienceVerdict, isHeardAllowed, isSharedSession, withheldHeardNotice, withoutRejectedHeard } from './shared.js'
 
 /** 同一件事上至少两条同向判断，才算一条「立场」（一句话不是立场，是随口一说）。 */
 export const STANCE_MIN_GROUP = 2
@@ -347,6 +350,9 @@ export function buildStances(model = {}, { limit = STANCE_MAX } = {}) {
       // members 把影子也列进来：her_stance 的明细是给她核对「这条是怎么长出来的」，
       // 旧说法也是来历的一部分。
       members: [...group, ...shadows].map((x) => x.id),
+      // 代表句的来源（1.1.4，issue #183）。只给 her_stance 的明细看，
+      // 不写进身份文档——预算、以及「不摆设置」那条线都靠这个边界。
+      basis: Array.isArray(latest.basis) ? latest.basis.slice() : undefined,
       since: latest.since ?? null,
       ...cost,
       backed,
@@ -410,49 +416,75 @@ function sideOf(kind) {
  * 这件事你没答应」，一条是她说的态度，一条是她没做的事，少了哪条都是少一段来历。
  * 拒绝类有疤（scars > 0）时照留——那是真栽过一次，不是重复表态。
  */
+function stanceTopicText(s) {
+  const text = String(s?.text ?? '').trim()
+  const act = String(s?.act ?? '').trim()
+  if (s?.kind === 'refused' && act && !text.startsWith(act)) return `${act}${text}`
+  return text
+}
+
+function sameStanceTopic(a, b) {
+  return sameTopic(a?.text, b?.text) || sameTopic(stanceTopicText(a), stanceTopicText(b))
+}
+
 function dedupeSameSide(list) {
   return list.filter((s) => {
     if (s.kind !== 'refused' || s.scars > 0) return true
     const mine = String(s.quote ?? s.text ?? '').trim()
     if (!mine) return true
-    return !list.some(
+    const keeper = list.find(
       (o) => o !== s
         && o.kind !== 'refused'
         && sideOf(o.kind) === sideOf(s.kind)
         && similarity(mine, String(o.text ?? '').trim()) >= 0.9,
     )
+    if (!keeper) return true
+    // 记录被吸收进判断立场的拒绝 id：若 keeper 最终排进前 STANCE_PROMPT_MAX，
+    // 「你拒绝过」不再重复写同一句；若 keeper 排在第 9–12 条没进文档，拒绝仍留在「你拒绝过」里。
+    keeper.absorbedRefusalIds = [...new Set([...(keeper.absorbedRefusalIds ?? []), ...(s.members ?? [])])]
+    return false
   })
 }
 
 function resolveConflicts(groups) {
   const out = []
   for (const g of groups) {
-    const clash = out.findIndex(
-      (o) => sideOf(o.kind) !== sideOf(g.kind) && sameTopic(o.text, g.text),
+    const clashes = out.filter(
+      (o) => sideOf(o.kind) !== sideOf(g.kind) && sameStanceTopic(o, g),
     )
-    if (clash < 0) {
+    if (!clashes.length) {
       out.push(g)
       continue
     }
-    const other = out[clash]
-    const a = sinceOf(other)
     const b = sinceOf(g)
-    if (a === null || b === null || a === b) {
+    const older = []
+    const newer = []
+    const tied = []
+    for (const other of clashes) {
+      const a = sinceOf(other)
+      if (a === null || b === null || a === b) tied.push(other)
+      else if (b > a) older.push(other)
+      else newer.push(other)
+    }
+    if (newer.length) {
+      for (const other of newer) other.changedFrom = g.text
+      continue
+    }
+    if (older.length) {
+      const drop = new Set(older)
+      for (let i = out.length - 1; i >= 0; i--) {
+        if (drop.has(out[i])) out.splice(i, 1)
+      }
+      g.changedFrom = older[older.length - 1].text
+    }
+    for (const other of tied) {
       // 判不出先后：不替她选，也不把两条一起删（2026-11-22，用户 m00360）。
       // 两条都留，互相记一个成员 id；渲染时合成一个单独的冲突块。
       // 两边都不挂 changedFrom——她没改过口，只是还没定。
       if (!other.conflictWith) other.conflictWith = String(g.members?.[0] ?? '')
       if (!g.conflictWith) g.conflictWith = String(other.members?.[0] ?? '')
-      out.push(g)
-      continue
     }
-    if (b > a) {
-      g.changedFrom = other.text
-      out.splice(clash, 1)
-      out.push(g)
-    } else {
-      other.changedFrom = g.text
-    }
+    out.push(g)
   }
   // 一方被「后来的算数」挤掉时，另一方可能还留着指向它的 conflictWith。
   // 只保留互相指认的那一对；指空或单向的都清掉，免得渲染时误压「改过口」。
@@ -473,7 +505,7 @@ function bare(text) {
   return String(text ?? '').trim().replace(/[。！？!?；;，,\s]+$/u, '')
 }
 
-export function stanceLine(s) {
+export function stanceLine(s, pronoun) {
   if (s.kind === 'refused') {
     // 只写"那次"：一件事，不升格成"你绝不…"。她哪天改了主意，这条自己会走 revise 退场。
     //
@@ -494,7 +526,7 @@ export function stanceLine(s) {
           ? '后来那件事过去了。'
           : '这件事你一直没改口。'
     const head = his ? `{T}那天说过「${his}」，` : ''
-    return fillOwner(`- ${head}你说过「${mine}」，这件事你没答应。${held}`)
+    return fillOwner(`- ${head}你说过「${mine}」，这件事你没答应。${held}`, pronoun)
   }
   const cost = s.scars > 0
     ? '（这件事我栽过一次，没忘）'
@@ -531,7 +563,7 @@ function conflictPair(stances = []) {
 }
 
 /** 身份文档里的那一段（空清单返回空串，不占预算）。 */
-export function stanceSection(stances = [], { now = Date.now() } = {}) {
+export function stanceSection(stances = [], { now = Date.now(), pronoun } = {}) {
   const pair = conflictPair(stances)
   const inPair = new Set(pair ?? [])
   const list = stances.filter((s) => !inPair.has(s)).slice(0, STANCE_PROMPT_MAX)
@@ -540,9 +572,9 @@ export function stanceSection(stances = [], { now = Date.now() } = {}) {
   const refused = list.filter((s) => s.kind === 'refused')
   const nevers = list.filter((s) => s.kind === 'never')
   const likes = list.filter((s) => s.kind === 'like')
-  if (refused.length) body.push(...refused.map(stanceLine))
-  if (nevers.length) body.push(...nevers.map(stanceLine))
-  if (likes.length) body.push(...likes.map(stanceLine))
+  if (refused.length) body.push(...refused.map((s) => stanceLine(s, pronoun)))
+  if (nevers.length) body.push(...nevers.map((s) => stanceLine(s, pronoun)))
+  if (likes.length) body.push(...likes.map((s) => stanceLine(s, pronoun)))
 
   if (pair) {
     // 冲突块不占那 8 条的名额：它回答的是「哪件事我还没定」，不是「我站住过什么」。
@@ -602,20 +634,21 @@ function mmdd(at) {
  * 「这张清单到底是怎么来的」，只给她看得见的那 8 条，等于让她核对一份删过的账。
  * 身份文档那一路照旧只写前 STANCE_PROMPT_MAX 条，这里不改文档。
  */
-export function stanceDetail(model = {}, { limit = Number.MAX_SAFE_INTEGER } = {}) {
+export function stanceDetail(model = {}, { limit = Number.MAX_SAFE_INTEGER, pronoun } = {}) {
   const stances = buildStances(model, { limit })
   const beliefs = Array.isArray(model.beliefs) ? model.beliefs : []
   const refusals = Array.isArray(model.refusals) ? model.refusals : []
   const byId = new Map(
     [...beliefs, ...refusals].filter((x) => x?.id).map((x) => [String(x.id), x]),
   )
-  const shownIds = new Set(shownStances(stances).map((s) => String(s.members?.[0] ?? '')))
+  const shownSet = new Set(shownStances(stances))
   return stances.map((s) => ({
-    shown: shownIds.has(String(s.members?.[0] ?? '')),
+    shown: shownSet.has(s),
     conflict: Boolean(s.conflictWith),
     kind: s.kind,
     text: s.text,
-    line: stanceLine(s).replace(/^-\s+/, ''),
+    basis: Array.isArray(s.basis) ? s.basis.slice() : undefined,
+    line: stanceLine(s, pronoun).replace(/^-\s+/, ''),
     members: (Array.isArray(s.members) ? s.members : []).map((id) => {
       const ev = byId.get(String(id)) ?? {}
       const raw = s.kind === 'refused'
@@ -636,7 +669,7 @@ export function stanceDetail(model = {}, { limit = Number.MAX_SAFE_INTEGER } = {
  * 只摆她自己的原话与日期：**为什么不进去是内部判据**（次数、相似度、四道门），
  * 那些一律不写进回答——她该看到的是「我确实说过这些」，不是「系统在卡我」。
  */
-export function uncountedRecords(model = {}, { limit = 5 } = {}) {
+export function uncountedRecords(model = {}, { limit = 5, pronoun } = {}) {
   const beliefs = Array.isArray(model.beliefs) ? model.beliefs : []
   return beliefs
     .filter((b) => (!b?.status || b.status === 'active') && String(b?.text ?? '').trim())
@@ -645,11 +678,11 @@ export function uncountedRecords(model = {}, { limit = 5 } = {}) {
     .map((b) => ({
       id: String(b.id ?? ''),
       at: b.since ?? null,
-      text: clipText(fillOwner(String(b.text).replace(/\s+/g, ' ').trim()), 80),
+      text: clipText(fillOwner(String(b.text).replace(/\s+/g, ' ').trim(), pronoun), 80),
     }))
 }
 
-export function renderDetail(rows, near = []) {
+export function renderDetail(rows, near = [], pronoun) {
   if (!rows.length) {
     const mine = Array.isArray(near) ? near : []
     if (!mine.length) {
@@ -672,10 +705,15 @@ export function renderDetail(rows, near = []) {
   ]
   for (const r of rows) {
     lines.push('')
-    lines.push(`【${r.shown ? '写进文档了' : '排在后面，没写进'}】${fillOwner(r.line)}`)
+    lines.push(`【${r.shown ? '写进文档了' : '排在后面，没写进'}】${fillOwner(r.line, pronoun)}`)
     if (r.members.length) {
       lines.push('  这条是怎么来的：')
       for (const m of r.members) lines.push(`  - ${m.at ? `${m.at}　` : ''}${m.text}（${m.id}）`)
+    }
+    // 凭据只跟一句，不展开成清单（1.1.4，issue #183）。拒绝类不是「她说的话」，不摆来源。
+    if (r.kind !== 'refused') {
+      const from = Array.isArray(r.basis) && r.basis.length ? basisText(r.basis) : '没说'
+      lines.push(`  来源：${from}`)
     }
   }
   lines.push('')
@@ -715,15 +753,32 @@ export function registerHerStance(ctx, deps = {}) {
         },
         render: (_args, out) => [{ type: 'text', text: out.text }],
       },
-      async execute() {
+      async execute(_args, exec) {
         try {
-          const { events } = await readEvents(root)
+          const { events: rawEvents } = await readEvents(root)
           const { config } = await loadConfig(root)
-          const model = deriveSelf(events, { growthDays: config.growthDays })
-          const rows = stanceDetail(model)
+          const word = ownerWordOf(config)
+          const cleanEvents = withoutRejectedHeard(Array.isArray(rawEvents) ? rawEvents : [])
+          const shared = isSharedSession(config, rawEvents)
+      const verdict = audienceVerdict(ctx, exec, 'her_stance', { config, events: rawEvents, root })
+          let withheldCount = 0
+          if (shared && !verdict.ownerOnly) {
+            const fullModel = deriveSelf(cleanEvents, { growthDays: config.growthDays, owner: config.owner })
+            const fullStances = buildStances(fullModel, { limit: Number.MAX_SAFE_INTEGER })
+            withheldCount = fullStances.filter((s) => s.kind === 'refused' && s.fromOwner?.text).length
+          }
+          const allowedEvents = shared && !verdict.ownerOnly
+            ? cleanEvents.filter((e) => isHeardAllowed(e, verdict))
+            : cleanEvents
+          const model = deriveSelf(allowedEvents, { growthDays: config.growthDays, owner: config.owner })
+          const rows = stanceDetail(model, { pronoun: word })
           // 空清单时把她记过的话原样摆出来（2026-11-20）：不解释阈值，只说事实。
-          const near = rows.length ? [] : uncountedRecords(model)
-          return { found: rows.length > 0, text: renderDetail(rows, near) }
+          const near = rows.length ? [] : uncountedRecords(model, { pronoun: word })
+          const rendered = fillOwner(renderDetail(rows, near, word), word)
+          return {
+            found: rows.length > 0,
+            text: withheldCount > 0 ? `${rendered}\n${fillOwner(withheldHeardNotice(withheldCount), word)}` : rendered,
+          }
         } catch {
           // 翻不动就说翻不动，不要装作记得
           return { found: false, text: '你翻了，没翻到。' }

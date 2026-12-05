@@ -1,0 +1,3636 @@
+<!DOCTYPE html>
+<!-- saved from url=(0148)file:///D:/deepseekagent/02-%E6%88%91%E7%9A%84%E9%A1%B9%E7%9B%AE/%E5%A4%A7%E8%82%A5%E9%B1%BC/%E8%AE%B0%E5%BF%86%E5%8F%AF%E8%A7%86%E5%8C%96/view.html -->
+<html lang="zh-CN"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+
+<meta name="color-scheme" content="dark">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>记忆 · 一条鱼的年轮</title>
+<style>
+  /* 全息扫描线：整屏一层极淡横纹 */
+  body::after{content:'';position:fixed;inset:0;z-index:8;pointer-events:none;
+    background:repeating-linear-gradient(0deg,rgba(0,0,0,.16) 0 1px,rgba(0,0,0,0) 1px 3px);
+    opacity:.55}  :root{color-scheme:dark;
+    --bg:#05070d; --fg:#E8F2FF; --dim:#7E97AE; --hot:#EAF7FF; --fg2:#A9C3D8;
+    --belief:#6fc8ff; --heard:#7ff0b6; --person:#ffd479; --stance:#ff9ad5;
+    --mono:"Cascadia Mono","Consolas",ui-monospace,"SF Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;
+    font-family:var(--mono);color:var(--fg);-webkit-font-smoothing:antialiased}
+  canvas{display:block;position:fixed;inset:0;cursor:grab}
+  canvas.dragging{cursor:grabbing}
+
+  /* 扫描线，极淡 */
+  #scan{position:fixed;inset:0;pointer-events:none;z-index:5;opacity:.16;
+    background:repeating-linear-gradient(to bottom,rgba(160,200,255,.055) 0 1px,transparent 1px 3px)}
+
+  /* 左上这一列现在是一整块信息栏：谁 · 规模 · 分类 · 体检三钮 · 七条第一次 · 单位 · 四段。
+     排在一根轴上，不再四散在屏幕四角——原来「谁的」在左上、规模在右上、三钮在图例上方，
+     眼睛得跳三次才能把它们对上。 */
+  #hud{position:fixed;left:26px;top:22px;z-index:10;pointer-events:none;
+    display:flex;flex-direction:column;align-items:flex-start;width:250px}
+  #hud .who{margin:0;font-size:15px;font-weight:500;letter-spacing:.10em;color:var(--hot);
+    text-shadow:0 0 18px rgba(120,200,255,.42)}
+  #hud .span{margin-top:7px;font-size:10.5px;color:var(--fg2);letter-spacing:.06em}
+  #hud .stats{margin-top:11px;font-size:11.5px;line-height:1.8;color:#7E97AE}
+  #hud .stats span{display:block}
+  /* 矮窗口（插件里那页通常 500 多高）：六行计数摊成两列，省下一半高度，
+     给左下角的图例腾地方——不藏内容，只换排法。 */
+  @media (max-height: 660px){
+    #hud .stats{display:grid;grid-template-columns:auto auto;column-gap:14px;line-height:1.65}
+  }
+  /* 窗口矮于 600 时，左栏那一列会顶到图例：先把六行数字收起来（体检页里还是全的），
+     保住标题、年表、体检钮与四段名——这四样是看图时一直在用的。 */
+  /* 矮窗口不藏东西了：这些数字（判断/听说的事/对人的了解…）是这一页的主要信息，
+     藏掉之后插件里那页看上去像「什么都没长出来」。空间不够就让别处让位。 */
+  #hud .stats b{color:var(--hot);font-weight:500}
+  /* 七条「第一次」画在画布上，这块只负责给它留出高度 */
+  #railgap{height:186px;width:1px}
+
+  #panel{position:fixed;right:26px;top:90px;width:322px;z-index:12;cursor:grab;
+    background:rgba(8,12,20,.86);border:1px solid rgba(110,160,210,.22);
+    backdrop-filter:blur(9px);padding:16px 17px 15px;opacity:0;transform:translateY(7px);
+    transition:opacity .18s,transform .18s;pointer-events:none;max-height:66vh;overflow:auto}
+  #panel.on{opacity:1;transform:none;pointer-events:auto}
+  #panel.dragging{cursor:grabbing}
+  #pclose{position:absolute;right:8px;top:6px;width:22px;height:22px;border:0;border-radius:6px;
+    background:transparent;color:rgba(160,190,220,.62);font:16px/1 ui-monospace,monospace;cursor:pointer}
+  #unitbtns{margin-top:13px;display:flex;gap:3px;pointer-events:auto}
+  #unitbtns button{border:1px solid rgba(120,160,200,.22);background:rgba(18,30,46,.55);color:#8299b1;
+    font:10px/1 ui-monospace,monospace;padding:4px 7px;border-radius:5px;cursor:pointer;letter-spacing:.04em}
+  #unitbtns button:hover{border-color:rgba(120,190,235,.45);color:#b9d6ea}
+  #unitbtns button.on{color:#eaf7ff;border-color:rgba(120,220,255,.52);background:rgba(55,145,205,.22)}
+  #unitsub{margin-top:6px;font-size:10.5px;color:#7E97AE;letter-spacing:.08em;pointer-events:none}  #ptags{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+  #winchip{display:none;margin-top:7px;font-size:10px;letter-spacing:.06em;color:#a9c6de;background:rgba(18,30,46,.6);
+    border:1px solid rgba(120,160,200,.28);border-radius:999px;padding:3px 9px;cursor:pointer;pointer-events:auto;
+    font-family:inherit;line-height:1.3}
+  #winchip.on{display:inline-block}
+  #winchip:hover{border-color:rgba(120,220,255,.55);color:#e6f6ff}
+  #ptags span{font-size:10px;letter-spacing:.06em;padding:2px 8px;border-radius:999px;border:1px solid}
+  #ptags .solid{color:#c9f4ff;border-color:rgba(120,220,255,.55);background:rgba(60,170,225,.16)}
+  #ptags .refuted{color:#ffb1a0;border-color:rgba(235,120,100,.55);background:rgba(220,90,70,.14)}
+  #ptags .refined{color:#ffdd9e;border-color:rgba(235,190,110,.5);background:rgba(220,170,80,.13)}
+  #ptags .stale{color:#9fb2c6;border-color:rgba(140,165,190,.42);background:rgba(120,145,170,.1)}
+  #ptags .plain{color:#93a9c0;border-color:rgba(120,150,180,.3);background:rgba(100,130,160,.07)}
+  #ptags i{font-style:normal;color:#8ea6bf;font-size:10.5px;line-height:1.7;flex-basis:100%;margin-top:1px}  #pclose:hover{background:rgba(120,170,225,.16);color:rgba(225,245,255,.95)}  #panel .kind{font-size:10px;letter-spacing:.2em;color:var(--dim)}
+  #panel .txt{margin-top:9px;font-size:13px;line-height:1.9;color:#e8f3ff;
+    white-space:pre-wrap;word-break:break-word;font-family:var(--mono)}
+  #panel .rows{margin-top:13px;border-top:1px solid rgba(110,160,210,.14);padding-top:11px;
+    font-size:11.5px;line-height:1.95;color:#7E97AE}
+  #panel .rows i{color:var(--dim);font-style:normal;display:inline-block;min-width:64px}
+  /* 一行一对：标签一列、值一列。原来是全内联的，字段一多就跨行错位
+     （「时间 2026-11-11 置信 72%」会被折成两栏对不齐）。 */
+  #panel .rows .kv{display:flex;gap:10px;align-items:baseline}
+  #panel .rows .kv i{flex:0 0 56px;min-width:0}
+  #panel .rows .kv span{flex:1 1 auto;min-width:0;word-break:break-word}
+  /* 能点的字段：看着像链接但不当成蓝字（满屏蓝会吵），悬停才亮起来。 */
+  #panel .rows .lnk{color:rgba(150,200,240,.92);cursor:pointer;
+    border-bottom:1px dashed rgba(140,190,235,.34);transition:color .16s,border-color .16s}
+  #panel .rows .lnk:hover{color:#E8F2FF;border-bottom-color:rgba(200,235,255,.8)}
+  #panel .tag{display:inline-block;font-size:10px;padding:1px 7px;margin:0 5px 5px 0;
+    border:1px solid rgba(110,160,210,.3);color:#93a4bb;letter-spacing:.1em}
+
+  #bar{position:fixed;left:26px;right:26px;bottom:20px;z-index:10;display:flex;
+    align-items:center;gap:15px;font-size:11px;color:var(--dim)}
+  #play{width:26px;height:26px;flex:0 0 auto;border:1px solid rgba(110,160,210,.35);
+    background:rgba(10,16,26,.7);color:#A9C3D8;cursor:pointer;font-size:11px;
+    display:grid;place-items:center;letter-spacing:0}
+  #play:hover{border-color:rgba(140,210,255,.7);color:var(--hot)}
+  #track{flex:1;height:16px;background:transparent;position:relative;cursor:pointer;display:flex;align-items:center}
+  #track::before{content:'';position:absolute;left:0;right:0;top:7px;height:2px;background:rgba(110,160,210,.18);pointer-events:none}
+  #fill{position:absolute;left:0;top:7px;height:2px;background:linear-gradient(90deg,rgba(110,200,255,.35),#9fdcff);
+    box-shadow:0 0 10px rgba(110,200,255,.7)}
+  #knob{position:absolute;top:50%;width:9px;height:9px;margin:-4.5px 0 0 -4.5px;border-radius:50%;
+    background:#E8F2FF;box-shadow:0 0 12px rgba(140,215,255,.95)}
+  #tlabel{min-width:126px;text-align:right;color:#A9C3D8;letter-spacing:.06em}
+
+  /* 全息层：只盖住中央那块，screen 混合让暗的地方透过去 */
+  #glc{position:fixed;left:50%;top:50%;width:300px;height:300px;transform:translate(-50%,-50%);
+    pointer-events:none;z-index:6;mix-blend-mode:screen;opacity:1}
+  /* 图例折在左下角，但**不能盖到盘上**：盘的外圈半径约 min(窗宽/2-26, 窗高*0.46-6)，
+     所以右边必须停在盘外——宽度按这个几何算，窗高越高盘越大，图例就自动收窄。
+     2026-11-27 用户说「她对自己的说法｜实心大点＝固化」「立场 看过的东西」都压着星盘。 */
+  #legend{position:fixed;left:20px;bottom:46px;z-index:10;font-size:10px;
+    --disc: min(50vw - 26px, 46vh - 6px);
+    color:var(--dim);letter-spacing:.04em;display:flex;gap:7px 10px;flex-wrap:wrap;
+    max-width:360px;
+    max-width:min(360px, calc(50vw - var(--disc) - 30px));
+    background:linear-gradient(135deg,rgba(8,13,22,.86),rgba(8,13,22,.55) 82%,rgba(4,8,15,.14));
+    padding:7px 10px;border-radius:9px;line-height:1.5}
+  @media (max-width:1240px){ #legend{max-width:min(250px, calc(50vw - var(--disc) - 26px));font-size:9.5px;gap:6px 8px} }
+  #legend span{display:flex;align-items:center;gap:6px}
+  #legend i{width:7px;height:7px;border-radius:50%;display:inline-block}
+
+  #hint{position:fixed;left:50%;bottom:58px;transform:translateX(-50%);z-index:10;
+    font-size:10.5px;color:#3c4a5c;letter-spacing:.16em;pointer-events:none;
+    transition:opacity .8s}
+
+#tabs{position:fixed;top:14px;left:50%;transform:translateX(-50%);display:flex;gap:2px;z-index:14;
+  background:rgba(8,14,24,.72);border:1px solid rgba(126,151,174,.26);border-radius:9px;padding:3px}
+#tabs button{border:0;background:transparent;color:rgba(150,180,210,.72);font:12px/1 ui-monospace,monospace;
+  padding:6px 16px;border-radius:7px;cursor:pointer}
+#tabs button.on{background:rgba(126,151,174,.26);color:#E8F2FF}
+#healthpane{position:fixed;inset:0;z-index:13;display:none;overflow:auto;background:rgba(4,7,13,.94)}
+#healthpane.on{display:block}
+#healthpane .wrap{max-width:760px;margin:76px auto 60px;padding:0 24px}
+#healthpane h3{font:500 15px/1.6 ui-monospace,monospace;color:rgba(224,240,255,.94);margin:22px 0 10px}
+#healthpane .line{font:12.5px/1.95 ui-monospace,monospace;color:rgba(170,196,220,.86)}
+#healthpane .num{color:#E8F2FF;font-weight:500}
+#healthpane .tip{font:11.5px/1.7 ui-monospace,monospace;color:rgba(120,145,170,.72);margin-top:2px}
+/* memory-tabs:begin */
+#tabs{z-index:21}
+#healthpane{z-index:20;background:#05070d}
+#healthpane .why{font:11.5px/1.85 ui-monospace,monospace;color:rgba(126,152,176,.84)}
+/* 体检页顶上那一句「这张图能回答什么」：比正文大一档、亮一点，但不抢三组的位置 */
+#healthpane .lede{margin:0 0 14px;padding:0 0 12px;border-bottom:1px solid rgba(120,170,225,.12);
+  font:12.5px/1.9 ui-monospace,monospace;color:rgba(186,212,238,.92)}
+#healthpane .lede b{font-weight:600;color:rgba(214,236,255,.98)}
+#hgroups{margin-bottom:26px}
+#hgroups .grp{border:1px solid rgba(126,151,174,.16);border-radius:8px;margin:10px 0;overflow:hidden}
+#hgroups .gh{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border:0;background:rgba(126,151,174,.08);
+  color:#E8F2FF;font:12.5px/1 ui-monospace,monospace;text-align:left;cursor:pointer}
+#hgroups .gh:hover{background:rgba(126,151,174,.16)}
+#hgroups .gh .caret{margin-left:auto;color:rgba(169,195,216,.70);transform:rotate(0deg);transition:transform .16s}
+#hgroups .open .gh .caret{transform:rotate(90deg)}
+#hgroups .gl{display:none;padding:4px 12px 10px}
+#hgroups .open .gl{display:block}
+#hgroups .grp.empty .gh{cursor:default;color:rgba(169,195,216,.62)}
+#hgroups .grp.empty .gl{display:block}
+#hgroups .line{font:12px/1.8 ui-monospace,monospace;color:rgba(169,195,216,.86)}
+#hgroups .why{color:#7E97AE}
+/* 搜索：长在「全貌 / 体检」那颗胶囊的右端，不另起一块浮层 */
+#tabs{align-items:center}
+#mfind{display:flex;align-items:center;border-left:1px solid rgba(120,170,225,.20);margin-left:2px;padding-left:4px}
+#mfindq{width:184px;height:24px;padding:0 8px;border:0;border-radius:7px;background:transparent;outline:none;
+  color:#E8F2FF;font:12px/1 ui-monospace,monospace}
+#mfindq::placeholder{color:rgba(140,170,200,.60)}
+#mfindq:focus{background:rgba(126,151,174,.16)}
+#mfindr{position:fixed;z-index:22;display:none;max-height:min(56vh,420px);overflow:auto;padding:6px;
+  background:rgba(8,13,22,.95);border:1px solid rgba(120,170,225,.22);border-radius:10px;
+  box-shadow:0 18px 50px rgba(0,0,0,.55);backdrop-filter:blur(10px)}
+#mfindr.on{display:block}
+#mfindr .r{display:grid;grid-template-columns:auto auto;gap:0 10px;padding:8px 10px;border-radius:7px;cursor:pointer}
+#mfindr .r:hover,#mfindr .r.on{background:rgba(110,180,255,.13)}
+#mfindr .r b{font:10.5px/1.7 ui-monospace,monospace;color:rgba(150,205,245,.92);letter-spacing:.08em}
+#mfindr .r .d{justify-self:end;font:10.5px/1.7 ui-monospace,monospace;color:rgba(128,152,178,.88)}
+#mfindr .r p{grid-column:1/-1;margin:1px 0 0;font:12.5px/1.72 ui-monospace,monospace;color:rgba(216,236,252,.94)}
+#mfindr .r mark{background:rgba(120,205,255,.34);color:#f4fbff;border-radius:3px;padding:0 1px;box-shadow:0 0 0 1px rgba(140,215,255,.16)}
+#mfindr .empty,#mfindr .more{padding:9px 10px;font:11.5px/1.7 ui-monospace,monospace;color:rgba(136,161,186,.86)}
+  #mfindr .more{position:sticky;bottom:-6px;margin-top:4px;background:linear-gradient(rgba(6,11,20,0),rgba(6,11,20,.96) 38%);border-top:1px solid rgba(120,170,220,.12)}
+/* 阶段带：四段名字，横着一排，摆在标题下面（它是一句「走到哪了」） */
+#stages{position:static;margin-top:6px;display:flex;gap:5px;align-items:center;
+  font:10px/1.5 ui-monospace,monospace;color:rgba(120,152,184,.62);
+  /* #hud 整体是 pointer-events:none（不然挡着画布），凡是能点的容器都得自己打开 ——
+     不然点上去事件穿到画布，看上去就是「点不了」。 */
+  pointer-events:auto}
+#stages button{padding:0;border:0;background:transparent;color:rgba(132,164,196,.62);
+  font:10px/1.5 ui-monospace,monospace;cursor:pointer;pointer-events:auto}
+#stages button:hover{color:#E8F2FF}
+#stages button.on{color:rgba(200,230,255,.94)}
+#stages span{color:rgba(110,140,170,.5)}
+/* 体检叠层：图例上方那三颗小钮，点一下只剩这一类，其余全部压暗 */
+#lens{position:static;margin-top:11px;display:flex;gap:6px;pointer-events:auto}
+#lens button{display:inline-flex;gap:4px;align-items:center;padding:3px 7px;white-space:nowrap;font-size:10px;border:1px solid rgba(126,151,174,.26);
+  border-radius:999px;background:rgba(10,16,26,.72);color:rgba(178,203,226,.86);
+  font:10.5px/1.6 ui-monospace,monospace;cursor:pointer;pointer-events:auto}
+#lens button b{color:rgba(226,241,255,.92);font-weight:400}
+#lens button:hover{border-color:rgba(126,151,174,.42);color:#E8F2FF}
+#lens button.on{border-color:rgba(160,215,255,.62);background:rgba(126,151,174,.26);color:#E8F2FF}
+/* 播放速度：跟播放键一起放在底栏左边 */
+#spd{display:flex;gap:2px;margin-right:4px}
+#spd button{padding:2px 6px;border:1px solid rgba(126,151,174,.26);border-radius:6px;background:transparent;
+  color:rgba(169,195,216,.82);font:10px/1.5 ui-monospace,monospace;cursor:pointer}
+#spd button.on{background:rgba(126,151,174,.26);border-color:rgba(160,215,255,.44);color:#E8F2FF}
+#shot{margin-left:8px;padding:2px 8px;border:1px solid rgba(126,151,174,.26);border-radius:6px;
+  background:transparent;color:rgba(169,195,216,.82);font:10px/1.5 ui-monospace,monospace;cursor:pointer}
+#shot:hover{border-color:rgba(126,151,174,.42);color:#E8F2FF}
+#plife{margin-top:10px;padding-top:9px;border-top:1px solid rgba(126,151,174,.16);
+  font:11px/1.75 ui-monospace,monospace;color:rgba(172,204,234,.88)}
+#plife i{display:block;font-style:normal;font-size:10px;color:rgba(130,165,200,.62);margin-bottom:3px}
+/* 纯净模式：所有界面层一起收，只留盘。收的时候带一点位移，收得干净但不突然。 */
+#pure{margin-left:6px;padding:2px 8px;border:1px solid rgba(126,151,174,.26);border-radius:6px;
+  background:transparent;color:rgba(169,195,216,.82);font:10px/1.5 ui-monospace,monospace;cursor:pointer}
+#pure:hover{border-color:rgba(126,151,174,.42);color:#E8F2FF}
+#purehint{position:fixed;z-index:30;left:50%;bottom:18px;transform:translateX(-50%) translateY(6px);
+  padding:6px 12px;border:1px solid rgba(126,151,174,.26);border-radius:999px;background:rgba(6,11,20,.86);
+  color:rgba(170,200,228,.88);font:10.5px/1.6 ui-monospace,monospace;opacity:0;pointer-events:none;
+  transition:opacity .22s,transform .22s;white-space:nowrap}
+body.pure #hud,body.pure #right,body.pure #tabs,body.pure #bar,body.pure #legend,
+body.pure #lens,body.pure #stages,body.pure #hint,body.pure #panel,body.pure #credit{
+  opacity:0;pointer-events:none;transform:translateY(8px);transition:opacity .22s,transform .22s}
+body.pure #purehint{opacity:1;transform:translateX(-50%) translateY(0)}
+/* 纯净模式下鼠标贴近底边：只把底栏叫回来，其余仍收着 */
+body.pure.peek #bar,body.pure.peek #credit{opacity:1;pointer-events:auto;transform:none}
+body.pure.peek #purehint{opacity:0}
+/* 分享页标识：右下角一个小签，不进主视觉，截图时也不抢眼 */
+#credit{position:fixed;z-index:10;right:26px;bottom:58px;display:flex;gap:6px;align-items:center;
+  font:10px/1.6 ui-monospace,monospace;color:rgba(126,151,174,.60);transition:opacity .22s,transform .22s}
+#credit a{color:rgba(146,190,230,.78);text-decoration:none;letter-spacing:.02em}
+#credit a:hover{color:#E8F2FF}
+#credit span{color:rgba(110,140,170,.42)}
+#credit em{font-style:normal;color:rgba(126,151,174,.60)}
+/* memory-tabs:end */
+
+#tabs{z-index:21}
+#healthpane{z-index:20}
+#hgroups{margin-bottom:26px}
+#hgroups .grp{border:1px solid rgba(126,151,174,.16);border-radius:8px;margin:10px 0;overflow:hidden}
+#hgroups .gh{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border:0;background:rgba(126,151,174,.08);
+  color:#E8F2FF;font:12.5px/1 ui-monospace,monospace;text-align:left;cursor:pointer}
+#hgroups .gh:hover{background:rgba(126,151,174,.16)}
+#hgroups .gh .caret{margin-left:auto;color:rgba(169,195,216,.70);transform:rotate(0deg);transition:transform .16s}
+#hgroups .open .gh .caret{transform:rotate(90deg)}
+#hgroups .gl{display:none;padding:4px 12px 10px}
+#hgroups .open .gl{display:block}
+#hgroups .grp.empty .gh{cursor:default;color:rgba(169,195,216,.62)}
+#hgroups .grp.empty .gl{display:block}
+#hgroups .line{font:12px/1.8 ui-monospace,monospace;color:rgba(169,195,216,.86)}
+#hgroups .why{color:#7E97AE}
+
+/* ── 手机窄屏（2026-12-01）：只在这一档改，桌面规则一字不动 ───────────────
+   常驻信息（统计 / 筛选 / 单位）收进底部三档抽屉；详情面板落到底部当一张卡；
+   底栏让出抽屉那一截。触摸手势见下面 JS 的双指缩放。 */
+#msheet{display:none}
+canvas{touch-action:none}
+@media (max-width:700px){
+  #tabs{left:10px;right:10px;top:8px;transform:none;width:auto;padding:3px;gap:2px}
+  #tabs button{padding:7px 9px;font-size:12px;white-space:nowrap}
+  #mfind{flex:1;min-width:0;margin-left:2px;padding-left:4px}
+  #mfindq{width:100%;min-width:0;height:28px;font-size:11.5px}
+  #hud{display:none}
+  #legend{display:none}
+  #hint{display:none}
+  #bar{left:10px;right:10px;bottom:52px;gap:8px;font-size:10px}
+  #play{width:32px;height:32px}
+  #track{height:22px}
+  #track::before,#fill{top:10px}
+  #tlabel{min-width:0;font-size:10px;white-space:nowrap}
+  #spd,#shot,#pure{display:none}
+  #credit{display:none}
+  #panel{left:10px;right:10px;top:auto;bottom:92px;width:auto;max-height:40vh;padding:14px 14px 12px;
+    border-radius:12px;cursor:default}
+  #pclose{width:32px;height:32px;right:4px;top:2px;font-size:20px;display:grid;place-items:center}
+  #panel .txt{font-size:13.5px;line-height:1.85}
+  #healthpane .wrap{margin:54px auto 96px;padding:0 14px}
+  #healthpane h3{font-size:13.5px}
+  #hgroups .gh{padding:11px 12px}
+  /* 抽屉：平时只露 42px 的把手，点一档才展开 */
+  #msheet{display:flex;flex-direction:column;position:fixed;left:0;right:0;bottom:0;z-index:18;
+    background:rgba(6,10,18,.95);border-top:1px solid rgba(126,151,174,.26);backdrop-filter:blur(10px);
+    transform:translateY(calc(100% - 42px));transition:transform .22s ease}
+  body.mopen #msheet{transform:none}
+  #msheet .mtabs{display:flex;align-items:center;gap:4px;height:42px;padding:0 8px;flex:0 0 auto}
+  #msheet .mtabs button{border:0;background:transparent;color:rgba(150,180,210,.7);
+    font:12px/1 ui-monospace,monospace;padding:7px 10px;border-radius:7px}
+  #msheet .mtabs button.on{background:rgba(126,151,174,.26);color:#E8F2FF}
+  #msheet .mtabs .mclose{margin-left:auto;color:rgba(169,195,216,.70);font-size:14px;padding:6px 12px}
+  #msheet .mpanes{flex:1 1 auto;min-height:0;overflow:auto;padding:2px 14px 16px;max-height:44vh}
+  #msheet .mpane{display:none}
+  #msheet .mpane.on{display:block}
+  #msheet .stats{display:block;font-size:12px;line-height:1.9;margin-top:0}
+  #msheet .stats span{display:block}
+  #msheet #stages{margin-top:0}
+  #msheet #lens{margin-top:4px;flex-wrap:wrap}
+  #msheet #unitbtns{margin-top:0}
+  #msheet #legend{display:flex;position:static;max-width:none;background:none;padding:0;
+    margin-top:12px;font-size:10px;gap:6px 8px}
+  #msheet .mhint{margin:2px 0 12px;font-size:11px;line-height:1.7;color:rgba(140,170,200,.82)}
+  /* 窄屏没有左栏了：那七条「第一次」改成抽屉里的一列清单 */
+  #msheet .mmom{margin-top:12px;padding-top:9px;border-top:1px solid rgba(126,151,174,.16)}
+  #msheet .mmom>i{display:block;font-style:normal;font-size:10px;letter-spacing:.14em;
+    color:rgba(130,165,200,.7);margin-bottom:4px}
+  #msheet .mmom span{display:flex;align-items:baseline;gap:10px;line-height:1.95;font-size:11.5px}
+  #msheet .mmom b{font-weight:400;color:#E8F2FF}
+  #msheet .mmom em{font-style:normal;margin-left:auto;color:rgba(140,170,200,.8);font-size:10.5px}
+  /* 抽屉展开时，详情卡先让开（收起抽屉后还在） */
+  body.mopen #panel{opacity:0;pointer-events:none}
+}
+  html.embed #credit,html.embed #hint{display:none}
+</style>
+</head>
+<body>
+<script>(function(){try{if(new URLSearchParams(location.search).get('embed')==='1')document.documentElement.classList.add('embed')}catch(e){}})();</script>
+<div id="tabs"><button class="on" data-v="map">全貌</button><button data-v="health">体检</button></div>
+<div id="healthpane"><div class="wrap"><div id="hgroups"></div><div id="hstats"></div></div></div>
+<canvas id="c" width="2546" height="1149" style="width: 1455px; height: 657px; cursor: grab;" class=""></canvas>
+<canvas id="glc" width="300" height="300"></canvas>
+<div id="scan"></div>
+
+<div id="hud">
+  <div class="who" id="who">记忆星图</div>
+  <div class="span" id="spanline">跨度 — 天 · 节点 — · 连线 —</div>
+  <!-- 四段阶段名搬到上面来：它是一句「走到哪了」，读起来跟跨度同一层；
+       放在最下面会占掉年表列的落脚点，矮窗口里年表就没地方摆了。 -->
+  <div id="stages"><button data-st="0">信任</button><span>›</span><button data-st="1">自主</button><span>›</span><button data-st="2">主动</button><span>›</span><button data-st="3">整合</button></div>
+  <div class="stats" id="stats"><span>判断 <b>0</b></span><span>听说的事 <b>0</b></span><span>对人的了解 <b>0</b></span><span>立场 <b>0</b></span><span>固化 <b>0</b></span><span>已推翻 <b>0</b></span></div>
+  <div id="lens"><button data-l="fade">快忘了的 <b>0</b></button><button data-l="refuted">被推翻的 <b>0</b></button><button data-l="conflict">互相矛盾的 <b>0</b></button></div>
+  <div id="railgap"></div>
+  <div id="unitbtns"><button data-u="auto" class="on">自动</button><button data-u="week">周</button><button data-u="month">月</button><button data-u="season">季</button><button data-u="year">年</button></div>
+  <div id="unitsub">一圈 = 一周（自动） · 4 圈</div>
+</div>
+
+<div id="panel">
+  <button id="pclose" title="关闭">×</button>
+  <div class="kind" id="pk">judgment</div>
+  <div id="ptags"></div>
+  <div class="txt" id="pt"></div>
+  <div class="rows" id="pr"></div>
+  <div id="plife"></div>
+</div>
+
+<div id="legend"><span><i style="background:rgba(200,228,255,.55);box-shadow:0 0 8px rgba(200,228,255,.5)"></i>你不在的那几天</span><span><i style="background:#6fc8ff;box-shadow:0 0 8px #6fc8ff"></i>判断</span><span><i style="background:#7ff0b6;box-shadow:0 0 8px #7ff0b6"></i>听说的事</span><span><i style="background:#ffd479;box-shadow:0 0 8px #ffd479"></i>对人的了解</span><span><i style="background:#ff9ad5;box-shadow:0 0 8px #ff9ad5"></i>立场</span><span><i style="background:#7c8ea8;box-shadow:0 0 8px #7c8ea8"></i>看过的东西</span><span><i style="background:#eee2ff;box-shadow:0 0 8px #eee2ff"></i>她对自己的说法</span><span style="color:#8fb4d0">｜</span><span>实心大点＝固化</span><span>红斜杠＝被推翻</span></div>
+
+
+<div id="bar">
+  <button id="play" title="播放 / 暂停（空格）">▶</button>
+  <div id="spd"><button data-s="0.5">0.5×</button><button data-s="1" class="on">1×</button><button data-s="2">2×</button></div>
+  <div id="track"><div id="fill" style="width: 20.2511%;"></div><div id="knob" style="left: 20.2511%;"></div></div>
+<div id="tlabel">11.1 · 30 条</div>
+  <button id="shot" title="把这一屏存成一张图">存图</button>
+  <button id="pure" title="纯净模式（P）：只留这张图，鼠标移到下边缘叫回控件">纯净</button>
+</div>
+
+<div id="purehint">纯净模式 · 鼠标移到底边叫回控件 · 按 Esc 或 P 退出</div>
+<!-- 手机窄屏：常驻信息收进底部三档抽屉（只在 ≤700px 显示，桌面由 CSS 藏掉） -->
+<div id="msheet">
+  <div class="mtabs">
+    <button data-p="overview" class="on">概况</button>
+    <button data-p="filter">筛选</button>
+    <button data-p="units">单位</button>
+    <button class="mclose" id="mclose" title="收起">⌄</button>
+  </div>
+  <div class="mpanes">
+    <div class="mpane on" data-p="overview"><p class="mhint">两指捏合缩放，单指拖动平移；点一个点看原文。</p></div>
+    <div class="mpane" data-p="filter"></div>
+    <div class="mpane" data-p="units"></div>
+  </div>
+</div>
+
+<div id="credit"><b id="credit-mark">dsh&#8209;fish</b><span>·</span><em id="credit-at">记忆星图</em></div>
+
+<div id="hint" style="opacity: 0;">滚轮缩放 · 拖拽平移 · 点一个点看原文</div>
+
+<script src="view.js"></script>
+<script>
+window.onerror = function (m, s, l, c, e) {
+  var d = document.createElement('pre');
+  d.style.cssText = 'position:fixed;left:20px;bottom:96px;color:#ff7b7b;font:12px monospace;z-index:999;white-space:pre-wrap;max-width:80vw;background:rgba(0,0,0,.85);padding:10px;border:1px solid #622';
+  d.textContent = 'ERR: ' + m + ' @' + l + ':' + c + '\n' + ((e && e.stack) || '');
+  document.body.appendChild(d);
+};
+// 导出交给外部截图；页面自己不再动 canvas（resize 会清空画布）。
+</script>
+<script>
+(function () {
+  const V = window.__VIEW__;
+  const cv = document.getElementById('c');
+  let ctx = cv.getContext('2d');
+  const DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const FONT = '"Cascadia Mono","Consolas",ui-monospace,monospace';
+
+  let W = 0, H = 0, R = 0, CY = 0;
+  // 背景 + 星尘烘在这两张离屏画布上（尺寸或 DPR 变了才重烘），每帧只贴一张。
+  let bgLayer = null, bgSig0 = '';
+  // 鲸鱼也烘一层：放大到深处它一帧要填上千个大色块，重画一次就吃掉半帧。
+  let selfLayer = null, selfCtx = null, selfSig0 = '', selfTick = 0;
+  let ready = false;          // resize 会清空画布，初始化完成后再由它触发重画
+
+  const cam = (() => {
+  const m = /[?&]z=([\d.]+)/.exec(location.href);
+  return m ? { zoom: Math.min(9, Math.max(0.3, +m[1])), x: 0, y: 0 } : { zoom: 1, x: 0, y: 0 };
+})();
+  let hover = null, picked = null;
+  let hoverCl = null;      // 鼠标停在某一簇上
+  let hoverEdge = null;    // 鼠标停在某条线上
+  let mouseAt = [0, 0];    // 最近一次鼠标位置（给悬停提示定位）
+  let introT0 = 0;   // 开场那一下缩放（0.96 → 1，300ms）的起点
+  let cursor = (() => { const m = /[?&]t=([\d.]+)/.exec(location.href); return m ? V.meta.t0 + (V.meta.t1 - V.meta.t0) * Math.min(1, Math.max(0, +m[1])) : V.meta.t1; })();  // 回放游标
+  let playing = false;
+  const BOOT_AT = performance.now();
+  // ?sim=absence：真实数据只有两段，看不出效果。这里灌一批假的走同一条渲染路径，
+  // 只是为了看视觉——真实数据一个字都不改。
+  if (/[?&]sim=absence/.test(location.href)) {
+    const _span = V.meta.t1 - V.meta.t0;
+    const _days = [1, 2, 6, 1, 3, 1, 9, 2, 1, 4];
+    V.meta.absences = _days.map((d, i) => {
+      const from = V.meta.t0 + _span * (0.035 + i * 0.094);
+      return { from, to: from + d * 86400000, days: d };
+    });
+  }
+
+  // ?sim=unsettled：本机 unsettled 为 0，造一对「悬着」的判断看视觉。
+  if (/[?&]sim=unsettled/.test(location.href)) {
+    const bs = V.nodes.filter((n) => n.kind === 'belief');
+    if (bs[36] && bs[39]) {
+      V.edges.push({ a: bs[36].id, b: bs[39].id, kind: 'unsettled' });
+      for (const n of [bs[36], bs[39]]) n.unsettled = true;
+    }
+  }
+
+  // ?sim=conflict：本机没有一条冲突（tension=0），灌两条假的看视觉。
+  if (/[?&]sim=conflict/.test(location.href)) {
+    const bs = V.nodes.filter((n) => n.kind === 'belief');
+    const pairs = [[36, 39], [34, 38]];
+    for (const [i, j] of pairs) {
+      if (bs[i] && bs[j]) V.edges.push({ a: bs[i].id, b: bs[j].id, kind: 'conflict' });
+    }
+  }
+
+  let growT = /static/i.test(location.href) ? 1 : 0;                    // 入场 0..1
+  const startedAt = performance.now();
+  let fullMode = false;             // 是否显示"没认领的原话"
+
+  const KIND_COLOR = { belief: '#6fc8ff', heard: '#7ff0b6', person: '#ffd479',
+                       stance: '#ff9ad5', said: '#55667a', material: '#7c8ea8',
+                       self: '#eee2ff' };
+
+  const KIND_NAME = { belief: '判断', heard: '听说的事', person: '对人的了解', stance: '立场',
+                      said: '没认领的原话', material: '看过的东西', self: '她对自己的说法' };
+
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = W * DPR; cv.height = H * DPR;
+    cv.style.width = W + 'px'; cv.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    R = Math.min(W, H) * 0.44;
+    CY = H * 0.47;
+    // 关键：设尺寸会清空画布。不在这里重画，窗口一动画面就没了，
+    // 鼠标不动就一直是黑的（headless 截图正是这个场景）。
+    if (ready) draw();
+  }
+  window.addEventListener('resize', resize);
+
+  // 归一化坐标 → 屏幕
+  const sx = (x) => W / 2 + (x * cam.zoom + cam.x) * R;
+  const sy = (y) => CY + (y * cam.zoom + cam.y) * R;
+
+  const dt = (t) => {
+    const d = new Date(t);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const dshort = (t) => {
+    const d = new Date(t);
+    return `${d.getMonth() + 1}.${d.getDate()}`;
+  };
+  // 塞进 data-v / title 的字得先转义：话题里真出现过引号（「他说"随便"」这类），
+  // 不转义会把属性截断，点上去搜的是半句话。
+  const escAttr = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  // ── 年轮：一圈代表多久，跟着总跨度自己换；换的只是圈和日期，节点不动
+  const DAY = 86400000;
+  const RING_UNITS = [
+    { key: 'day', ms: DAY, name: '天' },
+    { key: 'week', ms: 7 * DAY, name: '周' },
+    { key: 'month', ms: 30 * DAY, name: '月' },
+    { key: 'season', ms: 91 * DAY, name: '季' },
+    { key: 'year', ms: 365 * DAY, name: '年' },
+  ];
+  let ringMode = 'auto';   // auto | day | week | month | season | year
+
+  function ringUnitFor(span) {
+    if (ringMode !== 'auto') return RING_UNITS.find((u) => u.key === ringMode) || RING_UNITS[1];
+    // 目标：一圈在整段里占 1/4 到 1/12 之间。
+    // 数据越长，单位越大——不然三年会画出 150 圈，密成一块实心环。
+    let pick = RING_UNITS[0];
+    for (const u of RING_UNITS) {
+      if (span / u.ms >= 3) pick = u;
+    }
+    return pick;
+  }
+
+  // ── 时间窗：整段时间画到「成长期走完」为止，没走到的圈也画出来（极淡的虚线）。
+  // 第 3 天打开时不该只剩两圈黑底——外面那 27 圈是「还没走到」，不是「没画」。
+  const GROW = Math.max(1, Number(V.meta && V.meta.growth) || 30);
+  const TRUE0 = V.meta.t0, T1 = V.meta.t1;
+  const TSPAN = Math.max(T1 - TRUE0, GROW * DAY);
+  // 聚焦窗口：节点很少的时候，整段摊平会散成几颗孤点，所以收窄到最近几天。
+  // 收窄的条件是「窗口里至少装得下 8 颗（或全部）」——装不下就放更宽一档。
+  let WIN = null;
+  function pickWin() {
+    const ns = V.nodes.filter((n) => n.kind !== 'self' && n.kind !== 'said');
+    if (ns.length >= 12) return null;
+    // 要装下多少颗才算「这一窗看得见东西」：早先要求 min(8, n)，
+    // 结果第 3–7 天的人（点本来就少、又摊在整个跨度里）永远凑不满 8 颗，
+    // 这个开关等于从没出现过。改成「六成、至少 3 颗、最多 8 颗」。
+    const need = Math.max(3, Math.min(8, Math.ceil(ns.length * 0.6)));
+    for (const d of [1, 3, 7, 14, 30, 90]) {
+      const w = d * DAY;
+      if (ns.filter((n) => n.at >= T1 - w).length < need) continue;
+      if (w >= T1 - TRUE0) return null;      // 一收就收成全部，那等于没收
+      return { t0: T1 - w, t1: T1, days: d };
+    }
+    return null;
+  }
+  WIN = pickWin();
+  // 窗口几乎盖住全部数据时等于没聚焦：那就不装这个开关，别让人点一个「放开」却没变化。
+  if (WIN && WIN.days * DAY >= (T1 - TRUE0) * 0.9) WIN = null;
+  function winSpan() { return WIN ? (WIN.t1 - WIN.t0) : TSPAN; }
+  function rAt(t) {
+    const u = WIN ? (t - WIN.t0) : (t - TRUE0);
+    return 0.07 + 0.89 * Math.sqrt(Math.max(0, Math.min(1, u / Math.max(1, winSpan()))));
+  }
+  const inWin = (t) => !WIN || (t >= WIN.t0 && t <= WIN.t1 + 1);
+  // 节点的极坐标是服务端按「真实跨度」算的；窗口一变就得按新半径重摆一次。
+  // 角度不动：哪一类靠哪一边是稳定的，动的是半径（时间）。
+  function layoutNodes() {
+    for (const n of V.nodes) {
+      if (n.kind === 'self') continue;
+      // 没有角度的就不摆：宁可少一颗，也别让 NaN 一路传到画布上
+      if (!Number.isFinite(n.a)) continue;
+      // 「看过的东西」不按时间摆（服务端已经给了 r > 1 的最外圈），这里别改成时间半径
+      if (n.offTime || n.kind === 'material') {
+        const rd0 = (n.a * Math.PI) / 180;
+        n.x = Math.cos(rd0) * n.r;
+        n.y = Math.sin(rd0) * n.r;
+        continue;
+      }
+      const rad = (n.a * Math.PI) / 180;
+      n.r = rAt(n.at);
+      n.x = Math.cos(rad) * n.r;
+      n.y = Math.sin(rad) * n.r;
+    }
+  }
+  layoutNodes();
+
+  let rings = [];
+  function buildRings() {
+    const w0 = WIN ? WIN.t0 : TRUE0;
+    const w1 = WIN ? WIN.t1 : TRUE0 + TSPAN;
+    const u = ringUnitFor(w1 - w0);
+    const out = [];
+    for (let t = w0 + u.ms; t < w1; t += u.ms) {
+      out.push({ t, future: !WIN && t > T1, unit: u });
+    }
+    // 圈太多就隔几条画一条：宁可少画圈，也不能糊成一整块。
+    if (out.length > 24) {
+      const step = Math.ceil(out.length / 24);
+      for (let i = out.length - 1; i >= 0; i--) if (i % step) out.splice(i, 1);
+    }
+    return out;
+  }
+  rings = buildRings();
+
+  function ringLabel() {
+    const u = ringUnitFor(winSpan());
+    const auto = ringMode === 'auto' ? '（自动）' : '';
+    const tail = WIN ? ` · 只看最近 ${WIN.days} 天` : (GROW > V.meta.day ? ` · 走到第 ${V.meta.day} 天 / ${GROW} 天` : '');
+    return `一圈 = 一${u.name}${auto}${tail}`;
+  }
+
+  document.getElementById('unitbtns').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    ringMode = b.dataset.u;
+    for (const x of b.parentNode.children) x.classList.toggle('on', x === b);
+    rings = buildRings();
+    document.getElementById('unitsub').textContent = ringLabel();
+    requestDraw();
+  });
+  document.getElementById('unitsub').textContent = ringLabel();
+
+  // ── 标签避让
+  const labelBoxes = [];
+let labelLeft = 0;       // 这一帧还允许出几条字（放大后几百颗点时别把屏幕写满）
+let denseView = false;   // 屏幕上是不是挤得慌
+let pureMode = false;    // 纯净模式：所有界面层收起来，只留这张盘
+let pbMode = false;      // 这一帧是不是「回放中」——回放里只许有一套样子
+let settleAt = 0;        // 回放刚结束的那一刻（毫秒）；0 表示没在过渡
+let settleNow = false;   // 过渡期间的「点仍按回放那样画」
+let settleK = 1;         // 过渡进度 0→1，只作用在簇与连线上
+let lensMode = '';       // 体检叠层：'' | 'fade' | 'refuted' | 'conflict'
+let pbSpeed = 1;         // 回放倍速：0.5 / 1 / 2
+  function claimLabel(x, y, w) {
+    for (const b of labelBoxes) {
+      if (x < b.x + b.w + 6 && x + w > b.x - 6 && Math.abs(y - b.y) < 10.5) return false;
+    }
+    labelBoxes.push({ x, y, w });
+    return true;
+  }
+
+  // ── 星尘（固定种子，只作氛围，不动）
+  const dust = (() => {
+    let s = 20261126;
+    const rnd = () => ((s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff), s / 0x7fffffff);
+    const out = [];
+    for (let i = 0; i < 300; i++) out.push({ x: rnd(), y: rnd(), r: 0.35 + rnd() * 1.15, a: 0.04 + rnd() * 0.20 });
+    return out;
+  })();
+
+  // ── 绘制
+
+  // ── 全息层：把中央 300×300 抓成纹理，shader 做真色散（2D 的 lighter 叠不出色散，只能这么做）
+  const holo = (() => {
+    const glc = document.getElementById('glc');
+    if (!glc) return null;
+    const gl = glc.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: false });
+    if (!gl) return null;
+    const S = 300;
+    const off = document.createElement('canvas');
+    off.width = S; off.height = S;
+    const octx = off.getContext('2d');
+
+    const VS = 'attribute vec2 p; varying vec2 vUv; void main(){ vUv = p*0.5+0.5; gl_Position = vec4(p,0.0,1.0); }';
+    const FS = `
+      precision mediump float;
+      uniform sampler2D uTex; uniform vec2 uRes; uniform float uTime;
+      varying vec2 vUv;
+      float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
+      void main(){
+        vec2 uv = vUv;
+        // 抖动：只有一部分行会突然错开，错开幅度大约 5 个像素
+        float line = floor(uv.y * uRes.y);
+        float hj = hash(vec2(line, floor(uTime * 14.0)));
+        uv.x += (hj - 0.5) * 0.011 * step(0.72, hj);
+        // 色散：偏移加大到 6 个像素，红蓝错开才看得出来
+        float d = 0.020;
+        vec3 base = texture2D(uTex, uv).rgb;
+        float r = texture2D(uTex, uv + vec2(-d, 0.0)).r;
+        float b = texture2D(uTex, uv + vec2( d, 0.0)).b;
+        float ga = texture2D(uTex, uv).g;
+        // 只让「蓝多于红」的像素参与——鲸鱼和蓝色节点会被色散，白色的文字和背景不受影响
+        float lum = max(base.r, max(base.g, base.b));
+        float blueMask = smoothstep(0.42, 0.78, lum);
+        vec3 fringe = vec3(max(0.0, r - base.r) * 0.95, 0.0, max(0.0, b - base.b) * 3.10) * blueMask;
+        vec3 col = vec3(base.r, ga, base.b) + fringe;
+        // 扫描线慢慢往上走
+        // 扫描线：对比拉大，看得见一条条横纹在往上走
+        float scan = 0.74 + 0.26 * sin((uv.y * uRes.y + uTime * 130.0) * 2.2);
+        col *= scan;
+        // 圆形遮罩，边缘化开，不然方框会露出来
+        vec2 q = vUv - 0.5;
+        float m = smoothstep(0.44, 0.24, length(q));
+        gl_FragColor = vec4(col * m * 1.25, max(col.r, max(col.g, col.b)) * 0.85 * m);
+      }`;
+
+    function sh(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.warn(gl.getShaderInfoLog(s));
+      return s;
+    }
+    const prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'p');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+
+    const uTex = gl.getUniformLocation(prog, 'uTex');
+    const uRes = gl.getUniformLocation(prog, 'uRes');
+    const uTime = gl.getUniformLocation(prog, 'uTime');
+    gl.uniform1i(uTex, 0);
+    gl.uniform2f(uRes, S, S);
+
+    return { gl, off, octx, tex, uTime, S };
+  })();
+
+  document.title = holo ? 'HOLO-ON' : 'HOLO-OFF';
+
+  // 纹理不是每帧都要重拍：源图晚 16ms，肉眼看不出来，而 drawImage+texImage2D
+  // 是这一层最贵的两步（要把主画布的一块搬进纹理）。隔帧采样足够。
+  let holoFrame = 0;
+  function drawHolo() {
+    if (!holo) return;
+    const { gl, off, octx, tex, S } = holo;
+    holoFrame++;
+    // 深空闲（8 秒没人动）时纹理换得更慢：那时画面只剩呼吸，纹理更不更看不出来，
+    // 而 drawImage+texImage2D 是这一层最贵的一步（尤其 2× 屏要把 600px 一块搬进 300px 纹理）。
+    const every = (typeof lastInputAt === 'number' && performance.now() - lastInputAt > 8000) ? 6 : 2;
+    if (holoFrame % every === 0) {
+      // 从主画布正中间抓一块（设备像素），缩到 300×300
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const sw = S * dpr;
+      octx.clearRect(0, 0, S, S);
+      const cx = cv.width / 2, cy = cv.height / 2;
+      octx.drawImage(cv, cx - sw / 2, cy - sw / 2, sw, sw, 0, 0, S, S);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, off);
+    }
+    gl.uniform1f(holo.uTime, performance.now() / 1000);
+    gl.viewport(0, 0, S, S);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    labelBoxes.length = 0;
+    // 开场那 300ms：整盘从 0.96 放到 1，配合粒子的生长，像一张图慢慢显影。
+    // 只缩盘面（背景先铺满），所以不会露出边框。
+    if (!introT0) introT0 = performance.now();
+    const introK = Math.min(1, Math.max(0, (performance.now() - introT0) / 300));
+    ctx.save();
+    if (introK < 1) {
+      const ie = 1 - Math.pow(1 - introK, 3);
+      const ik = 0.96 + 0.04 * ie;
+      ctx.translate(W / 2, H / 2);
+      ctx.scale(ik, ik);
+      ctx.translate(-W / 2, -H / 2);
+    }
+    // 「回放中」= 正在播，或者时间轴还没走到头。这两个状态下整盘只用一套画法：
+    // 不聚簇、不挂数字、不发光、不画线——不然播放中途会从「亮点」跳到「大圆点」，
+    // 最后跳成「数字圆」，看的人以为图在变。
+    pbMode = playing || cursor < V.meta.t1 - 1200;
+    // 播到结尾那一刻，本来会「啪」一下从均匀亮点跳成聚簇＋连线。
+    // 这里给 900ms 的过渡：这段时间里点仍是均匀亮点（settleNow），
+    // 但簇和线按 settleK 从 0 淡到 1——是「浮上来」，不是「换了一张图」。
+    settleNow = !!settleAt && performance.now() - settleAt < 900;
+    settleK = settleAt ? Math.min(1, (performance.now() - settleAt) / 900) : 1;
+    const vis = visibleNodes();
+    // 只有「点了一个点」才算进入聚焦；点空白处退回全景
+    litSet = null;
+    nearSet = null;
+    if (picked) {
+      litSet = new Set([picked.id]);
+      for (const e of V.edges) {
+        if (e.a === picked.id) litSet.add(e.b);
+        else if (e.b === picked.id) litSet.add(e.a);
+      }
+      // 前后 24 小时的邻居：同一段时间里发生的事，哪怕没有连线也算「一起」。
+      // 只微微提亮（0.55），不跟真正的连线邻居抢亮度。
+      nearSet = new Set();
+      for (const n of V.nodes) {
+        if (n.id !== picked.id && Math.abs(n.at - picked.at) < 86400000) nearSet.add(n.id);
+      }
+    }
+
+    // 背景：中心一点深蓝辉光
+    // 背景和星尘是固定的：烘成一张，每帧只 drawImage 一次。
+    // 原来每帧重建一次径向渐变、再给 1300 颗星各算一个 rgba 字符串、各 fill 一次；
+    // 放大到深处时这一项单独就占三分之一帧时（实测 39ms/帧）。
+    const bgSig = W + 'x' + H + '@' + DPR;
+    if (!bgLayer || bgSig !== bgSig0) {
+      bgSig0 = bgSig;
+      bgLayer = document.createElement('canvas');
+      bgLayer.width = Math.max(1, Math.round(W * DPR));
+      bgLayer.height = Math.max(1, Math.round(H * DPR));
+      const b = bgLayer.getContext('2d');
+      b.setTransform(DPR, 0, 0, DPR, 0, 0);
+      const bg = b.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.62);
+      bg.addColorStop(0, '#0a1220');
+      bg.addColorStop(.45, '#060a12');
+      bg.addColorStop(1, '#04060b');
+      b.fillStyle = bg; b.fillRect(0, 0, W, H);
+      for (const d of dust) {
+        b.beginPath();
+        b.arc(d.x * W, d.y * H, d.r, 0, Math.PI * 2);
+        b.fillStyle = `rgba(170,205,245,${d.a})`;
+        b.fill();
+      }
+    }
+    ctx.drawImage(bgLayer, 0, 0, W, H);
+
+    const g = Math.min(1, growT); 
+    const breath = 0.94 + 0.06 * Math.sin(performance.now() / 1400);
+
+    // 点太多时先聚成簇（见 CLUSTER_AT）：不聚的话 700 颗点在 90° 扇区里连成一条实心带，
+    // 既看不出「这里有东西」，也分不出哪段是哪天。
+    const clusters = clustersNow(vis);
+
+    ctx.save();
+    ctx.globalAlpha = g;
+
+    // 扇区底：极淡
+    for (const s of V.sectors) {
+      ctx.beginPath();
+      ctx.moveTo(sx(0), sy(0));
+      ctx.arc(sx(0), sy(0), R * cam.zoom * 1.02,
+        s.from * Math.PI / 180, s.to * Math.PI / 180);
+      ctx.closePath();
+      ctx.fillStyle = hexA(s.color, 0.018 * breath);
+      ctx.fill();
+      // 分界射线
+      ctx.beginPath();
+      ctx.moveTo(sx(0), sy(0));
+      ctx.lineTo(sx(Math.cos(s.from * Math.PI / 180)), sy(Math.sin(s.from * Math.PI / 180)));
+      ctx.strokeStyle = 'rgba(130,180,230,.3)'; ctx.lineWidth = 1; ctx.stroke();
+    }
+
+    // 放射纹：从中心到每个节点的极淡射线。不表达关系，只给整张图"星盘"的质感，
+    // 也让稀疏的那几段时间看起来不是空的。
+    // 按「颜色 + 粗细」合成一条 path 再一次描边：原来每颗点都 beginPath+stroke 一次，
+    // 708 个节点就是 708 次绘制调用——同样的像素，代价高一个量级。
+    {
+      const groups = new Map();
+      for (const n of vis) {
+        const s = V.sectors.find((x) => x.key === n.kind);
+        if (!s) continue;
+        const key = s.color + (n.solid ? '|s' : '|n');
+        let g = groups.get(key);
+        if (!g) { g = { color: s.color, solid: !!n.solid, pts: [] }; groups.set(key, g); }
+        g.pts.push(n);
+      }
+      for (const g of groups.values()) {
+        ctx.beginPath();
+        for (const n of g.pts) {
+          ctx.moveTo(sx(0), sy(0));
+          ctx.lineTo(sx(n.x), sy(n.y));
+        }
+        ctx.strokeStyle = hexA(g.color, g.solid ? 0.10 : 0.045);
+        ctx.lineWidth = g.solid ? 0.9 : 0.6;
+        ctx.stroke();
+      }
+    }
+
+    // 外圈事件刻度：一条线 = 她经历过的一次事件（含系统记账）。
+    // 挨得最密的那几段，就是她活得最凶的那几天。整圈看下来就是这条鱼的"心电图"。
+    (() => {
+      const ticks = (V.meta && V.meta.ticks) || [];
+      if (!ticks.length) return;
+      // 隔几个抽一个：1634 条全画会把一帧的 path 撑到几百万个点，
+      // 反而看不出疏密。抽到 500 条以内，密度分布还是原样。
+      const stride = Math.max(1, Math.ceil(ticks.length / 500));
+      const picked = ticks.filter((_, i) => i % stride === 0);
+      const t0 = V.meta.t0, t1 = V.meta.t1, span = Math.max(1, t1 - t0);
+      const r0 = 0.985 * cam.zoom * R, r1 = 1.045 * cam.zoom * R;
+      const step = 360 / Math.max(360, picked.length);
+      ctx.beginPath();
+      for (const t of picked) {
+        if (t > cursor) continue;
+        const a = ((Math.min(Math.max(t, t0), t1) - t0) / span) * Math.PI * 2 - Math.PI / 2;
+        const w = (step * Math.PI / 180) * 0.42;
+        ctx.moveTo(sx(0) + Math.cos(a - w) * r0, sy(0) + Math.sin(a - w) * r0);
+        ctx.lineTo(sx(0) + Math.cos(a - w) * r1, sy(0) + Math.sin(a - w) * r1);
+        ctx.moveTo(sx(0) + Math.cos(a + w) * r0, sy(0) + Math.sin(a + w) * r0);
+        ctx.lineTo(sx(0) + Math.cos(a + w) * r1, sy(0) + Math.sin(a + w) * r1);
+      }
+      ctx.strokeStyle = 'rgba(135,185,240,.34)';
+      ctx.lineWidth = Math.max(1, 1.1 * Math.min(cam.zoom, 2));
+      ctx.stroke();
+      // 外环两道细边，把整圈收住
+      for (const rr of [0.985, 1.045]) {
+        ctx.beginPath();
+        ctx.arc(sx(0), sy(0), rr * cam.zoom * R, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(135,185,240,.26)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    })();
+
+    // 「看过的东西」在最外圈：它们不按时间走，所以摆到时间刻度带之外，
+    // 再画一道极淡的虚线圈把这一层和年轮分开。不写这一句，会被读成「很久以前看的」。
+    {
+      const mats = vis.filter((n) => n.offTime);
+      if (mats.length) {
+        // 只留一道极淡的虚线圆，把「身边的东西」和「某一天的事」分开。
+        // 原来还写过一句「看过的东西 · 不在时间上」，常驻在右上角、播放时更显眼，
+        // 破坏了盘的对称——2026-11-27 用户要求删掉；图例里已经有一条灰色「看过的东西」。
+        ctx.beginPath();
+        ctx.arc(sx(0), sy(0), 1.072 * cam.zoom * R, 0, Math.PI * 2);
+        ctx.setLineDash([3, 6]);
+        ctx.strokeStyle = 'rgba(130,175,220,.14)';
+        ctx.lineWidth = 1; ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // 年轮：走过的画实线，还没走到的只露三圈极淡虚线——外面那几圈是「等着的刻度」。
+    // 未来的圈不一次画满：那样一打开就像已经走了半年，回放时也看不出「长出来」。
+    const futureU = ringUnitFor(winSpan());
+    const futureMax = cursor + futureU.ms * 3;
+    for (const ring of rings) {
+      const future = ring.future;
+      if (!future && ring.t > cursor) continue;
+      if (future && ring.t > futureMax) continue;
+      const rr = rAt(ring.t) * cam.zoom * R;
+      ctx.beginPath(); ctx.arc(sx(0), sy(0), rr, 0, Math.PI * 2);
+      if (future) {
+        ctx.setLineDash([1.5, 7]);
+        ctx.strokeStyle = 'rgba(140,190,240,.14)';
+      } else {
+        ctx.strokeStyle = 'rgba(140,190,240,.30)';
+      }
+      ctx.lineWidth = 1; ctx.stroke();
+      ctx.setLineDash([]);
+      if (cam.zoom > 0.55) {
+        // 放在正上方（纵轴方向）：圆环的「纵坐标」就是时间，读起来最顺。
+        // 顺便把「第 N 天」写出来：半径是时间，这个数字最直白。
+        const ang = -Math.PI / 2;
+        const lr = rAt(ring.t);
+        const lx = sx(Math.cos(ang) * lr), ly = sy(Math.sin(ang) * lr);
+        const day = Math.round((ring.t - TRUE0) / 86400000) + 1;
+        const txt = dshort(ring.t) + '　第 ' + day + ' 天';
+        ctx.font = '9.5px ' + FONT;
+        ctx.textAlign = 'center';
+        const tw = ctx.measureText(txt).width;
+        ctx.fillStyle = future ? 'rgba(5,9,16,.55)' : 'rgba(5,9,16,.72)';
+        ctx.fillRect(lx - tw / 2 - 5, ly - 14, tw + 10, 14);
+        ctx.fillStyle = future ? 'rgba(150,185,225,.42)' : 'rgba(168,205,240,.86)';
+        ctx.fillText(txt, lx, ly - 4);
+      }
+    }
+
+    // ── 他不在的那几段
+    // absence 给的是 {ts, days}：ts 是「发现他不在」那一刻，days 是空了几天。
+    // 时间是半径，所以这几天在图上是一整圈变冷的环带——不是某个扇区的事，
+    // 那几天整盘都少了一层。越久越冷，但永远不会盖过记忆本身。
+    {
+      const rOf = rAt;
+      const cx0 = sx(0), cy0 = sy(0), RR = cam.zoom * R;
+      for (const ab of V.meta.absences || []) {
+        if (ab.from > cursor) continue;
+        if (!inWin(ab.from) && !inWin(ab.to)) continue;
+        const to = Math.min(ab.to, cursor);
+        const r0 = rOf(ab.from), r1 = rOf(to);
+        if ((r1 - r0) * RR < 3) continue;          // 太薄就看不见了，跳过省一次 fill
+        const k = Math.min(1.05, 0.45 + ab.days * 0.10);
+        const g = ctx.createRadialGradient(cx0, cy0, r0 * RR, cx0, cy0, r1 * RR);
+        g.addColorStop(0, 'rgba(198,226,255,0)');
+        g.addColorStop(0.26, `rgba(200,228,255,${0.042 * k})`);
+        g.addColorStop(0.74, `rgba(206,232,255,${0.055 * k})`);
+        g.addColorStop(1, 'rgba(198,226,255,0)');
+        ctx.beginPath();
+        ctx.arc(cx0, cy0, r1 * RR, 0, Math.PI * 2);
+        ctx.arc(cx0, cy0, r0 * RR, 0, Math.PI * 2, true);
+        ctx.fillStyle = g;
+        ctx.fill();
+        // 起止各一条细弧——不画边界的话，一片渐变说不清是哪几天
+        ctx.strokeStyle = `rgba(210,234,255,${0.20 * k})`;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath(); ctx.arc(cx0, cy0, r0 * RR, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx0, cy0, r1 * RR, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+
+    // 生长脊：每一类记忆从中心盘出来的那条枝。这是全图的主结构——
+    // 不是装饰，是她这一类记忆按时间走出来的路径，密集处会挤成一段。
+    // 发光用「加色混合 + 四层不同宽度」画出来，不用 shadowBlur——
+    // shadowBlur 是给每个绘制单元套一层雾，又慢又假；加色混合叠出来的才是光的味道。
+    for (const s of V.sectors) {
+      const allPts = (V.spines && V.spines[s.key]) || [];
+      // 按 cursor 截断：脊是一路长出来的，不是一开始就长全
+      const pts = [];
+      for (const p of allPts) { if (p[2] != null && p[2] > cursor) break; pts.push(p); }
+      if (pts.length < 2) continue;
+      // 整条脊都不在视口里就不画。之前不裁剪：放大到一段没有节点的空区时，
+      // 屏幕上只剩一根横穿过去的长线，看着像「数据丢了」，其实就是这根脊。
+      {
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (const p of pts) {
+          const px2 = sx(p[0]), py2 = sy(p[1]);
+          if (px2 < x0) x0 = px2; if (px2 > x1) x1 = px2;
+          if (py2 < y0) y0 = py2; if (py2 > y1) y1 = py2;
+        }
+        if (x1 < -60 || x0 > W + 60 || y1 < -60 || y0 > H + 60) continue;
+      }
+      const trace = () => {
+        ctx.beginPath();
+        ctx.moveTo(sx(0), sy(0));
+        for (let i = 1; i < pts.length; i++) {
+          const p0 = pts[i - 1], p1 = pts[i];
+          const mx = (p0[0] + p1[0]) / 2, my = (p0[1] + p1[1]) / 2;
+          ctx.quadraticCurveTo(sx(p0[0]), sy(p0[1]), sx(mx), sy(my));
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(sx(last[0]), sy(last[1]));
+      };
+      ctx.save();
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      const z = Math.min(1.7, cam.zoom);
+      // 放到很大时，一条脊会横穿整个画面——那时该看的是点，不是这根长线，压淡它。
+      const spineDim = cam.zoom > 2.5 ? Math.max(0.28, 2.5 / cam.zoom) : 1;
+      // 加色混合叠三层：宽而淡的光晕 + 一层体 + 一条细芯。
+      // shadowBlur 只是把线抹糊，叠不出亮；lighter 才会让线重叠的地方真的发白。
+      ctx.globalCompositeOperation = 'lighter';
+      // 亮度也收一档：以前四层最亮那层是 0.92 的芯，放大之后整条脊像一根灯管。
+      trace(); ctx.strokeStyle = hexA(s.color, .026 * spineDim); ctx.lineWidth = 14 * z; ctx.stroke();
+      trace(); ctx.strokeStyle = hexA(s.color, .055 * spineDim); ctx.lineWidth = 6 * z; ctx.stroke();
+      trace(); ctx.strokeStyle = hexA(s.color, .26 * spineDim); ctx.lineWidth = 2 * z; ctx.stroke();
+      ctx.globalCompositeOperation = 'source-over';
+      trace(); ctx.strokeStyle = hexA(s.color, .55 * spineDim); ctx.lineWidth = 1.1 * z; ctx.stroke();
+      ctx.restore();
+    }
+
+    // 把节点钉到脊上的短须：每个节点往外挑一小段，像芽。
+    // 同一扇区、同色同宽的那一批并进一条 path 一次 stroke——原来一帧要 700 次 stroke。
+    {
+      const wh = new Map();
+      for (const n of vis) {
+        const s = V.sectors.find((x) => x.key === n.kind);
+        if (!s) continue;
+        const rr = n.r * cam.zoom * R;
+        if (rr < 3) continue;
+        const a0 = n.a * Math.PI / 180;
+        const a1 = a0 + (n.kind === 'belief' ? 0.02 : 0.03) * (n.solid ? 2.2 : 1);
+        const key = s.color + (n.solid ? '|s' : '|n');
+        let p = wh.get(key);
+        if (!p) { p = new Path2D(); wh.set(key, p); }
+        p.moveTo(sx(Math.cos(a0) * n.r), sy(Math.sin(a0) * n.r));
+        p.lineTo(sx(Math.cos(a1) * n.r), sy(Math.sin(a1) * n.r));
+      }
+      for (const [key, p] of wh) {
+        const bar = key.lastIndexOf('|');
+        const col = key.slice(0, bar), solid = key.slice(bar + 1) === 's';
+        ctx.strokeStyle = hexA(col, solid ? 0.5 : 0.2);
+        ctx.lineWidth = solid ? 1.1 : 0.7;
+        ctx.stroke(p);
+      }
+    }
+
+    // 扇区名（外缘）。空扇区的名字不在这儿写——写到下面那道弧上，一句话只说一次。
+    ctx.font = '10.5px ' + FONT;
+    for (const s of V.sectors) {
+      if (!vis.some((n) => n.kind === s.key)) continue;
+      const mid = (s.from + s.to) / 2;
+      ctx.save();
+      ctx.translate(sx(Math.cos(mid * Math.PI / 180) * 1.10), sy(Math.sin(mid * Math.PI / 180) * 1.10));
+      ctx.fillStyle = hexA(s.color, 0.55);
+      ctx.textAlign = 'center';
+      ctx.fillText(s.label, 0, 0);
+      ctx.restore();
+    }
+
+    // 阶段带：她这一路分四段——信任 / 自主 / 主动 / 整合。
+    // 边界按成长期算（27% / 54% / 87% / 100%，跟 derive.js 的 stageBounds 同一把尺）。
+    // 只画四道很淡的环带（阶段就是一圈时间）；名字与天数不往盘里写——
+    // 盘上每一处都已经被点占着，四行字只会跟点、跟刻度、跟环标签互相挤。
+    // 四段叫什么在左下那条小带上写着，点它还能跳到那一段。
+    if (!WIN) {
+      const SB = [0.27, 0.54, 0.87, 1];
+      let prev = 0;
+      for (let i = 0; i < 4; i++) {
+        const r0 = rAt(TRUE0 + prev * GROW * DAY) * cam.zoom * R;
+        const r1 = rAt(TRUE0 + SB[i] * GROW * DAY) * cam.zoom * R;
+        prev = SB[i];
+        if (r1 <= 2) continue;
+        ctx.beginPath();
+        ctx.arc(sx(0), sy(0), Math.max(0.5, r1), 0, Math.PI * 2);
+        ctx.arc(sx(0), sy(0), Math.max(0.5, r0), 0, Math.PI * 2, true);
+        ctx.fillStyle = `rgba(130,180,235,${i % 2 ? 0.016 : 0.026})`;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(sx(0), sy(0), Math.max(0.5, r1), 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(150,195,240,.10)'; ctx.lineWidth = 0.8; ctx.stroke();
+      }
+    }
+
+    // 不是四块地方一起喊「还没长出来」。这不是没加载，是她还没走到那一步。
+    for (const s of V.sectors) {
+      if (vis.some((n) => n.kind === s.key)) continue;
+      const mid = ((s.from + s.to) / 2) * Math.PI / 180;
+      const rr = 0.70 * cam.zoom * R;
+      ctx.save();
+      ctx.setLineDash([2, 8]);
+      ctx.beginPath();
+      ctx.arc(sx(0), sy(0), rr, s.from * Math.PI / 180, s.to * Math.PI / 180);
+      ctx.strokeStyle = hexA(s.color, .28); ctx.lineWidth = 1; ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '10px ' + FONT;
+      ctx.fillStyle = hexA(s.color, .52);
+      ctx.textAlign = 'center';
+      ctx.fillText(s.label + ' · 还没长出来', sx(Math.cos(mid) * 0.86), sy(Math.sin(mid) * 0.86));
+      ctx.restore();
+    }
+
+
+
+    if (cam.zoom > 0.42) {
+      ctx.font = '9.5px ' + FONT;
+      ctx.textAlign = 'center';
+      if (!pureMode && !WIN) {
+        ctx.fillStyle = 'rgba(150,185,220,.55)';
+        ctx.fillText('第 1 天', sx(0), sy(0) + 15);
+      }
+      // 「今天」不画在圆盘外缘——那是「以后」。它落在今天真正的半径上，
+      // 外面那些还没走到的圈才是以后。刚开始那几天这个圈贴得很近，糊在鲸鱼身上，
+      // 所以太小就不画了（画面自己在说「还早呢」，不需要一行字重复）。
+      const rToday = rAt(T1) * cam.zoom * R;
+      if (!pureMode && rToday > 64) {
+        ctx.beginPath();
+        ctx.arc(sx(0), sy(0), rToday, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(190,225,255,.20)';
+        ctx.lineWidth = 1; ctx.stroke();
+        ctx.textAlign = 'left';
+        ctx.fillStyle = 'rgba(168,205,240,.72)';
+        ctx.fillText('今天', sx(0) + 6, sy(0) - rToday + 2);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    // 盘心一句人话：盘上东西少的时候，别让那几颗点自己解释自己。
+    // 摆在下缘——那儿本来就是空的，不跟鲸鱼、年表、点数抢位置。
+    {
+      const ns = vis.filter((n) => n.kind !== 'self' && n.kind !== 'said');
+      if (!pureMode && ns.length < 12) {
+        const today = ns.filter((n) => n.at >= T1 - DAY).length;
+        const y0 = H - 150;
+        ctx.textAlign = 'center';
+        ctx.font = '12px ' + FONT;
+        ctx.fillStyle = 'rgba(198,224,250,.80)';
+        ctx.fillText(`第 ${V.meta.day} 天 / ${Math.max(GROW, V.meta.day)} 天`, sx(0), y0);
+        ctx.font = '10.5px ' + FONT;
+        ctx.fillStyle = 'rgba(152,186,218,.62)';
+        const line = ns.length === 0
+          ? '这里还空着——她还没开始记'
+          : (today > 0 ? `今天新长出 ${today} 件，图上 ${ns.length} 件` : `今天还没有新的，图上 ${ns.length} 件`);
+        ctx.fillText(line, sx(0), y0 + 17);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    // 中心：她自己。不是一颗点，是几百颗粒子在往一处收——
+    // 打开的时候从散着的地方慢慢聚成她的形状，成形之后还在轻轻呼吸。
+    drawSelf(growT);
+
+    // 边
+    const visId = new Set(vis.map((n) => n.id));
+    const decayMap = new Map();
+    for (const n of V.nodes) decayMap.set(n.id, decayOf(n));
+    const focus = (hover && (hover.kind === 'belief' || hover.kind === 'heard' || hover.kind === 'person')) ? hover : null;
+
+    // 体检叠层：点一颗钮，只留那一类亮着，其余压暗。
+    // 三样都在数据里算得出来（decayOf / verdict / conflict 边），只是以前只在体检页有数字。
+    let lensSet = null;
+    if (lensMode) {
+      lensSet = new Set();
+      if (lensMode === 'conflict') {
+        for (const e of V.edges) {
+          if (e.kind === 'conflict' || e.kind === 'unsettled') { lensSet.add(e.a); lensSet.add(e.b); }
+        }
+      } else {
+        for (const n of vis) {
+          if (lensMode === 'fade' && decayOf(n) >= 0.5) lensSet.add(n.id);
+          else if (lensMode === 'refuted' && n.verdict === 'refuted') lensSet.add(n.id);
+        }
+      }
+    }
+
+    // 节点
+    if (!clusters) {
+      // 这一帧允许出几条字 + 屏幕上是不是挤得慌（挤的时候只给选中/固化的点出字）
+      labelLeft = 24;
+      denseView = vis.filter(onScreen).length > 140;
+      for (const n of vis) {
+        if (n.kind === 'self') continue;
+        if (!onScreen(n)) continue;          // 屏幕外的点不画
+        drawNode(n, breath, focus, lensSet);
+      }
+    }
+
+    // 簇：一小团光 + 数字（几颗），点一下放大到这里
+    if (clusters) {
+      for (const c of clusters) {
+        const [x, y] = [sx(c.x), sy(c.y)];
+        if (!Number.isFinite(x) || x < -40 || x > W + 40 || y < -40 || y > H + 40) continue;
+        const col = KIND_COLOR[c.kind] || '#6fc8ff';
+        const hot = c === hoverCl;
+        ctx.beginPath(); ctx.arc(x, y, c.r, 0, Math.PI * 2);
+        ctx.fillStyle = hexA(col, (hot ? 0.22 : 0.11) * settleK); ctx.fill();
+        ctx.strokeStyle = hexA(col, (hot ? 0.85 : 0.42) * settleK); ctx.lineWidth = hot ? 1.6 : 1; ctx.stroke();
+        if (hot) {
+          // 悬停：外面套一圈更细的虚环，一眼知道「这一团可以点进去」
+          ctx.beginPath(); ctx.arc(x, y, c.r + 5, 0, Math.PI * 2);
+          ctx.setLineDash([2, 3]);
+          ctx.strokeStyle = hexA(col, 0.5); ctx.lineWidth = 1; ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        // 数字只当「这一团有多少」的密度提示，不抢戏：10 颗以下不写。
+        if (c.n >= 10) {
+          ctx.textAlign = 'center';
+          ctx.font = '8.5px ' + FONT;
+          ctx.fillStyle = hexA(col, 0.66 * settleK);
+          ctx.fillText(String(c.n), x, y + 3);
+          ctx.textAlign = 'left';
+        }
+      }
+      // 悬停到某一簇：两行——哪天到哪天、几件；再下面是这一团里最值得先说的一句。
+      // 只写这一簇，两行都截到 ~20 字，宁可少说也不糊一屏。
+      if (hoverCl) {
+        const c = hoverCl;
+        const d0 = new Date(c.atMin || TRUE0), d1 = new Date(c.atMax || TRUE0);
+        const dm = (d) => `${d.getMonth() + 1}.${d.getDate()}`;
+        const when = dm(d0) === dm(d1) ? dm(d0) : `${dm(d0)}–${dm(d1)}`;
+        const head = `${when} · ${c.n} 件 · 点开看`;
+        const clip = (s, max) => (s.length > max ? s.slice(0, max) + '…' : s);
+        const body = c.best ? '「' + clip(c.best.replace(/\s+/g, ' '), 20) + '」' : '';
+        const [cx, cy] = [sx(c.x), sy(c.y)];
+        ctx.font = '10.5px ' + FONT;
+        const w1 = ctx.measureText(head).width;
+        ctx.font = '9.5px ' + FONT;
+        const w2 = body ? ctx.measureText(body).width : 0;
+        const bw = Math.max(w1, w2) + 14;
+        const bh = body ? 34 : 17;
+        const ly = Math.max(16, cy - c.r - 8);          // 第一行的基线
+        const top = ly - 12;
+        ctx.fillStyle = 'rgba(8,13,22,.88)';
+        ctx.fillRect(cx - bw / 2, top, bw, bh);
+        ctx.textAlign = 'center';
+        ctx.font = '10.5px ' + FONT;
+        ctx.fillStyle = 'rgba(196,222,248,.92)';
+        ctx.fillText(head, cx, ly);
+        if (body) {
+          ctx.font = '9.5px ' + FONT;
+          ctx.fillStyle = 'rgba(168,196,224,.74)';
+          ctx.fillText(body, cx, ly + 15);
+        }
+        ctx.textAlign = 'left';
+      }
+    }
+
+    // 不写这一句的话，那圈细虚线只会被当成装饰。
+    if (picked && !clusters) {
+      const tip = '亮着的是它 · 有亮边和线的是直接连着的 · 细圈是前后一天里的';
+      ctx.textAlign = 'center';
+      ctx.font = '10.5px ' + FONT;
+      const tw = ctx.measureText(tip).width;
+      ctx.fillStyle = 'rgba(4,8,15,.72)';
+      ctx.fillRect(sx(0) - tw / 2 - 10, H - 128 - 12, tw + 20, 18);
+      ctx.fillStyle = 'rgba(160,195,230,.78)';
+      ctx.fillText(tip, sx(0), H - 128);
+      ctx.textAlign = 'left';
+    }
+
+    // 边：画在节点之后，否则全被节点的光晕吃掉了
+    // 线一多就不画「同一天」和「同一个话题」这两种：它们只是时间/话题上的邻居，
+    // 一千多条糊在一起，谁也看不出关系。硬的（改口/打架/立场/关于某人）照画。
+    const edgeSkip = V.edges.length > 480 ? new Set(['day', 'topic']) : null;
+    // 放大之后，两端都在屏幕外的边不该再画：它们只是横穿画面的一根根长弧，
+    // 看着像「这些点都彼此连着」，其实两头都在视野外面。
+    const onScrIds = cam.zoom > 2 ? new Set(vis.filter(onScreen).map((n) => n.id)) : null;
+    // 线也有预算：一千六百条一起画就是一团麻，看不出谁连谁。
+    // 选中的、连到选中点的永远画；其余按「冲突 > 改口 > 关于某人 > 其它」排前面。
+    // 放大越深，每条线占的屏幕像素越多、越容易糊成一片，所以预算跟着收
+    // （2026-11-28，用户 m07381：深放大先收到 200，再深收到 120）。
+    const edgeCap = (clusters || pbMode) ? 0
+      : (V.edges.length > 480 ? (cam.zoom > 4.5 ? 120 : cam.zoom > 2 ? 200 : 460) : Infinity);
+    const selId0 = picked ? picked.id : null;
+    const isLitEdge = (e) => (selId0 && (e.a === selId0 || e.b === selId0))
+      || (focus && (e.a === focus.id || e.b === focus.id));
+    const edgeRank = (e) => (e.kind === 'conflict' ? 0 : e.kind === 'revise' ? 1
+      : e.kind === 'about' || e.kind === 'stance' ? 2 : e.kind === 'unsettled' ? 3 : 4);
+    const edgeList = edgeCap === Infinity ? V.edges
+      : [...V.edges].sort((p, q) => (isLitEdge(q) ? 1 : 0) - (isLitEdge(p) ? 1 : 0) || edgeRank(p) - edgeRank(q));
+    let drawnEdges = 0;
+    // 合批（2026-11-28，用户 m07381）：一条边一次 stroke，密的时候一帧几百次绘制调用，
+    // 核显上每次调用都要单独提交一次。同色、同宽、同虚线样式、同一档透明度的边并进
+    // 一条 Path2D，整桶一次 stroke —— 视觉不变，调用数掉一个数量级。
+    // 透明度量化成 1/12 档：肉眼分辨不出，但桶数从几百降到十几个。
+    const edgeBatches = new Map();
+    const addEdge = (col, w, dash, comp, alpha, x0, y0, qx, qy, x1, y1) => {
+      const aq = Math.max(1, Math.min(12, Math.round(alpha * 12)));
+      const key = col + '|' + w + '|' + dash + '|' + comp + '|' + aq;
+      let b = edgeBatches.get(key);
+      if (!b) {
+        b = { col, w, dash, comp, a: aq / 12, path: new Path2D() };
+        edgeBatches.set(key, b);
+      }
+      b.path.moveTo(x0, y0);
+      b.path.quadraticCurveTo(qx, qy, x1, y1);
+    };
+    for (const e of edgeList) {
+      if (edgeSkip && edgeSkip.has(e.kind)) continue;
+      if (onScrIds && !onScrIds.has(e.a) && !onScrIds.has(e.b)) continue;
+      if (!visId.has(e.a) || !visId.has(e.b)) continue;
+      // 聚簇时一条线都不画：1390 条弧（其中 214 条还带光晕）一起画就是一坨毛线，
+      // 而线的两端此刻本来就是一团簇，连上也看不出是谁连着谁。放大之后自然回来。
+      if (clusters) continue;
+      // 体检叠层亮着时，只画「两端都是这一类」的线——否则叠层里的点被一堆
+      // 不相干的黄线穿过，看得见的还是那团麻。
+      if (lensSet && !(lensSet.has(e.a) && lensSet.has(e.b))) continue;
+      const A = nodeById(e.a), B = nodeById(e.b);
+      if (!A || !B) continue;
+      const selId = picked ? picked.id : null;
+      const lit = (selId && (e.a === selId || e.b === selId))
+               || (focus && (e.a === focus.id || e.b === focus.id));
+      if (!lit) {
+        if (drawnEdges >= edgeCap) continue;   // 预算用完：只留硬关系，剩下的收起来
+        drawnEdges++;
+      }
+      // 连到一条正在变淡的记忆上，这条线也跟着淡——不然旧点黑了、线还亮着，看着像断了
+    const fadeE = 1 - 0.55 * Math.max(decayMap.get(e.a) || 0, decayMap.get(e.b) || 0);
+    // 放大之后线也会挤成一团：按比例压淡一点，点才浮得出来。
+    const edgeZoomDim = cam.zoom > 1.6 ? Math.max(0.34, 1.6 / cam.zoom) : 1;
+    const edgeK = (litSet ? (lit ? 1 : 0.14) : 1) * fadeE * edgeZoomDim * settleK;
+      const col = e.kind === 'revise' ? '#9fe4ff'
+                : e.kind === 'about'  ? '#ffd479'
+                : e.kind === 'stance' ? '#ff9ad5'
+                : e.kind === 'quote'  ? '#7fd3ff'
+                : e.kind === 'conflict' ? '#ff9a5c'
+                : e.kind === 'hearsay' ? '#8fb7d6'
+                : e.kind === 'day'    ? '#5f7f9f' : '#6b8fa8';
+      // 三种关系分开看：改口链是硬的（最亮），引用同一个东西是次硬，
+      // 「同一天想到的」只是时间上的邻居，画成虚线，别让人当成语义关系。
+      const base = e.kind === 'day' ? 0.22
+                 : e.kind === 'revise' ? 0.85
+                 : e.kind === 'conflict' ? 0.92
+                 : e.kind === 'hearsay' ? 0.32
+                 : e.kind === 'quote' ? 0.70 : 0.45;
+      // 弧线朝圆心方向弯：同一天的几条会并成一弯，不会横穿整个盘面
+      const mx = (A.x + B.x) / 2, my = (A.y + B.y) / 2;
+      // 向外拱：节点是沿生长脊排的，边如果也贴着脊走就被脊盖住了，
+      // 往圆外弯出去才看得见这两点之间确实有一条线。
+      const bow = e.kind === 'day' ? 0.12 : 0.26;
+      const cxp = mx * (1 + bow), cyp = my * (1 + bow);
+      const x0 = sx(A.x), y0 = sy(A.y), x1 = sx(B.x), y1 = sy(B.y);
+      const qx = sx(cxp), qy = sy(cyp);
+      const baseW = lit ? 2.0 : (e.kind === 'day' ? 0.9 : 1.35);
+      if (lit) {
+        // 选中/指到的那几条单独画：它们要带光晕、要盖在别的东西上面，放进桶里就丢了层次。
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo(qx, qy, x1, y1);
+        if (e.kind === 'day') ctx.setLineDash([2, 5]);
+        else if (e.kind === 'conflict') ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = hexA(col, 0.95);
+        ctx.lineWidth = baseW;
+        ctx.shadowColor = hexA(col, 0.9); ctx.shadowBlur = 8;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.setLineDash([]);
+        continue;
+      }
+      const a = base * breath * edgeK;
+      if (e.kind === 'conflict') {
+        // 细实线当辉（2026-11-27，用户 m05667）：不用 shadowBlur——它是给每个绘制单元
+        // 套一层雾，又慢又糊；改成加色混合叠三层不同宽度的**实线**：宽的一层很淡当雾，
+        // 窄的一层近白当芯。叠出来是「亮」，不是「糊」，也比模糊便宜。
+        addEdge('#ff6f30', 5.2, 'conflict', 'lighter', a * 0.15, x0, y0, qx, qy, x1, y1);
+        addEdge('#ff9a5c', 2.6, 'conflict', 'lighter', a * 0.44, x0, y0, qx, qy, x1, y1);
+        addEdge('#ffe6d6', 1.3, 'conflict', 'lighter', a * 0.98, x0, y0, qx, qy, x1, y1);
+      } else {
+        addEdge(col, baseW, e.kind === 'day' ? 'day' : '', '', a, x0, y0, qx, qy, x1, y1);
+      }
+    }
+    // 桶画出来：一桶一次 stroke。颜色不带 alpha（alpha 走 globalAlpha），
+    // 这样整桶才能共享同一套笔触状态。
+    for (const b of edgeBatches.values()) {
+      ctx.globalAlpha = b.a;
+      if (b.comp) ctx.globalCompositeOperation = b.comp;
+      ctx.strokeStyle = b.col;
+      ctx.lineWidth = b.w;
+      if (b.dash === 'day') {
+        ctx.setLineDash([2, 5]);
+      } else if (b.dash === 'conflict') {
+        // 圆头 + 收窄：宽笔画压在 6px 的短虚线上会变成一块块方砖，
+        // 圆头才是「一小段一小段的光」。
+        ctx.setLineDash([6, 4]);
+        ctx.lineCap = 'round';
+      }
+      ctx.stroke(b.path);
+      ctx.setLineDash([]);
+      ctx.lineCap = 'butt';
+      ctx.globalAlpha = 1;
+      if (b.comp) ctx.globalCompositeOperation = 'source-over';
+    }
+
+    // 悬停到某条线：把它再描一遍（更亮），并在鼠标旁写这一根是什么关系。
+    // 只在没有聚簇、没有叠层时出现——那两种状态下线的含义本来就淡了。
+    if (hoverEdge && !clusters && !lensMode && !pureMode) {
+      const e = hoverEdge, A = nodeById(e.a), B = nodeById(e.b);
+      if (A && B) {
+        const col = e.kind === 'revise' ? '#9fe4ff'
+          : e.kind === 'about' ? '#ffd479'
+          : e.kind === 'stance' ? '#ff9ad5'
+          : e.kind === 'quote' ? '#7fd3ff'
+          : e.kind === 'conflict' ? '#ff9a5c'
+          : e.kind === 'day' ? '#7f9fbf' : '#7fa8c4';
+        const bow = e.kind === 'day' ? 0.12 : 0.26;
+        ctx.beginPath();
+        ctx.moveTo(sx(A.x), sy(A.y));
+        ctx.quadraticCurveTo(
+          sx(((A.x + B.x) / 2) * (1 + bow)), sy(((A.y + B.y) / 2) * (1 + bow)),
+          sx(B.x), sy(B.y));
+        if (e.kind === 'day') ctx.setLineDash([2, 5]);
+        else if (e.kind === 'conflict') ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = hexA(col, 0.98);
+        ctx.lineWidth = 2.2;
+        ctx.shadowColor = hexA(col, 0.9); ctx.shadowBlur = 7;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.setLineDash([]);
+
+        const na = (KIND_NAME[A.kind] || '').replace('她对自己的说法', '她');
+        const nb = (KIND_NAME[B.kind] || '').replace('她对自己的说法', '她');
+        const word = EDGE_WORD[e.kind] || e.kind;
+        const label = `${word} · ${na} ↔ ${nb}`;
+        ctx.font = '10.5px ' + FONT;
+        const tw = ctx.measureText(label).width;
+        let lx = Math.min(W - tw - 30, Math.max(16, mouseAt[0] + 14));
+        let ly = Math.max(18, mouseAt[1] - 12);
+        ctx.fillStyle = 'rgba(8,13,22,.88)';
+        ctx.fillRect(lx - 7, ly - 12, tw + 14, 17);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = hexA(col, 0.95);
+        ctx.fillText(label, lx, ly);
+      }
+    }
+
+    // ── 传记刻度：字长在点旁边。挤不下就一圈圈往外找空位，
+    // 实在找不到才退回右侧竖排——总之不能盖住别的字。
+    (function () {
+      // 纯净模式：盘上什么字都不留。
+      if (pureMode) return;
+      // 只留「已经发生过、而且落在现在这个时间窗里」的刻度：窗户收窄了，
+      // 早先那几件就不该再画在窗外头。
+      const MOM = ((V.meta && V.meta.moments) || []).filter((m) => m.at <= cursor && inWin(m.at));
+      if (!MOM.length) return;
+
+      // 盘上挤的时候这几块字不该追着点跑（七百颗点，谁也读不动引线），
+      // 但也不能整段收掉——它们是这一页唯一的「时间」竖轴，收掉就只剩一堆点。
+      // 所以换成左边一列：有名字、有日期，不拉线、不进盘面。
+      // 回放中例外：那时候要的就是「它长在哪颗点上」，跟着播放依次冒出来。
+      // 左栏的上下界都从真实 DOM 量：上面是 HUD 底边，下面是左下那排阶段钮的顶边。
+      // 以前按「视口高度的百分比」估，窗口一矮（笔记本上常见 610px），
+      // 七条刻度就压到「信任 自主 主动 整合」和体检钮上——看着像两层字叠在一起。
+      // 两处（密集时整列、贴锚点找不到位时的兜底）共用这一份量法，
+      // 各算各的才会出现「一处改了、另一处还压着」。
+      const hudEl = document.getElementById('stats');
+      const hudBox = hudEl && hudEl.parentElement ? hudEl.parentElement.getBoundingClientRect() : null;
+      // 现在这一列是「体检三钮 → 七条刻度 → 单位钮」自上而下排的：
+      // 刻度上界接在 #lens 底边，下界让到 #unitbtns 顶边。
+      const lensEl = document.getElementById('lens');
+      const lensRect = lensEl ? lensEl.getBoundingClientRect() : null;
+      const unitEl = document.getElementById('unitbtns');
+      const unitRect = unitEl ? unitEl.getBoundingClientRect() : null;
+      const RAIL_TOP = (lensRect && lensRect.height ? lensRect.bottom : (hudBox ? hudBox.bottom : Math.min(250, H * 0.34))) + 16;
+      // 下界要给「最后一条的副标」留位置：副标在基线下方约 12px，
+      // 只留 10px 的话它会压到「自动 / 周 / 月」那一排上（610 高时尤其明显）。
+      const RAIL_BOTTOM = (unitRect && unitRect.height ? unitRect.top : H - 176) - 26;
+      // 一条至少 20px（名字 + 上面那根刻度），最多 44px；不够就只出名字。
+      const space = Math.max(0, RAIL_BOTTOM - RAIL_TOP);
+      const railGap = Math.max(17, Math.min(44, space / Math.max(1, MOM.length - 1)));
+      const railShowSub = railGap >= 30;
+      // 只要没压到 17px 那个下限，就说明 n 条都排得下——别再拿浮点除法去 floor，
+      // 5.9997 会把最后一条白砍掉（610 高时正好少一条）。
+      // 矮窗口（插件里那页只有 500 多高）放不下全部：不整列藏掉，能摆几条摆几条，
+      // 末尾用小字写「还有 N 条」——用户原话是「7 个第一次也没了」，藏掉等于没做。
+      const railFits = railGap > 17.0001
+        ? MOM.length
+        : Math.max(1, Math.floor(space / railGap) + 1);
+      const railMore = Math.max(0, MOM.length - railFits);
+      const railY = (i) => Math.min(RAIL_BOTTOM, RAIL_TOP + i * railGap);
+
+      if (!pbMode && W >= 700 && (vis.filter(onScreen).length > 60 || cam.zoom > 1.6)) {
+        const n = MOM.length;
+        const top = RAIL_TOP;
+        const gap = railGap;
+        const showSub = railShowSub;
+        const fits = railFits;
+        ctx.textAlign = 'left';
+        for (let i = 0; i < n; i++) {
+          if (i >= fits) break;   // 实在放不下：先保证每条不叠，后面几条宁可不摆
+          const m = MOM[i];
+          const d = new Date(m.at);
+          const ds = (d.getMonth() + 1) + '.' + d.getDate();
+          const ty = top + i * gap;
+          ctx.fillStyle = 'rgba(150,192,238,.30)';
+          ctx.fillRect(18, ty - 9, 2, 17);
+          ctx.font = '11.5px ' + FONT;
+          ctx.fillStyle = 'rgba(226,242,255,.88)';
+          const nameW = ctx.measureText(m.label).width;
+          ctx.fillText(m.label, 26, ty);
+          if (showSub) {
+            ctx.font = '9.5px ' + FONT;
+            ctx.fillStyle = 'rgba(160,190,220,.84)';
+            ctx.fillText(ds + '　' + m.sub, 26, ty + 12);
+          } else {
+            // 挤得只放得下一行：日期跟在名字后面，别让它整个消失。
+            ctx.font = '9.5px ' + FONT;
+            ctx.fillStyle = 'rgba(160,190,220,.80)';
+            ctx.fillText(ds, 26 + nameW + 8, ty);
+          }
+        }
+        if (railMore > 0) {
+          ctx.font = '9.5px ' + FONT;
+          ctx.fillStyle = 'rgba(150,180,210,.66)';
+          ctx.fillText('还有 ' + railMore + ' 条', 26, Math.min(H - 30, top + fits * gap));
+        }
+        return;
+      }
+      const live = pbMode || cam.zoom > 1.45;
+      // 纵向间距必须大于「标题+副标」的两行高度（约 26px），否则相邻两条的副标会压住下一条的标题
+      const CAND = [
+        [15, -16], [-15, -16], [15, 22], [-15, 22],
+        [34, -44], [-34, -44], [34, 50], [-34, 50],
+        [58, -8], [-58, -8], [0, -52], [0, 58],
+        [82, -52], [-82, -52], [82, 60], [-82, 60],
+      ];
+      MOM.forEach((m, i) => {
+        const age = Math.min(1, (cursor - m.at) / 700);
+        const ease = age * age * (3 - 2 * age);          // 缓动，线性看着像弹出来
+        const rr = rAt(m.at);
+        // 锚点落在它那条判断自己身上；那天没留判断才退回年轮 + 判断扇区方向
+        const cand = V.nodes
+          .filter((n) => n.kind === 'belief' && n.at <= m.at + 60000)
+          .sort((a, b) => b.at - a.at)[0];
+        let ax, ay;
+        let orphan = false;
+        if (cand && m.at - cand.at < 86400000) { [ax, ay] = posOf(cand); }
+        else {
+          // 这件事没留在任何一条判断里（比如 narration、absence）——
+          // 锚点只能落在「那一天」的圆环上，所以画个空心圈，别让人以为是标错了
+          orphan = true;
+          const t = -Math.PI / 4;
+          ax = sx(Math.cos(t) * rr); ay = sy(Math.sin(t) * rr);
+        }
+        if (!Number.isFinite(ax) || !Number.isFinite(ay)) return;
+
+        if (orphan) {
+          // 从圆心拉一根极淡的线到那个位置，说明「这是时间上的某一天，不是一个记忆点」
+          ctx.beginPath();
+          ctx.moveTo(sx(0), sy(0)); ctx.lineTo(ax, ay);
+          ctx.setLineDash([1, 5]);
+          ctx.strokeStyle = `rgba(140,180,225,${0.20 * ease})`;
+          ctx.lineWidth = 0.7; ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath(); ctx.arc(ax, ay, 3.4, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(180,215,250,${0.75 * ease})`;
+          ctx.lineWidth = 1; ctx.stroke();
+        }
+
+        const d = new Date(m.at);
+        const ds = (d.getMonth() + 1) + '.' + d.getDate();
+        const label = m.label, sub = ds + '　' + m.sub;
+        const w = Math.max(label.length * 13.2, sub.length * 9.8);
+
+        if (live) {
+          // 同一个点附近挤了好几条时，按候选位一圈圈往外找；
+          // 两行字都占位，否则上一条的副标会被下一条的标题压住
+          let spot = null;
+          for (const [dx, dy] of CAND) {
+            const x = dx < 0 ? ax + dx - w : ax + dx;
+            const y = ay + dy;
+            if (x < 8 || x + w > W - 8 || y < 66 || y > H - 108) continue;
+            if (!claimLabel(x, y, w)) continue;
+            if (!claimLabel(x, y + 12, w)) continue;
+            if (!claimLabel(x, y + 24, w)) continue;
+            spot = [x, y]; break;
+          }
+          // 兜底：锚点周围实在挤不下，就往左边那列放——那条竖带在回放时是空的，
+          // 摆那儿既不出画面外，也不会压到盘上的字。
+          const fallback = !spot;
+          // 兜底也走同一条左栏：放不下的宁可不摆，别再拿固定 46px 往阶段钮上压。
+          // 手机窄屏没有左栏：放不下的宁可这一条不摆，也别压到盘上（刻度改到抽屉里）
+          if (fallback && (W < 700 || i >= railFits)) return;
+          if (fallback) spot = [24, railY(i)];
+          const [x, y0] = spot;
+          const y = y0 + (1 - ease) * 24;              // 从下往上浮 24px
+
+          // 锚点：出现那一瞬闪一下
+          const pulse = 1 + 2.4 * (1 - ease);
+          ctx.beginPath(); ctx.arc(ax, ay, 2.4 * pulse, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(190,228,255,${0.95 * ease})`;
+          ctx.shadowColor = 'rgba(150,205,255,1)'; ctx.shadowBlur = 16 * pulse;
+          ctx.fill(); ctx.shadowBlur = 0;
+
+          if (fallback) {
+            // 摆到左边那一列时不再拉引线：横穿整盘的长线比字本身更抢眼，
+            // 只留字前面一小段刻度，跟播放结束后那一列同一个样子。
+            ctx.fillStyle = `rgba(150,192,238,${0.30 * ease})`;
+            ctx.fillRect(x - 6, y - 9, 2, 17);
+          } else {
+            // 引线：跟着进度从锚点那头拉出来
+            const tx = x < ax ? x + w + 5 : x - 5;
+            const ty = y - 4;
+            ctx.beginPath();
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(ax + (tx - ax) * ease, ay + (ty - ay) * ease);
+            ctx.strokeStyle = `rgba(150,200,245,${0.45 * ease})`;
+            ctx.lineWidth = 0.8; ctx.stroke();
+          }
+
+          ctx.globalAlpha = ease;
+          ctx.textAlign = 'left';
+          ctx.font = '12px ' + FONT;
+          ctx.fillStyle = 'rgba(238,249,255,.97)';
+          ctx.fillText(label, x, y);
+          ctx.font = '9.5px ' + FONT;
+          ctx.fillStyle = 'rgba(160,190,220,.84)';
+          ctx.fillText(sub, x, y + 12);
+          ctx.globalAlpha = 1;
+        } else if (MOM.length === 1) {
+          // 只有一条刻度：不摆一整列再拉一根长引线（一条孤零零的字谁看都觉得图坏了），
+          // 贴着它长出来的地方摆一小块，说完就算。
+          // 第一次打开时例外：那三个引导圈已经指着最近这几颗，这里再摆一块就叠在一起了。
+          if (guideOn) {
+            // 什么都不画
+          } else {
+          const bw = Math.max(label.length * 12.6, sub.length * 9.6) + 14;
+          // 贴着锚点往外摆：朝圆盘外侧退 26px，不往盘心那堆点里挤。
+          const vx = ax - sx(0), vy = ay - sy(0);
+          const vl = Math.hypot(vx, vy) || 1;
+          const ox = (vx / vl) * 42, oy = (vy / vl) * 42;
+          const lx = Math.max(14, Math.min(W - bw - 14, ax + ox - (ox < 0 ? bw : 0)));
+          const ly = Math.max(86, Math.min(H - 150, ay + oy + 4));
+          ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(lx - 4, ly + 4);
+          ctx.strokeStyle = `rgba(150,192,238,${0.26 * ease})`; ctx.lineWidth = 0.8; ctx.stroke();
+          ctx.beginPath(); ctx.arc(ax, ay, 2.2, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(178,220,255,${0.85 * ease})`; ctx.fill();
+          ctx.fillStyle = 'rgba(6,10,18,.82)';
+          ctx.fillRect(lx - 8, ly - 14, bw + 4, 32);
+          ctx.textAlign = 'left';
+          ctx.font = '12px ' + FONT;
+          ctx.fillStyle = `rgba(232,246,255,${0.94 * ease})`;
+          ctx.fillText(label, lx, ly);
+          ctx.font = '9px ' + FONT;
+          ctx.fillStyle = `rgba(160,190,220,${0.84 * ease})`;
+          ctx.fillText(sub, lx, ly + 12);
+          }
+        } else {
+          if (W < 700) return;   // 手机窄屏：停播后的左栏改成抽屉里的清单
+          // 停播后：左侧紧凑一列。上下界都用上面那份 railY 量法（HUD 底边 → 阶段钮顶边），
+          // 放不下的宁可不摆——这里以前还留着一套自己的 58px 间距，
+          // 610 高的窗口里就会压到「信任 自主 主动 整合」和体检钮上。
+          if (i >= railFits) return;
+          const colX = 24, lineW = 168;
+          const ty = railY(i);
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(colX + lineW * 0.6, ty);
+          ctx.lineTo(colX + lineW, ty);
+          ctx.strokeStyle = `rgba(150,192,238,${0.20 * ease})`; ctx.lineWidth = 0.8; ctx.stroke();
+          ctx.beginPath(); ctx.arc(ax, ay, 2.0, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(178,220,255,${0.85 * ease})`; ctx.fill();
+          // 垫底：引线会从字背后穿过去
+          ctx.fillStyle = 'rgba(6,10,18,.66)';
+          ctx.fillRect(colX - 5, ty - 14, lineW + 10, railShowSub ? 28 : 18);
+          ctx.textAlign = 'left';
+          ctx.font = '12px ' + FONT;
+          ctx.fillStyle = `rgba(232,246,255,${0.94 * ease})`;
+          ctx.fillText(label, colX, ty - 1);
+          if (railShowSub) {
+            ctx.font = '9px ' + FONT;
+            ctx.fillStyle = `rgba(160,190,220,${0.84 * ease})`;
+            ctx.fillText(sub, colX, ty + 12);
+          }
+        }
+      });
+    })();
+
+
+    // 纯净模式：界面全收起来了，角落里留一行「这是什么」——
+    // 不然贴给别人看，只剩一堆颜色不同的点，没人认得出来。
+    if (pureMode) {
+      const kinds = [];
+      for (const n of vis) {
+        if (n.kind === 'self' || n.kind === 'said') continue;
+        if (!kinds.includes(n.kind)) kinds.push(n.kind);
+      }
+      const names = kinds
+        .map((k) => (V.sectors.find((s) => s.key === k) || {}).label || '')
+        .filter(Boolean);
+      const line = `${visCount()} 颗${names.length ? ' · ' + names.join(' / ') : ''}`;
+      ctx.font = '10.5px ' + FONT;
+      ctx.textAlign = 'left';
+      const tw = ctx.measureText(line).width;
+      ctx.fillStyle = 'rgba(4,8,15,.62)';
+      ctx.fillRect(22, H - 34, tw + 16, 20);
+      ctx.fillStyle = 'rgba(150,183,214,.62)';
+      ctx.fillText(line, 30, H - 20);
+      ctx.textAlign = 'left';
+    }
+
+    // 第一次打开、盘上东西还少：挑最近的三颗圈起来编号，说一句「点一颗看看」。
+    // 只出现一次——点过任意一颗（或点过空白）就不再画。
+    if (!pureMode && guideOn && vis.length) {
+      const picks = vis
+        .filter((n) => n.kind !== 'self' && n.kind !== 'said')
+        .filter((n) => {
+          const [x, y] = posOf(n);
+          return Number.isFinite(x) && Number.isFinite(y);
+        })
+        // 优先指着「她说的话、听来的话、人」——外圈那几颗「看过的东西」是背景，
+        // 让第一眼去点一颗风景，学不到这一页是干什么的。
+        .sort((a, b) => {
+          const w = (n) => (n.kind === 'material' ? 1 : 0);
+          return w(a) - w(b) || b.at - a.at;
+        })
+        .slice(0, 3);
+      for (let i = 0; i < picks.length; i++) {
+        const [x, y] = posOf(picks[i]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        // 先垫一道暗边：这三圈常常压在鲸鱼身上，不垫就看不清
+        ctx.beginPath(); ctx.arc(x, y, 15, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(4,8,15,.62)';
+        ctx.lineWidth = 3.5; ctx.stroke();
+        ctx.beginPath(); ctx.arc(x, y, 15, 0, Math.PI * 2);
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = 'rgba(150,205,255,.55)';
+        ctx.lineWidth = 1; ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath(); ctx.arc(x, y, 19, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(150,205,255,.12)';
+        ctx.lineWidth = 1; ctx.stroke();
+        ctx.font = '9px ' + FONT;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(205,232,255,.86)';
+        ctx.fillText(String(i + 1), x, y - 18);
+        ctx.textAlign = 'left';
+      }
+      if (picks.length) {
+        // 这句话摆下缘居中：那儿空，不压在点和字上。
+        // 它正好落在最外面那圈刻度上，所以先垫一小条底——不然字和刻度互相划。
+        const tip = '这三颗是她最近留下的。点一颗看看。';
+        ctx.font = '11.5px ' + FONT;
+        ctx.textAlign = 'center';
+        const tw = ctx.measureText(tip).width;
+        ctx.fillStyle = 'rgba(4,8,15,.78)';
+        ctx.fillRect(sx(0) - tw / 2 - 10, H - 104 - 12, tw + 20, 19);
+        ctx.fillStyle = 'rgba(190,220,250,.86)';
+        ctx.fillText(tip, sx(0), H - 104);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    // 搜索跳过来之后，给那一颗打个会缩的圈：图上点太密，光靠「它变亮了」
+    // 根本认不出是哪一颗——从搜索结果点进来的人，第一眼得看得见目标在哪。
+    if (window.__MAPFLASH && performance.now() < window.__MAPFLASH.until) {
+      const fn = nodeById(window.__MAPFLASH.id);
+      if (fn) {
+        const [fx, fy] = posOf(fn);
+        if (Number.isFinite(fx) && Number.isFinite(fy)) {
+          const t = 1 - (window.__MAPFLASH.until - performance.now()) / 2600;
+          const pr = 12 + 46 * (t % 1);                  // 一圈一圈往外扩
+          ctx.save();
+          ctx.beginPath(); ctx.arc(fx, fy, pr, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(190,235,255,${0.75 * (1 - (t % 1))})`;
+          ctx.lineWidth = 2; ctx.stroke();
+          ctx.beginPath(); ctx.arc(fx, fy, 9, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(210,240,255,.95)'; ctx.lineWidth = 1.6; ctx.stroke();
+          const tip = '就在这儿';
+          ctx.font = '11.5px ' + FONT;
+          ctx.textAlign = 'center';
+          const tw2 = ctx.measureText(tip).width;
+          ctx.fillStyle = 'rgba(8,13,22,.86)';
+          ctx.fillRect(fx - tw2 / 2 - 8, fy - 40 - 12, tw2 + 16, 18);
+          ctx.fillStyle = 'rgba(205,238,255,.95)';
+          ctx.fillText(tip, fx, fy - 40);
+          ctx.textAlign = 'left';
+          ctx.restore();
+        }
+      }
+    }
+
+    ctx.restore();
+    ctx.restore();   // 与 draw() 开头那对 save（开场缩放）
+  }
+
+  // ── 中心主体：一只胖鲸鱼的剪影，全部由粒子组成
+  // 只借「胖」这个体型和大致朝向，不借那只 logo 的画法：
+  // 身体里的弧形切口、眼睛孔、尾鳍折角一个都不留——这里只认「贴着外面那一圈」，
+  // 里面那些孔洞因为碰不到外面，会自动被排除掉。
+  // 再整只翻过来、转个角度、压扁一档，姿势就换了一个。
+  const DS_PATH = 'M23.748 4.651c-.254-.124-.364.113-.512.233-.051.04-.094.09-.137.137-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.155-.708-.311-.955-.65-.172-.24-.219-.509-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.094.172.187.129.323-.082.28-.18.553-.266.833-.055.179-.137.218-.328.14a5.5 5.5 0 0 1-1.737-1.179c-.857-.828-1.631-1.743-2.597-2.46a12 12 0 0 0-.689-.47c-.985-.957.13-1.743.387-1.836.27-.098.094-.433-.778-.428-.872.003-1.67.295-2.687.685a3 3 0 0 1-.465.136 9.6 9.6 0 0 0-2.883-.101c-1.885.21-3.39 1.1-4.497 2.622C.082 8.776-.231 10.854.152 13.02c.403 2.284 1.568 4.175 3.36 5.653 1.857 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.132-.284 4.994-1.86.47.234.962.328 1.78.398.629.058 1.235-.031 1.705-.129.735-.155.684-.836.418-.961-2.155-1.004-1.682-.595-2.112-.926 1.095-1.295 2.768-3.598 3.284-6.733.05-.346.115-.834.108-1.114-.004-.171.035-.238.23-.257a4.2 4.2 0 0 0 1.545-.475c1.397-.763 1.96-2.016 2.093-3.517.02-.23-.004-.467-.247-.588M11.58 18.168c-2.088-1.642-3.101-2.183-3.52-2.16-.39.024-.32.472-.234.763.09.288.207.487.371.74.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.168-1.361-.801-2.5-1.86-3.301-3.306-.775-1.393-1.225-2.888-1.299-4.482-.02-.385.094-.522.477-.592a4.7 4.7 0 0 1 1.53-.038c2.131.311 3.946 1.264 5.467 2.774.868.86 1.525 1.887 2.202 2.89.72 1.066 1.494 2.082 2.48 2.915.348.291.626.513.892.677-.802.09-2.14.109-3.055-.615zm1.001-6.44a.306.306 0 0 1 .415-.287.3.3 0 0 1 .113.074.3.3 0 0 1 .086.214c0 .17-.136.307-.308.307a.303.303 0 0 1-.306-.307m3.11 1.596c-.2.081-.4.151-.591.16a1.25 1.25 0 0 1-.798-.254c-.274-.23-.47-.358-.551-.758a1.7 1.7 0 0 1 .015-.588c.07-.327-.007-.537-.238-.727-.188-.156-.426-.199-.689-.199a.6.6 0 0 1-.254-.078.253.253 0 0 1-.114-.358 1 1 0 0 1 .192-.21c.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.392.451.462.576.685.915.176.264.336.536.446.848.066.194-.02.353-.25.45';
+
+  const whaleShape = (() => {
+    const S = 480;
+    const oc = document.createElement('canvas');
+    oc.width = S; oc.height = S;
+    const g = oc.getContext('2d', { willReadFrequently: true });
+    g.setTransform(S / 24, 0, 0, S / 24, 0, 0);
+    g.fillStyle = '#fff';
+    g.fill(new Path2D(DS_PATH));
+    const px = g.getImageData(0, 0, S, S).data;
+    const solid = (x, y) => x >= 0 && y >= 0 && x < S && y < S && px[(y * S + x) * 4 + 3] > 128;
+
+    // 从四角往里灌一遍，标出「外面」。碰不到外面的实心像素就都是身体里的孔。
+    const out = new Uint8Array(S * S);
+    const q = [];
+    for (const [x, y] of [[0, 0], [S - 1, 0], [0, S - 1], [S - 1, S - 1]]) {
+      const i = y * S + x;
+      if (!solid(x, y) && !out[i]) { out[i] = 1; q.push(i); }
+    }
+    while (q.length) {
+      const i = q.pop();
+      const x = i % S, y = (i / S) | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+        const ni = ny * S + nx;
+        if (out[ni] || solid(nx, ny)) continue;
+        out[ni] = 1;
+        q.push(ni);
+      }
+    }
+
+    // 贴着外面的那一圈叫 rim（外轮廓），其余实心叫 bulk（身上）
+    const rim = [], bulk = [];
+    for (let y = 1; y < S - 1; y++) {
+      for (let x = 1; x < S - 1; x++) {
+        if (!solid(x, y)) continue;
+        const touch = out[(y - 1) * S + x] || out[(y + 1) * S + x] ||
+                      out[y * S + x - 1] || out[y * S + x + 1];
+        (touch ? rim : bulk).push([x, y]);
+      }
+    }
+
+    let seed = 20261126;
+    const rnd = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+
+    // 换个姿势：左右翻过来、转一点、身子压扁
+    const rot = 1.45;
+    const cosR = Math.cos(rot), sinR = Math.sin(rot);
+    const put = (p) => {
+      const nx = (p[0] / S) * 2 - 1, ny = ((p[1] / S) * 2 - 1) * 0.92;
+      const fx = -nx, fy = ny;
+      return [fx * cosR - fy * sinR, fx * sinR + fy * cosR];
+    };
+
+    const pick = (arr, n) => {
+      const o = [];
+      for (let i = 0; i < n && arr.length; i++) o.push(arr[Math.floor(rnd() * arr.length)]);
+      return o;
+    };
+
+    const pts = [];
+    for (const p of rim) {
+      const q2 = put(p);
+      pts.push({ hx: q2[0], hy: q2[1], r: 0.62 + rnd() * 0.30, ring: 1 });
+    }
+    for (const p of pick(bulk, 110)) {
+      const q2 = put(p);
+      pts.push({ hx: q2[0], hy: q2[1], r: 0.42 + rnd() * 0.34 });
+    }
+    for (const p of pts) {
+      const ang = rnd() * Math.PI * 2;
+      const dist = 1.2 + rnd() * 1.6;
+      p.sx = Math.cos(ang) * dist;
+      p.sy = Math.sin(ang) * dist;
+      p.ph = rnd() * Math.PI * 2;
+      p.sp = 0.55 + rnd() * 0.75;
+      p.al = p.ring ? 0.42 + rnd() * 0.58 : 0.24 + rnd() * 0.5;
+      p.drift = rnd() < 0.05 ? 1 : 0;
+    }
+    return { pts, rim: rim.length, bulk: bulk.length };
+  })();
+
+  // 一颗粒子这一刻该不该出现：按格子算，每 0.24 秒换一次判据
+  function blinkOf(gx, gy, slot) {
+    let x = (Math.floor(gx * 11) * 73856093) ^ (Math.floor(gy * 11) * 19349663) ^ (slot * 83492791);
+    x = (x ^ (x >>> 13)) >>> 0;
+    x = (x * 1274126177) >>> 0;
+    return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+  }
+
+  // 放大之后鲸鱼比视口还大，一帧要填上千个大色块（加色混合）；它动得比像素慢得多，
+  // 所以烘一层、隔帧重画，再整张贴回来——加色合成可结合，像素等价，只是晚一帧。
+  function drawSelf(g) {
+    if (cam.zoom <= 1.8) { drawSelfBody(g); return; }
+    // 放大后常常是在看盘的某一角，鲸鱼整个在屏幕外——那就连烘焙带贴回一起跳过。
+    const ccx = sx(0), ccy = sy(0);
+    const brad = 0.62 * R * cam.zoom + 48;
+    if (ccx + brad < 0 || ccx - brad > W || ccy + brad < 0 || ccy - brad > H) return;
+    const sig = W + 'x' + H + '@' + DPR;
+    if (!selfLayer || sig !== selfSig0) {
+      selfSig0 = sig;
+      selfLayer = document.createElement('canvas');
+      selfLayer.width = Math.max(1, Math.round(W * DPR));
+      selfLayer.height = Math.max(1, Math.round(H * DPR));
+      selfCtx = selfLayer.getContext('2d');
+      selfCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    }
+    if (selfTick++ % 2 === 0) {
+      selfCtx.setTransform(1, 0, 0, 1, 0, 0);
+      selfCtx.clearRect(0, 0, selfLayer.width, selfLayer.height);
+      selfCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      const main = ctx;
+      ctx = selfCtx;
+      try { drawSelfBody(g); } finally { ctx = main; }
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(selfLayer, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  function drawSelfBody(g) {
+    if (g <= 0.02) return;
+    const cx = sx(0), cy = sy(0);
+    const form = Math.min(1, Math.max(0, (g - 0.06) / 0.84));
+    // 时间进度：拖时间轴时她也跟着长——先是轮廓的几个点，后来才填满，整体也从小长到大
+    const tprog = Math.min(1, Math.max(0, (cursor - V.meta.t0) / Math.max(1, V.meta.t1 - V.meta.t0)));
+    // 盘上东西很少时（刚装完），鲸鱼收小一档：不然三四颗点全落在她身上，
+    // 看起来像图没画完。她小时候本来就小。
+    const fewNodes = V.nodes.filter((n) => n.kind !== 'self' && n.kind !== 'said').length < 12;
+    const unit = 0.26 * R * cam.zoom * (0.55 + 0.45 * tprog) * (fewNodes ? 0.62 : 1);
+    const e = form * form * (3 - 2 * form) * (0.25 + 0.75 * tprog);
+    // 呼吸：2.2 秒一个来回，轮廓那圈光跟着收放
+    const br = 0.5 + 0.5 * Math.sin(performance.now() / 2200);
+    // 放大之后颗粒更大、更亮，整体往下压一点，缩小时再放回来
+    const zk = Math.min(0.80, 0.66 + 0.08 * cam.zoom);
+    // 全息色散：轮廓粒子分三条色道，各偏 1.5 屏幕像素
+    const CAS = 1.8;
+    const PASSES = [
+      { dx: -CAS, dy: CAS * 0.35, c: [255, 96, 158] },
+      { dx: 0, dy: 0, c: [198, 236, 255] },
+      { dx: CAS, dy: -CAS * 0.35, c: [86, 176, 255] },
+    ];
+    const tm = performance.now() / 1000;
+    const sh = whaleShape;
+
+    // 整体「快撑不住」的闪烁：每 5.2 秒里有一次会骤然暗下去，再慢慢回来
+    // 9 秒一个来回：亮着走 5.6 秒，再用 3.4 秒慢慢暗到 42%、再慢慢回来
+    const flickT = (performance.now() % 9000) / 9000;
+    let flick = 1;
+    if (flickT > 0.62) {
+      const u = (flickT - 0.62) / 0.38;      // 0..1
+      const s = 0.5 - 0.5 * Math.cos(u * Math.PI * 2);  // 平滑的「下—上」
+      flick = 1 - 0.58 * s;
+    }
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = flick;
+
+    let pidx = 0;
+    const ptotal = sh.pts.length || 1;
+    for (const p of sh.pts) {
+      // 每颗粒子有自己「长出来」的时刻：轮廓先（0–0.6），里面的颗粒后（0.5–1）
+      const born = p.ring ? (pidx / ptotal) * 0.6 : 0.5 + (pidx / ptotal) * 0.5;
+      pidx++;
+      if (born > tprog + 0.002) continue;
+      const k = Math.min(1, e * p.sp * 1.4);
+      const bx = Math.sin(tm * 0.7 + p.ph) * 0.006;
+      const by = Math.cos(tm * 0.9 + p.ph) * 0.006;
+      const dx = p.drift ? Math.sin(tm * 0.32 + p.ph) * 0.05 : 0;
+      const dy = p.drift ? Math.cos(tm * 0.27 + p.ph) * 0.045 : 0;
+      // 局部熄灭：每 0.24 秒重抽一次，总有一小撮点暂时不在
+      if (p.ring && blinkOf(p.hx, p.hy, Math.floor(performance.now() / 1100)) < 0.10) continue;
+      const px = cx + (p.sx * (1 - k) + (p.hx + bx + dx) * k) * unit;
+      const py = cy + (p.sy * (1 - k) + (p.hy + by + dy) * k) * unit;
+      const al = p.al * (0.20 + 0.80 * k) * (p.drift ? 0.45 : 1) * zk;
+      const rad = Math.max(0.45, p.r * (0.75 + 0.9 * k) * Math.sqrt(cam.zoom));
+      // 屏幕外的不画：放大以后鲸鱼比整个视口还大，绝大多数粒子落在画外，
+      // 但每一颗仍要建 path、做一次加色混合——那一层单独就占掉三分之二帧时（实测）。
+      // 判据用这颗粒子最外一层的半径（轮廓 4.2×rad、体内 3.4×rad），边界完全在外才跳。
+      const far = Math.max(rad * 4.2, rad * 3.4) + 2;
+      if (px + far < 0 || px - far > W || py + far < 0 || py - far > H) continue;
+      if (p.ring) {
+        // 贴着自己的轮廓往外泛：每个点泛一小圈，几百个点叠起来就是沿着鱼身的一圈光
+        const gr = rad * (2.6 + 0.7 * br);
+        ctx.beginPath(); ctx.arc(px, py, gr, 0, 6.283);
+        ctx.fillStyle = `rgba(150,205,255,${(0.032 + 0.024 * br) * al})`; ctx.fill();
+        // 更外一层，把轮廓边缘糊开一点
+        ctx.beginPath(); ctx.arc(px, py, rad * 4.2, 0, 6.283);
+        ctx.fillStyle = `rgba(70,150,250,${(0.011 + 0.008 * br) * al})`; ctx.fill();
+        // 只有一小撮轮廓点会错版，其余保持原样——整体轮廓不变，局部漏出 RGB
+        const glitchy = blinkOf(p.hx, p.hy, Math.floor(performance.now() / 1600)) < 0.13;
+        if (glitchy) {
+          const sep = 1.5 + 1.3 * (0.5 + 0.5 * Math.sin(performance.now() / 780));
+          for (const [cr, cg, cb, ox] of [[255, 52, 92, -sep], [52, 255, 150, 0], [58, 138, 255, sep]]) {
+            ctx.beginPath(); ctx.arc(px + ox * Math.sqrt(cam.zoom), py, rad * 1.1, 0, 6.283);
+            ctx.fillStyle = `rgba(${cr},${cg},${cb},${al * 0.40})`; ctx.fill();
+          }
+        } else {
+          ctx.beginPath(); ctx.arc(px, py, rad * 1.15, 0, 6.283);
+          ctx.fillStyle = `rgba(214,238,255,${al * 0.35})`; ctx.fill();
+        }
+      } else {
+        // 体内的颗粒：密一点、亮一点，整只鱼才像"有实体"而不是空壳
+        ctx.beginPath(); ctx.arc(px, py, rad * 3.4, 0, 6.283);
+        ctx.fillStyle = `rgba(76,152,248,${(al * 0.075) * (0.7 + 0.5 * br)})`; ctx.fill();
+        ctx.beginPath(); ctx.arc(px, py, rad * 1.15, 0, 6.283);
+        ctx.fillStyle = `rgba(186,228,255,${al * 0.60})`; ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  let litSet = null;   // 选中一个点之后，亮着的只有它和它的邻居
+  let nearSet = null;  // 同一段时间（±24h）里的邻居，只微微提亮
+  let guideOn = false; // 第一次打开时的三个引导圈：点过一次就关掉，之后不再出现
+
+  // 「快忘了」要按观察时刻现算，不能读死的 stale 布尔——
+  // 那个布尔是按真实 now 判的，回放到 11.5 时，11.5 之后才被想起的事还没发生，
+  // 不该显示成「旧」。回放时它必须跟着 cursor 一起变。
+  function decayOf(n) {
+    if (n.verdict === 'refuted') return 0;          // 被推翻的不算「淡忘」，那是另一种状态
+    if (n.kind === 'person' || n.kind === 'stance') return 0;
+    const last = Math.max(n.at, n.lastTouch || 0);
+    const age = cursor - last;
+    if (age <= 0) return 0;
+    // 阈值取「14 天」与「总跨度的 45%」里大的那个：
+    // 数据只有一个月时 14 天没碰就算旧；攒到一年时按比例放大，不会一上来全黑。
+    const horizon = Math.max(14 * DAY, (V.meta.t1 - V.meta.t0) * 0.45);
+    return Math.min(1, age / horizon);
+  }
+
+  // 一个节点最终落在屏幕哪儿——绘制和命中都用它。
+  // 以前命中用 n.x/n.y 原坐标，而绘制多乘了淡忘外飘的 spread，点上去就错位。
+  function posOf(n) {
+    const decay = decayOf(n);
+    const spread = 1 + (decay * 0.026) / Math.max(0.05, n.r);
+    return [sx(n.x * spread), sy(n.y * spread)];
+  }
+
+  // 光晕贴图：原来每颗点每帧都 createRadialGradient 一次（708 颗就是 708 个渐变/帧，
+  // 这是整条绘制链里最贵的一步）。同一个颜色烘一张 128×128 的图，画的时候缩放到半径——
+  // 三个停靠点按比例缩放，看起来和现建的渐变一模一样。
+  const glowSprites = new Map();
+  function glowSprite(col, solid) {
+    const key = col + (solid ? '|s' : '|n');
+    if (glowSprites.has(key)) return glowSprites.get(key);
+    const N = 128;
+    const c = document.createElement('canvas');
+    c.width = N; c.height = N;
+    const g2 = c.getContext('2d');
+    if (!g2 || !g2.createRadialGradient) { glowSprites.set(key, null); return null; }
+    const gr = N / 2;
+    const inner = gr * (0.5 / (solid ? 7 : 5));
+    const grad = g2.createRadialGradient(gr, gr, inner, gr, gr, gr);
+    grad.addColorStop(0, hexA(col, solid ? .30 : .16));
+    grad.addColorStop(.32, hexA(col, solid ? .10 : .05));
+    grad.addColorStop(1, hexA(col, 0));
+    g2.fillStyle = grad;
+    g2.fillRect(0, 0, N, N);
+    glowSprites.set(key, c);
+    return c;
+  }
+
+  function drawNode(n, breath, focus, lensSet) {
+    const col = KIND_COLOR[n.kind] || '#8fa4bd';
+    const decay = decayOf(n);
+    // 淡忘的样子：变暗、变小、慢慢往外飘——不是删掉，是退到边上
+    const [x, y] = posOf(n);
+    // 极坐标换算偶尔会算出 NaN（某个节点的 r/角度没落进有限区间）。
+    // 不拦的话 createRadialGradient 会直接抛错，整页黑屏——静默跳过比崩掉好。
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const z = cam.zoom;
+    const isFocus = focus && (focus.id === n.id);
+    const near = focus && V.edges.some((e) => (e.a === focus.id && e.b === n.id) || (e.b === focus.id && e.a === n.id));
+
+    let rad = 3.9;
+    if (n.kind === 'belief') rad = n.solid ? 6.6 : (n.mentions > 1 ? 5.2 : 4.2);
+    else if (n.kind === 'self') rad = 8.0;
+    if (n.kind === 'person') rad = 7.4;
+    if (n.kind === 'stance') rad = 8;
+    if (n.kind === 'material') rad = 3.4;
+    if (n.kind === 'said') rad = 2.3;
+    if (n.kind === 'heard') rad = 3.7;
+    rad *= Math.sqrt(0.6 + z * 0.75) * (1 - 0.34 * decay);
+    // 回放时整段用一套样子：大小只分「固化的稍大一点」，不再让密度决定谁发光、
+    // 谁变成大圆点——那样播放过程中画面会在三种风格之间跳。
+    if (pbMode || settleNow) rad = (n.solid ? 5.0 : 4.0) * Math.sqrt(0.6 + z * 0.75);
+    // 鼠标停在上面就长胖一圈：光晕看不出边界时，大小变化是最不会认错的那条信号。
+    if (hover === n && !pbMode && !settleNow) rad *= 1.35;
+
+    const stale = n.stale;
+    const a = (n.kind === 'said' ? 0.20 * (isFocus ? 3 : near ? 1.8 : 1)
+            : stale ? 0.30 : (isFocus || near ? 1 : n.kind === 'material' ? 0.5 : 0.86)) * (1 - 0.62 * decay);
+
+    // 叶脉：脊线只是主干，节点是斜着岔出去的叶子——中间这一小段得补上，
+    // 不然放大之后节点看着像浮在空里。
+    if (n.kind === 'belief' || n.kind === 'heard' || n.kind === 'stance') {
+      // n.a 存的是角度（度），这里要换成弧度，直接用会算出完全错的方位。
+      // 岔枝从主干（sa/sr）出发，叶子落在 n.x/n.y——这根短线就是这一岔。
+      const baseA = n.sa != null ? n.sa : n.a;
+      const baseR = n.sr != null ? n.sr : n.r;
+      const rad0 = (baseA * Math.PI) / 180;
+      const spread = 1 + (decay * 0.026) / Math.max(0.05, n.r);
+      const bx = Math.cos(rad0) * baseR, by = Math.sin(rad0) * baseR;
+      const nx2 = n.x * spread, ny2 = n.y * spread;
+      const dx = nx2 - bx, dy = ny2 - by;
+      // 只画很短的那一段：叶子从枝上岔出来，不是从圆心跳过去
+      // 放到很大的时候这一段的两个端点已经离了几百像素，画出来是横穿画面的长线——
+      // 那时每颗点自带颜色和大小，已经看得出属于哪一支，就不画了。
+      if (Math.hypot(dx, dy) > 0.004 && z < 3.2) {
+        ctx.beginPath();
+        ctx.moveTo(sx(bx), sy(by));
+        ctx.quadraticCurveTo(sx(bx + dx * 0.5), sy(by + dy * 0.5), sx(nx2), sy(ny2));
+        ctx.strokeStyle = hexA(col, Math.min(0.70, 0.34 + z * 0.14));
+        ctx.lineWidth = 0.9 + Math.min(0.6, z * 0.15);
+        ctx.stroke();
+      }
+    }
+
+    ctx.save();
+    // 没选中时整盘都淡；选中之后，不在那条关系里的压到几乎看不见。
+    // 一次只讲一件事，比让所有点一起亮着有用。
+    const k = litSet ? (litSet.has(n.id) ? 1 : (nearSet && nearSet.has(n.id) ? 0.95 : 0.12)) : 1;
+    // 体检叠层开着时，不在这一类里的点压到几乎看不见——「她哪一块在松」要一眼扫出来。
+    const lk = lensSet ? (lensSet.has(n.id) ? 1 : 0.08) : 1;
+    ctx.globalAlpha = a * k * lk;
+
+    // 光晕：径向渐变 + 加色混合。比 shadowBlur 便宜，边缘是渐隐的，
+    // 不是套上去的一圈灰边——所有发光都用同一种做法，整张图的光才像同一个光源。
+    // 挤的时候（几百颗点）只让固化的、选中的、被指到的发光：几百层「lighter」叠起来
+    // 就是一条白带，那不是光，是过曝。
+    // 过渡的那 900ms 里先不发光：光晕是「落定」的样子，让它跟着簇一起浮上来，
+    // 播放刚结束的那一瞬才不会「啪」地亮一片。
+    const wantsGlow = !pbMode && (!settleNow || settleK > 0.55) && n.kind !== 'said' && !(denseView && !n.solid && !isFocus && !near)
+    if (wantsGlow) {
+      const gr = rad * (n.solid ? 7 : 5);
+      const sp = glowSprite(col, n.solid);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      if (sp) ctx.drawImage(sp, x - gr, y - gr, gr * 2, gr * 2);
+      else {
+        const glow = ctx.createRadialGradient(x, y, rad * .5, x, y, gr);
+        glow.addColorStop(0, hexA(col, n.solid ? .30 : .16));
+        glow.addColorStop(.32, hexA(col, n.solid ? .10 : .05));
+        glow.addColorStop(1, hexA(col, 0));
+        ctx.fillStyle = glow;
+        ctx.beginPath(); ctx.arc(x, y, gr, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 鼠标扫过时补一层柔光 + 一圈亮环：只加光，不动大小和位置——只是告诉人「这颗能点」。
+    // 2026-11-27 用户说微光不够明显：光晕提到 .52、半径 4.4 倍，再补一圈实线亮环 + 外层虚环。
+    if (hover === n && !pbMode) {
+      const hr = rad * 4.4;
+      const hg = ctx.createRadialGradient(x, y, rad * .5, x, y, hr);
+      hg.addColorStop(0, hexA(col, .52));
+      hg.addColorStop(.38, hexA(col, .20));
+      hg.addColorStop(1, hexA(col, 0));
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = hg;
+      ctx.beginPath(); ctx.arc(x, y, hr, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      ctx.save();
+      ctx.beginPath(); ctx.arc(x, y, rad + 5, 0, Math.PI * 2);
+      ctx.strokeStyle = hexA(col, .95); ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, rad + 10, 0, Math.PI * 2);
+      ctx.setLineDash([2, 4]); ctx.strokeStyle = hexA(col, .45); ctx.lineWidth = 1; ctx.stroke();
+      ctx.restore();
+    }
+
+    // 形状
+    ctx.beginPath();
+    if (n.kind === 'heard') {
+      // 菱形
+      ctx.moveTo(x, y - rad); ctx.lineTo(x + rad, y); ctx.lineTo(x, y + rad); ctx.lineTo(x - rad, y);
+      ctx.closePath();
+    } else if (n.kind === 'person') {
+      // 环
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+    } else if (n.kind === 'self') {
+      // 空心环：这不是一条判断，是她怎么讲自己——没有「结论」可以实心
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+    } else if (n.kind === 'material') {
+      ctx.rect(x - rad, y - rad, rad * 2, rad * 2);
+    } else {
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+    }
+    ctx.fillStyle = hexA(col, n.solid ? 0.95 : 0.78);
+    // 回放里不叠外发光：每颗点都是同一套「亮，但不出光晕」，从头到尾一个样。
+    ctx.shadowColor = hexA(col, 0.9);
+    ctx.shadowBlur = pbMode ? 0 : (n.solid ? 16 : 8);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    if (n.kind === 'self') {
+      ctx.beginPath(); ctx.arc(x, y, rad * 0.52, 0, Math.PI * 2);
+      ctx.strokeStyle = hexA(col, 0.75); ctx.lineWidth = 1; ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, 1.4, 0, Math.PI * 2);
+      ctx.fillStyle = hexA(col, 0.9); ctx.fill();
+    }
+
+    // 同一天的事：画一个细细的空心圈，不改亮度。
+    // 之前那版是「微微提亮到 0.55」，结果和「直接连着的」看起来一模一样——
+    // 现在两种区分各用一套标记：连着的靠光（亮边＋连线），同一天的靠圈。
+    if (litSet && nearSet && nearSet.has(n.id) && !litSet.has(n.id)) {
+      ctx.beginPath(); ctx.arc(x, y, rad * 2.6, 0, Math.PI * 2);
+      ctx.setLineDash([1.5, 3]);
+      ctx.strokeStyle = 'rgba(160,200,235,.55)';
+      ctx.lineWidth = 1;
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+
+    // 固化的心：中间白点
+    if (n.solid) {
+      ctx.beginPath(); ctx.arc(x, y, rad * 0.38, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,.92)'; ctx.fill();
+    }
+
+    // 还没定下来：外面套一圈慢慢呼吸的紫虚环
+    if (n.unsettled) {
+      const pr = 0.55 + 0.45 * Math.sin(performance.now() / 900);
+      ctx.beginPath(); ctx.arc(x, y, rad * (2.9 + 0.55 * pr), 0, Math.PI * 2);
+      ctx.setLineDash([2, 4]);
+      ctx.strokeStyle = hexA('#c4adff', 0.45 + 0.35 * pr);
+      ctx.lineWidth = 1.3;
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+
+    // 被推翻：一道斜杠
+    if (n.verdict === 'refuted') {
+      ctx.beginPath();
+      ctx.moveTo(x - rad * 1.5, y + rad * 1.5);
+      ctx.lineTo(x + rad * 1.5, y - rad * 1.5);
+      ctx.strokeStyle = 'rgba(255,120,120,.85)'; ctx.lineWidth = 1.3;
+      ctx.stroke();
+    }
+
+    // 被改写：一个小缺口
+    if (n.verdict === 'refined') {
+      ctx.beginPath();
+      ctx.arc(x, y, rad + 2.6, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(160,215,255,.55)'; ctx.lineWidth = 1;
+      ctx.setLineDash([2, 3]); ctx.stroke(); ctx.setLineDash([]);
+    }
+
+    // 体检叠层：选中的这一类套一圈，说明「对，就是它」。
+    if (lensSet && lensSet.has(n.id)) {
+      const lensCol = lensMode === 'refuted' ? '255,130,130' : (lensMode === 'conflict' ? '255,190,120' : '150,185,225');
+      ctx.beginPath(); ctx.arc(x, y, rad + 5.5, 0, Math.PI * 2);
+      ctx.setLineDash([2, 3]);
+      ctx.strokeStyle = `rgba(${lensCol},.72)`; ctx.lineWidth = 1.2;
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+
+    // 标签：只有她最牢的、以及鼠标指到的才出字；其余放大到 2 倍以上才出。
+    // 但放大到 9 倍、屏幕上还挤着几百颗时，「都出字」就是一屏糊掉的文本——
+    // 这种密的时候只给固化的、选中的、指到的出字，其余等散开再说。
+    // 回放时不摆节点文字：那一页只该有「点」和「她第一次…」这几种刻度，
+    // 否则一路播下去，字时有时无，整段看着像没画完。
+    if (!pureMode && !pbMode && Math.min(1, growT) > 0.8 && n.kind !== 'said' && n.kind !== 'material' &&
+        (isFocus || n.solid || n.kind === 'self' || (z > 2.4 && !denseView)) &&
+        labelLeft > 0) {
+      labelLeft--;
+      const full = z > 2.0;
+      let label = String(n.text || '').replace(/\s+/g, ' ').trim();
+      const max = full ? 40 : 14;
+      if (label.length > max) label = label.slice(0, max) + '…';
+      const lx = x + rad + 7, ly = y + 3.5;
+      if (claimLabel(lx, ly, label.length * (full ? 6.6 : 7))) {
+        ctx.font = (n.solid || isFocus ? '11.5px ' : '11px ') + FONT;
+        ctx.fillStyle = isFocus ? 'rgba(240,250,255,1)'
+                      : n.solid ? 'rgba(226,244,255,.94)'
+                      : 'rgba(170,195,220,.72)';
+        ctx.fillText(label, lx, ly);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 平移别让它跑出天际：画布只有 ±1 左右有意义
+  function clampCam() {
+    // 视野中心的世界坐标 = -cam.x / zoom。原来把 cam.x 夹死在 ±1.6，
+    // 一放大就要跑到圆盘边上却根本走不到（放大 9 倍要 cam.x ≈ -9）。
+    // 所以上限得跟着 zoom 走，而不是一个常数。
+    const lim = 1.05 * cam.zoom + 0.35;
+    cam.x = Math.max(-lim, Math.min(lim, cam.x));
+    cam.y = Math.max(-lim, Math.min(lim, cam.y));
+  }
+
+  function hexA(hex, a) {
+    const h = hex.replace('#', '');
+    const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+    return `rgba(${r},${g},${b},${a})`;
+  }
+
+  const nodeById = (id) => V.nodes.find((n) => n.id === id);
+
+  function visibleNodes() {
+    return V.nodes.filter((n) => {
+      if (n.at > cursor) return false;
+      if (n.kind === 'said' && !fullMode) return false;
+      return true;
+    });
+  }
+
+  // ── 簇：数据一多，缩略视图会糊成一片点（压测 737 个节点时那一条变成实心带）。
+  // 缩略时按「种类 × 时间桶」聚成簇，放大（cam.zoom ≥ 1.45）再散开成一颗一颗。
+  const CLUSTER_AT = 240;
+  function buildClusters(list) {
+    const span = Math.max(1, T1 - TRUE0);
+    // 桶宽跟着放大走：缩略时 26 桶，放大 3.6 倍就是 ~90 桶。
+    // 早先放大到 1.45 以上就一刀切成「全部单颗」，737 个点立刻织成一张网——
+    // 放大之后应该是一簇一簇变细，直到细到单颗，而不是一步全散开。
+    const bucket = Math.max(DAY / 8, span / (26 * Math.max(1, cam.zoom)));
+    const map = new Map();
+    for (const n of list) {
+      if (n.kind === 'self') continue;
+      const k = n.kind + '|' + Math.floor((n.at - TRUE0) / bucket);
+      let c = map.get(k);
+      if (!c) { c = { kind: n.kind, k, at: 0, n: 0, x: 0, y: 0, atMin: n.at, atMax: n.at, best: '', bestScore: -1 }; map.set(k, c); }
+      c.n++; c.at += n.at; c.x += n.x; c.y += n.y;
+      if (n.at < c.atMin) c.atMin = n.at;
+      if (n.at > c.atMax) c.atMax = n.at;
+      // 留一句「这一团里最值得先说的一句」：悬停时用它代替光秃秃的数字。
+      // 打分只看两件事——固化过的判断优先，其次句子长的（信息多）。
+      if (n.text) {
+        const sc = (n.solid ? 100 : 0) + Math.min(60, n.text.length);
+        if (sc > c.bestScore) { c.bestScore = sc; c.best = n.text; }
+      }
+    }
+    const out = [...map.values()];
+    for (const c of out) { c.at /= c.n; c.x /= c.n; c.y /= c.n; c.r = 2.8 + 1.75 * Math.sqrt(c.n); }
+    return out;
+  }
+  function clustersNow(vis) {
+    // 判据换成「屏幕上此刻有多少颗」：放大之后屏幕外的都不算了，
+    // 视野里够稀就自动散成一颗一颗。簇只按时间分，一簇永远落在一个时间桶里。
+    const onScreenCount = vis.filter(onScreen).length;
+    // 放到最大（≥4.5 倍）一律散成单颗：用户的原话是「放到最大也点不到一个真实点」。
+    // 桶宽随 zoom 收窄，到这一档每桶只剩一两颗，散开也不会织成网。
+    if (cam.zoom >= 4.5) return null;
+    // 回放中不聚簇：一聚簇就会挂上数字、边也不画了，画风在播放中途变一次。
+    if (pbMode) return null;
+    // 开着体检叠层时也不聚簇：叠层要看的是「哪几颗」，一聚就只剩圈，叠层等于失效。
+    if (lensMode) return null;
+    return onScreenCount > CLUSTER_AT ? buildClusters(vis) : null;
+  }
+  function clusterHit(mx, my) {
+    const list = clustersNow(visibleNodes());
+    if (!list) return null;
+    let best = null, bd = 1e9;
+    for (const c of list) {
+      const [x, y] = [sx(c.x), sy(c.y)];
+      const d = Math.hypot(x - mx, y - my);
+      if (d < c.r + 6 && d < bd) { bd = d; best = c; }
+    }
+    return best;
+  }
+
+  // 悬停到一条线上：线是二次曲线，按 8 段采样算最近距离。
+  // 只在这几种情况下算——聚簇中、回放中、叠层里都不画线，也就没什么可指的。
+  function edgeHit(mx, my) {
+    if (pbMode || lensMode || clustersNow(visibleNodes())) return null;
+    if (V.edges.length > 2600) return null;   // 再多就别在每次移动时扫全表
+    const visId = new Set(visibleNodes().map((n) => n.id));
+    let best = null, bd = 7;
+    for (const e of V.edges) {
+      if (!visId.has(e.a) || !visId.has(e.b)) continue;
+      const A = nodeById(e.a), B = nodeById(e.b);
+      if (!A || !B) continue;
+      if (!Number.isFinite(sx(A.x)) || !Number.isFinite(sx(B.x))) continue;
+      const bow = e.kind === 'day' ? 0.12 : 0.26;
+      const x0 = sx(A.x), y0 = sy(A.y);
+      const x1 = sx(((A.x + B.x) / 2) * (1 + bow)), y1 = sy(((A.y + B.y) / 2) * (1 + bow));
+      const x2 = sx(B.x), y2 = sy(B.y);
+      if (Math.min(x0, x1, x2) > mx + 40 || Math.max(x0, x1, x2) < mx - 40) continue;
+      if (Math.min(y0, y1, y2) > my + 40 || Math.max(y0, y1, y2) < my - 40) continue;
+      for (let i = 1; i < 8; i++) {
+        const t = i / 8, u = 1 - t;
+        const px = u * u * x0 + 2 * u * t * x1 + t * t * x2;
+        const py = u * u * y0 + 2 * u * t * y1 + t * t * y2;
+        const d = Math.hypot(px - mx, py - my);
+        if (d < bd) { bd = d; best = e; }
+      }
+    }
+    return best;
+  }
+  const EDGE_WORD = {
+    revise: '改口链', conflict: '两条判断打架', about: '关于同一件事',
+    stance: '来自同一条立场', quote: '引用了同一个东西', day: '同一天想到的',
+    topic: '同一个话题', unsettled: '还没定下来', hearsay: '听来的话记在谁名下',
+  };
+  function zoomInto(c) {
+    // 一簇点一次往里走一层：3.6 → 5.7 → 8（滚轮上限 9）。
+    // 早先每次都是固定 3.6——点了第二簇还是停在同一层，永远走不到「散成单颗」。
+    const z = Math.min(8, Math.max(2.6, cam.zoom * 2.2));
+    cam.zoom = z;
+    cam.x = -c.x * z;
+    cam.y = -c.y * z;
+    clampCam();
+    requestDraw();
+  }
+
+  // 只在视口里画：放大之后 700 颗点大多在屏幕外，画它们纯属浪费
+  function onScreen(n) {
+    const [x, y] = posOf(n);
+    return Number.isFinite(x) && x > -90 && x < W + 90 && y > -90 && y < H + 90;
+  }
+
+  // ── 命中检测
+  function hit(mx, my) {
+    // 聚簇时盘上没有单颗点可点（画的是簇），别再返回一颗屏幕外的
+    if (clustersNow(visibleNodes())) return null;
+    let best = null, bd = 1e9;
+    for (const n of visibleNodes()) {
+      if (n.kind === 'said' && !fullMode) continue;
+      const [nx, ny] = posOf(n);
+      const dx = nx - mx, dy = ny - my;
+      const d = Math.hypot(dx, dy);
+      // 命中圈比画出来的点大一圈：点得到比点得准更重要
+      const rad = Math.max(11, 7.5 * Math.sqrt(0.6 + cam.zoom * 0.75));
+      if (d < rad && d < bd) { bd = d; best = n; }
+    }
+    return best;
+  }
+
+  // ── 交互
+  let dragging = false, lastX = 0, lastY = 0, moved = false;
+  // 触屏指针表：单指拖动沿用老逻辑，两指捏合走 pinch（2026-12-01）。
+  const touches = new Map();
+  let pinch = null;
+  function beginPinch() {
+    const [a, b] = [...touches.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (d < 10) return;
+    moved = true; dragging = false; cv.classList.remove('dragging');
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    // 用旧 zoom 把两指中点换成世界坐标，缩放后再把它钉回原位——和滚轮同一套算法
+    pinch = {
+      d, zoom: cam.zoom,
+      wx: ((mx - W / 2) / R - cam.x) / cam.zoom,
+      wy: ((my - H / 2) / R - cam.y) / cam.zoom,
+    };
+  }
+  function movePinch() {
+    if (!pinch || touches.size < 2) return;
+    const [a, b] = [...touches.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (!(d > 4)) return;
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    cam.zoom = Math.min(9, Math.max(0.30, pinch.zoom * (d / pinch.d)));
+    cam.x = (mx - W / 2) / R - pinch.wx * cam.zoom;
+    cam.y = (my - H / 2) / R - pinch.wy * cam.zoom;
+    clampCam();
+    requestDraw();
+  }
+  cv.addEventListener('pointerdown', (e) => {
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    // 抓指针：拖出去也能接着拖。合成出来的 pointer 事件（截图脚本、某些环境）
+    // 没有真实 pointerId，这里一抛会连带后面的按下逻辑一起中断，所以容错。
+    try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+    if (touches.size >= 2) { beginPinch(); return; }
+    dragging = true; moved = false; lastX = e.clientX; lastY = e.clientY;
+    cv.classList.add('dragging');
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch) { movePinch(); return; }
+    if (dragging) {
+      const dx = (e.clientX - lastX) / R, dy = (e.clientY - lastY) / R;
+      if (Math.abs(e.clientX - lastX) + Math.abs(e.clientY - lastY) > 2) moved = true;
+      cam.x += dx; cam.y += dy; clampCam();
+      lastX = e.clientX; lastY = e.clientY;
+      requestDraw();
+    } else {
+      mouseAt = [e.clientX, e.clientY];
+      const h = hit(e.clientX, e.clientY);
+      const cl = h ? null : clusterHit(e.clientX, e.clientY);
+      const eg = (h || cl) ? null : edgeHit(e.clientX, e.clientY);
+      if (h !== hover || cl !== hoverCl || eg !== hoverEdge) {
+        hover = h; hoverCl = cl; hoverEdge = eg; requestDraw();
+      }
+      cv.style.cursor = h || cl || eg ? 'pointer' : 'grab';
+    }
+  });
+  cv.addEventListener('pointercancel', (e) => {
+    touches.delete(e.pointerId);
+    if (touches.size < 2) pinch = null;
+    dragging = false; cv.classList.remove('dragging');
+  });
+  cv.addEventListener('pointerup', (e) => {
+    touches.delete(e.pointerId);
+    if (touches.size < 2) pinch = null;
+    // 捏合结束后还剩一根手指：只收掉拖动，别把它当成一次点击
+    if (touches.size > 0) { dragging = false; cv.classList.remove('dragging'); return; }
+    dragging = false; cv.classList.remove('dragging');
+    if (!moved) {
+      // 先看有没有点中一簇：点簇＝放大到那儿，不选任何一颗
+      const cl = clusterHit(e.clientX, e.clientY);
+      if (cl) {
+        if (guideOn) { guideOn = false; try { localStorage.setItem('fish-map-guide', '1'); } catch (err) { /* 存不了就算了 */ } }
+        zoomInto(cl);
+        return;
+      }
+      const h = hit(e.clientX, e.clientY);
+      picked = h;
+      showPanel(h);
+      // 点过任意一下就把三个引导圈收掉：它会挡着看她自己的图，教一次够了。
+      if (guideOn) {
+        guideOn = false;
+        try { localStorage.setItem('fish-map-guide', '1'); } catch (err) { /* 隐私模式里存不了，下次再教一遍 */ }
+      }
+      requestDraw();
+    }
+  });
+  cv.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const mx = e.clientX, my = e.clientY;
+    const f = Math.exp(-e.deltaY * 0.0016);
+    const nz = Math.min(9, Math.max(0.30, cam.zoom * f));
+    if (Math.abs(nz - cam.zoom) < 1e-4) return;   // 已经顶到头，画面别动
+    // 先把鼠标落点换算成世界坐标（用旧 zoom），换完 zoom 再用它把点钉回原位
+    const wxp = ((mx - W / 2) / R - cam.x) / cam.zoom;
+    const wyp = ((my - H / 2) / R - cam.y) / cam.zoom;
+    cam.zoom = nz;
+    cam.x = (mx - W / 2) / R - wxp * cam.zoom;
+    cam.y = (my - H / 2) / R - wyp * cam.zoom;
+    clampCam();
+    requestDraw();
+  }, { passive: false });
+
+  // 空格播放 / R 重置 / P 纯净 / Esc 退出纯净
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+    if (e.key === 'r' || e.key === 'R') {
+      cam.zoom = 1; cam.x = 0; cam.y = 0; cursor = V.meta.t1; syncBar(); requestDraw();
+    }
+    if (e.key === 'p' || e.key === 'P') { if (!isTyping(e.target)) setPure(!pureMode); }
+    if (e.key === 'Escape' && pureMode) setPure(false);
+  });
+
+  // 纯净模式：把所有界面层收起来，只留这张盘。
+  // 退出有三条路——按 Esc、再按一次 P、把鼠标移到下边缘把底栏叫回来再点「纯净」。
+  // 三条都给，是因为只给快捷键的话，第一次进来的人会以为卡住了。
+  let pureHideTimer = 0;
+  function setPure(on) {
+    pureMode = !!on;
+    document.body.classList.toggle('pure', pureMode);
+    if (pureMode) {
+      document.body.classList.remove('peek');
+      clearTimeout(pureHideTimer);
+      // 进来先亮 2.6 秒告诉人怎么出去，然后自己退
+      pureHideTimer = setTimeout(() => {
+        const h = document.getElementById('purehint');
+        if (h) h.style.opacity = '0';
+      }, 2600);
+    } else {
+      const h = document.getElementById('purehint');
+      if (h) h.style.opacity = '';
+      document.body.classList.remove('peek');
+    }
+    requestDraw();
+  }
+  function isTyping(el) {
+    if (!el) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || el.isContentEditable;
+  }
+  (function () {
+    const btn = document.getElementById('pure');
+    if (btn) btn.addEventListener('click', () => setPure(!pureMode));
+    // 纯净模式下把鼠标移到下边缘：底栏回来；移开 1.4 秒再收
+    let peekTimer = 0;
+    window.addEventListener('pointermove', (e) => {
+      if (!pureMode) return;
+      const nearBottom = e.clientY > window.innerHeight - 64;
+      if (nearBottom) {
+        clearTimeout(peekTimer);
+        document.body.classList.add('peek');
+      } else if (document.body.classList.contains('peek')) {
+        clearTimeout(peekTimer);
+        peekTimer = setTimeout(() => document.body.classList.remove('peek'), 1400);
+      }
+    }, { passive: true });
+  })();
+
+  // ── 面板：可以拖，也可以关；不然它总是压在右边那条线上
+  (function () {
+    const p = document.getElementById('panel');
+    const btn = document.getElementById('pclose');
+    let drag = false, ox = 0, oy = 0;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      p.classList.remove('on');
+      picked = null; requestDraw();
+    });
+    p.addEventListener('pointerdown', (e) => {
+      if (e.target === btn) return;
+      // 手机窄屏：面板是钉在底部的卡，拖它会跟抽屉打架，这一档不许拖（2026-12-01）
+      if (window.matchMedia('(max-width:700px)').matches) return;
+      // 点字段链接不该顺手把面板拖起来
+      if (e.target.closest && e.target.closest('.lnk')) return;
+      const r = p.getBoundingClientRect();
+      // 一旦拖过就改成 left/top 定位，right 会让它跟着窗口右边缘跑
+      p.style.left = r.left + 'px';
+      p.style.top = r.top + 'px';
+      p.style.right = 'auto';
+      drag = true; ox = e.clientX - r.left; oy = e.clientY - r.top;
+      p.classList.add('dragging');
+      p.setPointerCapture(e.pointerId);
+    });
+    p.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const maxL = innerWidth - p.offsetWidth - 8;
+      const maxT = innerHeight - p.offsetHeight - 8;
+      p.style.left = Math.max(8, Math.min(maxL, e.clientX - ox)) + 'px';
+      p.style.top = Math.max(8, Math.min(maxT, e.clientY - oy)) + 'px';
+    });
+    p.addEventListener('pointerup', () => { drag = false; p.classList.remove('dragging'); });
+    // 面板里的字能点（2026-11-27，用户 m05794）：点时间回到那一刻，点话题/人/来源就当搜它。
+    // 「走」的时候把时间轴也一起挪过去——否则面板说某条在 11.11，盘上却停在最后一天。
+    document.getElementById('pr').addEventListener('click', (e) => {
+      const a = e.target.closest ? e.target.closest('.lnk') : null;
+      if (!a) return;
+      e.stopPropagation();
+      const act = a.dataset.act;
+      const val = a.dataset.v || '';
+      if (act === 'search') {
+        // 点了就当「走」：面板收起来，让搜索结果落在干净的地方，不然两层浮层叠着。
+        p.classList.remove('on');
+        picked = null; requestDraw();
+        if (window.__MAPSEARCH) window.__MAPSEARCH(val);
+        return;
+      }
+      if (act === 'when') {
+        const at = Number(val);
+        if (!Number.isFinite(at)) return;
+        playing = false; playBtn.textContent = '▶';
+        cursor = Math.min(V.meta.t1, at + 800);
+        syncBar();
+        if (picked) window.__MAPFLASH = { id: picked.id, until: performance.now() + 2600 };
+        requestDraw();
+      }
+    });
+  })();
+
+  function showPanel(n) {
+    const p = document.getElementById('panel');
+    if (!n) { p.classList.remove('on'); return; }
+    p.classList.add('on');
+    // 面板盖住右边 348px。被盖住的点挪到面板左边一点点就够了——
+    // 早先的版本把它挪到「左半边正中」，一放大整张盘都被推出屏幕，
+    // 顺着线看下一个点的意思反而没了。
+    const panelW = 348 + 40;
+    if (sx(n.x) > W - panelW) {
+      const targetX = Math.max(120, W - panelW - 24);
+      cam.x = (targetX - W / 2) / R - n.x * cam.zoom;
+      clampCam();
+    }
+    document.getElementById('pk').textContent = (KIND_NAME[n.kind] || n.kind).toUpperCase();
+    document.getElementById('pt').textContent = n.text || '（没有正文）';
+    // 状态用胶囊写在最上面——光看图上「实心带白心」没人懂，得在这里说明白。
+    const tags = [];
+    let hint = '';
+    // 被推翻/被改写优先——一条已经否掉的判断，还挂着「已固化」会自相矛盾
+    if (n.verdict === 'refuted') {
+      tags.push(['refuted', '被推翻']);
+      hint = '这条后来被她自己否掉了，画面上带一道红斜杠。' + (n.solid ? '它此前是固化过的。' : '');
+    } else if (n.verdict === 'refined') {
+      tags.push(['refined', '被改写']);
+      hint = '这条后来被她改了说法，画面上带一个缺口。' + (n.solid ? '它此前是固化过的。' : '');
+    } else if (n.solid) {
+      tags.push(['solid', '已固化']);
+      hint = '图上那个大一号、中心发白的点，就是它：反复想起过，也验证过。';
+    }
+    if (n.stale) { tags.push(['stale', '快忘了']); hint = hint || '很久没再想起，正在往暗处退。'; }
+    if (n.kind === 'self') {
+      tags.push(['self', '她对自己的说法']);
+      hint = '这不是她记着的某件事，是她讲自己的方式。图上那一圈空心环就是它。';
+    }
+    if (n.unsettled) {
+      tags.push(['unsettled', '还没定下来']);
+      hint = (hint ? hint + ' ' : '') + '这条和另一条互相顶着，已经搁了十几天——她还没选边，所以外面套着一圈紫虚环。';
+    }
+    if (!tags.length && n.kind === 'belief') { tags.push(['plain', '平常的判断']); hint = '还没有被反复想起，也还没有被推翻。'; }
+    document.getElementById('ptags').innerHTML =
+      tags.map(([c, s]) => `<span class="${c}">${s}</span>`).join('') + (hint ? `<i>${hint}</i>` : '');
+    const rows = [];
+    const row = (k, v) => rows.push(`<div class="kv"><i>${escAttr(k)}</i><span>${escAttr(v)}</span></div>`);
+    // 能点的字做成链接（2026-11-27，用户 m05794）：点时间跳到那一刻，点话题/人/来源就当搜它。
+    // 面板因此从「看」变成「走」——看见一个陌生的名字，不用回到搜索框重打一遍。
+    // 字段名与值都过一遍转义：话题/来源本来就是她的话，里面出现 < > " 时
+    // 不转义会把这一行甚至面板后面的结构撕开（属性转义挡住了 data-v，正文没有）。
+    const link = (k, v, act, val, title) => rows.push(
+      `<div class="kv"><i>${escAttr(k)}</i><span class="lnk" data-act="${act}" data-v="${escAttr(val)}" title="${escAttr(title)}">${escAttr(v)}</span></div>`);
+    link('时间', dt(n.at), 'when', String(n.at), '跳到这一刻');
+    if (n.confidence != null) row('置信', `${(n.confidence * 100).toFixed(0)}%`);
+    if (n.mentions) row('被想起', `${n.mentions} 次`);
+    if (n.verified) row('被检验', `${n.verified} 次`);
+    if (n.topic) link('话题', n.topic, 'search', n.topic, '搜这个话题');
+    if (n.who) link('关于', n.who, 'search', n.who, '搜这个人');
+    if (n.from) link('来源', n.from, 'search', n.from, '搜这个来源');
+    if (n.judged) row('判断', `关于这个人的 ${n.judged} 条`);
+    document.getElementById('pr').innerHTML = rows.join('');
+    document.getElementById('pr').dataset.at = String(n.at);
+    document.getElementById('pr').dataset.id = n.id;
+    document.getElementById('plife').innerHTML = lifeOf(n);
+  }
+
+  // 一条判断的「生平」：哪一天长出来 → 被想起几次、被检验几次 → 后来有没有被推掉 →
+  // 现在还算不算数。四件事本来就散在几个字段里，连成一句话才看得出它活过多久。
+  function lifeOf(n) {
+    if (n.kind === 'self' || n.kind === 'material') return '';
+    const bits = [];
+    bits.push(`${dt(n.at)} 长出来`);
+    if (n.mentions) bits.push(`后来被想起 ${n.mentions} 次`);
+    if (n.verified) bits.push(`被检验 ${n.verified} 次`);
+    if (n.lastTouch && n.lastTouch - n.at > 86400000) bits.push(`最近一次是 ${dt(n.lastTouch)}`);
+    if (n.verdict === 'refuted') bits.push('后来被她自己推翻');
+    else if (n.verdict === 'refined') bits.push('后来被改过一次说法');
+    if (n.stale) bits.push('现在很久没再提起');
+    else if (n.active === false) bits.push('现在不在她心上');
+    else if (n.solid) bits.push('现在这条是稳的');
+    if (bits.length < 2) return '';
+    return `<i>这一条的一生</i>${bits.join(' · ')}`;
+  }
+
+  // ── 时间轴
+  const track = document.getElementById('track');
+  const fill = document.getElementById('fill');
+  const knob = document.getElementById('knob');
+  const tlabel = document.getElementById('tlabel');
+
+  function syncBar() {
+    const p = (cursor - V.meta.t0) / Math.max(1, V.meta.t1 - V.meta.t0);
+    fill.style.width = (p * 100) + '%';
+    knob.style.left = (p * 100) + '%';
+    tlabel.textContent = dshort(cursor) + ' · ' + visibleNodes().length + ' 条';
+  }
+
+  function seekFromEvent(e) {
+    const r = track.getBoundingClientRect();
+    const p = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    cursor = V.meta.t0 + p * (V.meta.t1 - V.meta.t0);
+    syncBar(); requestDraw();
+  }
+  track.addEventListener('pointerdown', (e) => {
+    seekFromEvent(e);
+    // 合成事件 / 触屏收尾时 pointerId 可能已经失效，捕获失败不该把拖动整段打断。
+    try { track.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+    const mv = (ev) => seekFromEvent(ev);
+    const up = () => { track.removeEventListener('pointermove', mv); track.removeEventListener('pointerup', up); };
+    track.addEventListener('pointermove', mv); track.addEventListener('pointerup', up);
+  });
+
+  const playBtn = document.getElementById('play');
+  function togglePlay() {
+    playing = !playing;
+    playBtn.textContent = playing ? '❚❚' : '▶';
+    if (playing && cursor >= V.meta.t1 - 1000) cursor = V.meta.t0;
+    syncBar(); requestDraw();
+    syncBar();
+  }
+  playBtn.addEventListener('click', togglePlay);
+
+  // ── 手机窄屏（2026-12-01）：常驻信息（概况/筛选/单位）收进底部三档抽屉。
+  //    只搬 DOM 节点，不复制——原来绑在这些节点上的监听、id 引用都照旧。
+  //    桌面档位一个字不动：这段只在 ≤700px 生效，改回宽屏会原样搬回去。
+  (function () {
+    const sheet = document.getElementById('msheet');
+    if (!sheet) return;
+    const narrow = window.matchMedia('(max-width:700px)');
+    const hud = document.getElementById('hud');
+    const paneOf = (k) => sheet.querySelector('.mpane[data-p="' + k + '"]');
+    const panes = { overview: paneOf('overview'), filter: paneOf('filter'), units: paneOf('units') };
+    let placed = false;
+    function momentsList() {
+      const box = document.createElement('div');
+      box.className = 'mmom';
+      const mom = (window.__VIEW__ && window.__VIEW__.meta && window.__VIEW__.meta.moments) || [];
+      if (!mom.length) return null;
+      const rows = mom.map((m) => {
+        const d = new Date(m.at);
+        return '<span><b>' + m.label + '</b><em>' + (d.getMonth() + 1) + '.' + d.getDate() + '</em></span>';
+      }).join('');
+      box.innerHTML = '<i>她走到这儿</i>' + rows;
+      return box;
+    }
+    function place() {
+      if (placed) return;
+      panes.overview.append(document.getElementById('stages'), document.getElementById('stats'),
+        document.getElementById('legend'));
+      const mom = momentsList();
+      // 左栏在窄屏被藏了，那七条「第一次」搬到这儿；空数据时整块不出现
+      if (mom) panes.overview.append(mom);
+      panes.filter.append(document.getElementById('lens'));
+      panes.units.append(document.getElementById('unitbtns'), document.getElementById('unitsub'));
+      const q = document.getElementById('mfindq');
+      if (q) q.placeholder = '搜一句话 / 一个人';
+      placed = true;
+    }
+    function restore() {
+      if (!placed) return;
+      const railgap = document.getElementById('railgap');
+      for (const id of ['stages', 'stats', 'lens']) hud.insertBefore(document.getElementById(id), railgap);
+      hud.append(document.getElementById('unitbtns'), document.getElementById('unitsub'));
+      document.body.insertBefore(document.getElementById('legend'), document.getElementById('bar'));
+      const q = document.getElementById('mfindq');
+      if (q) q.placeholder = '搜一句话 / 一个人（也能写 kind:判断 topic:梦）';
+      placed = false;
+    }
+    let cur = 'overview';
+    function show(p) {
+      cur = p;
+      document.body.classList.add('mopen');
+      for (const b of sheet.querySelectorAll('.mtabs button[data-p]')) b.classList.toggle('on', b.dataset.p === p);
+      for (const k of Object.keys(panes)) panes[k].classList.toggle('on', k === p);
+    }
+    function hide() { document.body.classList.remove('mopen'); }
+    for (const b of sheet.querySelectorAll('.mtabs button[data-p]')) {
+      b.addEventListener('click', () => {
+        const p = b.dataset.p;
+        if (document.body.classList.contains('mopen') && p === cur) { hide(); return; }
+        place(); show(p);
+      });
+    }
+    document.getElementById('mclose').addEventListener('click', hide);
+    function apply() {
+      if (narrow.matches) place();
+      else { hide(); restore(); }
+    }
+    apply();
+    if (narrow.addEventListener) narrow.addEventListener('change', apply);
+  })();
+
+  // ── 主循环
+  let raf = 0;
+  let idleTimer = 0;
+  // 每帧要花多久：EMA（指数滑动平均）跟着机器走。快机器上这套降帧只是「省电」，
+  // 慢机器 / 没吃到 GPU 的机器上要降得更狠——同一帧在软件光栅化里能贵到 4 倍。
+  let frameCost = 8;
+  // 最后一次「人动手」的时刻：指针、滚轮、键盘、触屏都算。空闲超过 1.2 秒就降帧。
+  let lastInputAt = performance.now();
+  for (const ev of ['pointermove', 'pointerdown', 'pointerup', 'wheel', 'keydown', 'touchstart']) {
+    window.addEventListener(ev, () => { lastInputAt = performance.now(); }, { passive: true, capture: true });
+  }
+  function requestDraw() {
+    if (window.__frozen) return;
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
+    if (!raf) raf = requestAnimationFrame(loop);
+  }
+  let lastT = performance.now();
+
+  function loop(now) {
+    raf = 0;
+    const dts = Math.min(64, now - lastT); lastT = now;
+    if (growT < 1) {
+      // 一打开就有一点底子（14%），再在 3.5 秒里平方加速长满
+      const raw = Math.min(1, (performance.now() - BOOT_AT) / 3500);
+      growT = 0.14 + 0.86 * raw * raw;
+    }
+    if (playing) {
+      const span = V.meta.t1 - V.meta.t0;
+      cursor += dts * (span / 11000) * pbSpeed;
+      if (cursor >= V.meta.t1) { cursor = V.meta.t1; playing = false; settleAt = performance.now(); playBtn.textContent = '▶'; }
+      syncBar();
+    }
+    // 光标一动，左下那排阶段名跟着亮（内部有 lastStage 守卫，没换段不碰 DOM）
+    refreshStage();
+    draw();
+    drawHolo();
+    // 这一帧花了多久（含绘制，不含排下一帧）：跟着机器走，别拿同一套帧率套所有机器。
+    frameCost = frameCost * 0.85 + (performance.now() - now) * 0.15;
+    if (/static/i.test(location.href)) { window.__frozen = 1; return; }
+    if (document.hidden) return;
+    // 她在呼吸、粒子在动，所以不能让画面彻底停下；但也不必按屏幕刷新率画满 60–144 帧。
+    // 三档：有人动手/正在播放/刚播完 900ms → 满帧；安静 1.2 秒后按机器能力降；安静 8 秒后再降。
+    // 「风扇狂转」的主因就是原来空闲时也一直 requestAnimationFrame 空转（实测主线程 100%）。
+    // 只改「多久画一次」，画面本身一笔没减：一动鼠标立刻回到满帧。
+    const idleMs = now - lastInputAt;
+    const busy = playing || settleNow || idleMs < 1200;
+    if (busy) requestDraw();
+    else {
+      // 一帧超过 20ms 说明这台机器（或这条渲染路径）已经吃力：基础档从 20 降到 12，
+      // 深空闲从 8 降到 5。这个阈值是「60fps 的一半」，慢机器上省下来的是实打实的功耗。
+      const slow = frameCost > 20;
+      const fps = idleMs < 8000 ? (slow ? 12 : 20) : (slow ? 5 : 8);
+      idleTimer = setTimeout(() => { raf = 0; requestDraw(); }, 1000 / fps);
+    }
+  }
+
+  // ── 初始化
+  resize(); syncBar();
+  {
+  }
+  // 标题底下那一行写「谁的」：有名字就写「× 的记忆图」，没有就只写「记忆图」。
+  // 分享出去时，别人第一眼要知道这是谁的盘——名字为空时不硬凑，留一个干净的名词。
+  const whoEl = document.getElementById('who');
+  if (whoEl) whoEl.textContent = (V.meta.name ? V.meta.name + ' 的' : '') + '记忆星图';
+  // 分享页那枚小签：谁做的、哪天生成的。摆在右下角，不占主视觉。
+  // 名字已经写在大标题上了，这里不再重复，留「dsh-fish · 11.27 生成」。
+  {
+    const at = document.getElementById('credit-at');
+    if (at) {
+      const g = V.meta.generatedAt ? new Date(V.meta.generatedAt) : null;
+      at.textContent = g ? `${g.getMonth() + 1}.${g.getDate()} 生成` : '';
+    }
+  }
+  const c = V.meta.counts;
+  // 一只手数得过来的事才摆出来。四个 0 并排不是仪表盘，是「还没开始」——
+  // 第 3 天打开时先说清楚「她还没长出这么多」，别让人以为哪里坏了。
+  {
+    const rows = [
+      ['判断', c.belief || 0],
+      ['听说的事', c.heard || 0],
+      ['对人的了解', c.person || 0],
+      ['立场', c.stance || 0],
+      ['固化', V.meta.solid || 0],
+      ['已推翻', V.nodes.filter((n) => n.verdict === 'refuted').length],
+    ].filter(([, v]) => v > 0);
+    document.getElementById('stats').innerHTML = rows.length
+      ? rows.map(([k, v]) => `<span>${k} <b>${v}</b></span>`).join('')
+      : '还没有能数的';
+  }
+
+  document.getElementById('unitbtns').innerHTML =
+    `<button data-u="auto" class="on">自动</button><button data-u="week">周</button>` +
+    `<button data-u="month">月</button><button data-u="season">季</button><button data-u="year">年</button>`;
+
+  // 体检叠层：三颗钮带数字（数字跟着回放时刻现算，跟 decayOf 同一套判据）。
+  // 点一下「只剩这一类」，再点一下放开——不另开一页，就在这张图上做减法。
+  const lensBox = document.getElementById('lens');
+  function lensCounts() {
+    let fade = 0, refuted = 0;
+    const conf = new Set();
+    for (const e of V.edges) {
+      if (e.kind === 'conflict' || e.kind === 'unsettled') { conf.add(e.a); conf.add(e.b); }
+    }
+    for (const n of V.nodes) {
+      if (n.kind === 'self') continue;
+      if (n.at > cursor) continue;
+      if (decayOf(n) >= 0.5) fade++;
+      if (n.verdict === 'refuted') refuted++;
+    }
+    return { fade, refuted, conflict: conf.size };
+  }
+  function refreshLens() {
+    const n = lensCounts();
+    lensBox.querySelector('[data-l=fade] b').textContent = n.fade;
+    lensBox.querySelector('[data-l=refuted] b').textContent = n.refuted;
+    lensBox.querySelector('[data-l=conflict] b').textContent = n.conflict;
+    for (const b of lensBox.querySelectorAll('button')) {
+      b.classList.toggle('on', b.dataset.l === lensMode);
+    }
+  }
+  lensBox.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    lensMode = lensMode === b.dataset.l ? '' : b.dataset.l;
+    refreshLens(); requestDraw();
+  });
+  refreshLens();
+
+  // 阶段带那排字：不快照、也不改画法，点一下把时间轴挪到那一段的起点。
+  // 「你现在在哪一段」跟着 cursor 亮一颗——回放时它会自己往后走。
+  const stageBox = document.getElementById('stages');
+  const SN = ['信任', '自主', '主动', '整合'];
+  const SB = [0, 0.27, 0.54, 0.87];
+  function stageIndex() {
+    const p = Math.min(1, Math.max(0, (cursor - TRUE0) / (GROW * DAY)));
+    return p < 0.27 ? 0 : p < 0.54 ? 1 : p < 0.87 ? 2 : 3;
+  }
+  let lastStage = -1;
+  function refreshStage() {
+    if (!stageBox) return;
+    // 走到结尾＝看的是全局，不是落在「整合」这一段里，四段都不该亮。
+    const si = cursor >= T1 - 1 ? -1 : stageIndex();
+    if (si === lastStage) return;          // 每帧都会来问一次，没换段就别动 DOM
+    lastStage = si;
+    for (const b of stageBox.querySelectorAll('button')) {
+      b.classList.toggle('on', Number(b.dataset.st) === si);
+    }
+  }
+  if (stageBox) {
+    // 点一下跳到那段开头；再点同一段就回到全局（跳到末尾＝现在的全貌）。
+    // 上一版只能往前跳，想回全貌还得自己把进度条拖到底——用户 m06596 说这不顺手。
+    let stagePick = -1;          // 上一次点的是哪一段；-1 = 没跳过
+    stageBox.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      const i = Number(b.dataset.st) || 0;
+      playing = false;
+      playBtn.textContent = '▶';
+      if (stagePick === i) {
+        stagePick = -1;
+        cursor = T1;             // 回到结尾＝全局全貌
+      } else {
+        stagePick = i;
+        cursor = Math.min(T1, TRUE0 + SB[i] * GROW * DAY);
+      }
+      syncBar();
+      refreshStage();
+      requestDraw();
+    });
+  }
+  refreshStage();
+
+  // 倍速：1× / 2× / 4×。回放快慢只影响 cursor 推进，不影响画法。
+  const spdBox = document.getElementById('spd');
+  spdBox.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    pbSpeed = Number(b.dataset.s) || 1;
+    for (const x of spdBox.querySelectorAll('button')) x.classList.toggle('on', x === b);
+  });
+
+  // 导出当前视图：把画布、标题、规模、图例、署名合成一张 PNG。
+  // 不用 toDataURL 直接给 canvas——那是一张只有图、没有上下文的图，贴出去没人知道是什么颜色代表什么。
+  const shotBtn = document.getElementById('shot');
+  shotBtn.addEventListener('click', () => {
+    const HEAD = 54, FOOT = 46;
+    const out = document.createElement('canvas');
+    out.width = cv.width; out.height = cv.height + (HEAD + FOOT) * DPR;
+    const g2 = out.getContext('2d');
+    g2.fillStyle = '#05070d'; g2.fillRect(0, 0, out.width, out.height);
+    g2.drawImage(cv, 0, HEAD * DPR);
+    g2.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    const d = new Date(cursor);
+    const ds = `${d.getFullYear()}.${d.getMonth() + 1}.${d.getDate()}`;
+    const cnt = visCount();
+    const gen = V.meta.generatedAt ? new Date(V.meta.generatedAt) : null;
+    const genDs = gen ? `${gen.getMonth() + 1}.${gen.getDate()} 生成` : '';
+
+    // 头：谁的星图 + 规模。右上角、以及「第 N 天」那一行都去掉——
+    // 一张分享图上的字越少越好认，天数在环上本来就有。
+    g2.fillStyle = 'rgba(4,8,15,1)';
+    g2.fillRect(0, 0, W, HEAD);
+    g2.textAlign = 'left';
+    g2.font = '13px ' + FONT;
+    g2.fillStyle = 'rgba(226,241,255,.94)';
+    const who = (V.meta.name ? V.meta.name + ' 的' : '') + '记忆星图';
+    g2.fillText(who, 24, 25);
+    g2.font = '10.5px ' + FONT;
+    g2.fillStyle = 'rgba(150,183,214,.78)';
+    g2.fillText(`跨度 ${V.meta.days} 天 · 节点 ${V.nodes.length} · 连线 ${V.edges.length}`, 24, 42);
+
+    // 底：图例（只列盘上真有的）+ 署名与只读说明
+    g2.fillStyle = 'rgba(4,8,15,1)';
+    g2.fillRect(0, H, W, FOOT);
+    g2.textAlign = 'left';
+    g2.font = '10.5px ' + FONT;
+    let lx = 24;
+    const kinds = [];
+    for (const n of V.nodes) {
+      if (n.kind === 'self' || n.kind === 'said' || n.at > cursor) continue;
+      if (!kinds.includes(n.kind)) kinds.push(n.kind);
+    }
+    for (const k of kinds) {
+      const s = V.sectors.find((x) => x.key === k);
+      if (!s) continue;
+      g2.fillStyle = s.color;
+      g2.beginPath(); g2.arc(lx + 3, H + 23, 3, 0, Math.PI * 2); g2.fill();
+      g2.fillStyle = 'rgba(170,199,228,.86)';
+      g2.fillText(s.label, lx + 12, H + 27);
+      lx += 12 + g2.measureText(s.label).width + 16;
+    }
+    g2.textAlign = 'right';
+    g2.fillStyle = 'rgba(140,175,210,.62)';
+    g2.fillText('dsh-fish' + (genDs ? ' · ' + genDs : ''), W - 24, H + 27);
+
+    const a = document.createElement('a');
+    a.download = `记忆星图-${ds.replace(/\./g, '')}.png`;
+    a.href = out.toDataURL('image/png');
+    a.click();
+  });
+
+  function visCount() {
+    return V.nodes.filter((n) => n.kind !== 'self' && n.at <= cursor).length;
+  }
+
+  // 规模现在跟标题、分类排在左上同一列里：一行写完，不再单独占右上角。
+  {
+    const spanEl = document.getElementById('spanline');
+    if (spanEl) {
+      spanEl.innerHTML = `跨度 <b>${V.meta.days}</b> 天 · 节点 <b>${V.nodes.length}</b> · 连线 <b>${V.edges.length}</b>`;
+    }
+  }
+
+  const legend = document.getElementById('legend');
+  legend.innerHTML = '';
+
+  if ((V.nodes || []).some((n) => n.unsettled)) {
+    legend.insertAdjacentHTML('beforeend',
+      '<span><i style="background:transparent;border:1px dashed #b79dff"></i>还没定下来</span>');
+  }
+  if ((V.edges || []).some((e) => e.kind === 'conflict')) {
+    legend.insertAdjacentHTML('beforeend',
+      '<span><i style="background:#ff9a5c;box-shadow:0 0 8px rgba(255,154,92,.7)"></i>两条判断打架</span>');
+  }
+  if ((V.meta.absences || []).length) {
+    legend.insertAdjacentHTML('beforeend',
+      '<span><i style="background:rgba(200,228,255,.55);box-shadow:0 0 8px rgba(200,228,255,.5)"></i>你不在的那几天</span>');
+  }
+  // 图例只解释图上真有的东西。空盘上摆六种点，等于六次「你没有」。
+  for (const [k, name] of Object.entries(KIND_NAME)) {
+    if (k === 'said') continue;
+    if (!(V.nodes || []).some((n) => n.kind === k)) continue;
+    legend.insertAdjacentHTML('beforeend',
+      `<span><i style="background:${KIND_COLOR[k]};box-shadow:0 0 8px ${KIND_COLOR[k]}"></i>${name}</span>`);
+  }
+  const hasSolid = (V.nodes || []).some((n) => n.solid);
+  const hasRefuted = (V.nodes || []).some((n) => n.verdict === 'refuted');
+  if (hasSolid || hasRefuted) {
+    legend.insertAdjacentHTML('beforeend',
+      `<span style="color:#8fb4d0">｜</span>` +
+      (hasSolid ? '<span>实心大点＝固化</span>' : '') +
+      (hasRefuted ? '<span>红斜杠＝被推翻</span>' : ''));
+  }
+  if (!legend.children.length) {
+    legend.insertAdjacentHTML('beforeend', '<span style="color:#6f8aa4">还没有能画成点的东西</span>');
+  }
+
+  // 第一次打开、盘上东西还少：给三个引导圈。教一次够了——点过任意一下就把这记号写进本地。
+  {
+    const few = (V.nodes || []).filter((n) => n.kind !== 'self' && n.kind !== 'said').length < 12;
+    let seen = false;
+    try { seen = !!localStorage.getItem('fish-map-guide'); } catch (err) { seen = false; }
+    guideOn = few && !seen;
+  }
+
+  // 节点少的时候盘上自动只看最近几天；这颗小钮把它放开，看整段。
+  {
+    const chip = document.createElement('button');
+    chip.id = 'winchip';
+    chip.type = 'button';
+    document.getElementById('unitsub').after(chip);
+    const paint = () => {
+      chip.classList.toggle('on', !!WIN);
+      chip.textContent = WIN ? `只看最近 ${WIN.days} 天 · 放开看全部` : '';
+    };
+    chip.addEventListener('click', () => {
+      if (!WIN) return;
+      WIN = null;
+      layoutNodes();
+      rings = buildRings();
+      document.getElementById('unitsub').textContent = ringLabel();
+      paint();
+      requestDraw();
+    });
+    paint();
+  }
+
+  // 入场后统一一次重绘
+  if (!/static/i.test(location.href)) growT = 0;
+  // static 模式（截图/导出）必须同步画一次：headless 下 rAF 不保证跑，
+  // 只排一帧再等，截图时画布还是空的。
+  ready = true;
+  if (/static/i.test(location.href)) { growT = 1; draw(); drawHolo(); window.__frozen = 1; }
+  if (/showpanel/i.test(location.href)) { const n0 = V.nodes.find((n) => n.unsettled) || V.nodes.find((n) => n.kind === 'self') || V.nodes.find((n) => n.solid && !n.verdict) || V.nodes[0]; if (n0) showPanel(n0); }
+  else requestDraw();
+  setTimeout(() => { document.getElementById('hint').style.opacity = 0; }, 7000);
+/* memory-search:begin */
+  // —— 搜索：工具条最右边一个输入框，打字就在下面列结果，点/回车把那一条调出来。
+  // 放在「全貌 / 体检」那颗胶囊里，不新开一块浮层：这一页顶上只有一条工具带，
+  // 多一个框就多一层要维护的层级；而且搜的是图里的东西，长在图上最顺。
+  (function () {
+    window.__SEARCH_WIRED__ = 1;
+    // 跳过去之后要「亮一下」：这一条得交给外层画布去圈，所以挂在 window 上——
+    // 本段是内层 IIFE，这里的变量 draw() 看不见。
+    const tabs = document.getElementById('tabs');
+    if (!tabs || !Array.isArray(V.nodes)) return;
+
+    const box = document.createElement('div');
+    box.id = 'mfind';
+    box.innerHTML = '<input id="mfindq" type="text" placeholder="搜一句话 / 一个人（也能写 kind:判断 topic:梦）" autocomplete="off" spellcheck="false" aria-label="搜索记忆">';
+    tabs.appendChild(box);
+    const q = box.querySelector('input');
+
+    const drop = document.createElement('div');
+    drop.id = 'mfindr';
+    document.body.appendChild(drop);
+
+    // 索引只建一次：节点（判断 / 听说的 / 人 / 看过 / 她对自己的说法）+ 传记刻度。
+    // 刻度不是节点，搜到了就只把时间挪过去。
+    const KIND = { belief: '判断', heard: '听说的事', person: '对人的了解', stance: '立场', said: '没认领的原话', material: '看过的东西', self: '她对自己的说法' };
+    const IDX = [];
+    for (const n of V.nodes) {
+      if (!n || !n.text) continue;
+      IDX.push({ at: n.at || 0, kind: KIND[n.kind] || n.kind || '一条', kindName: KIND[n.kind] || n.kind || '',
+        topic: n.topic || '', who: n.who || '', verdict: n.verdict || '', text: String(n.text),
+        meta: [n.topic, n.who, n.from].filter(Boolean).join(' '), n });
+    }
+    for (const m of (V.meta && V.meta.moments) || []) {
+      if (!m) continue;
+      IDX.push({ at: m.at || 0, kind: '年表', kindName: '年表', topic: '', who: '', verdict: '', text: String(m.label || '') + (m.sub ? ' · ' + m.sub : ''), meta: String(m.text || ''), m });
+    }
+
+    const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (k) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[k]));
+
+    // 结果里只截命中点附近那一段，不然长句的第一行永远是「……」
+    function snip(t, needle) {
+      const i = t.toLowerCase().indexOf(needle);
+      if (i < 0) return esc(t.slice(0, 86)) + (t.length > 86 ? '…' : '');
+      const from = Math.max(0, i - 24);
+      const to = Math.min(t.length, i + needle.length + 64);
+      return (from > 0 ? '…' : '') + esc(t.slice(from, i)) + '<mark>' + esc(t.slice(i, i + needle.length)) + '</mark>' +
+        esc(t.slice(i + needle.length, to)) + (to < t.length ? '…' : '');
+    }
+
+    // 小语法：`kind:判断` / `topic:梦` / `who:时梦尘` / `verdict:refuted` /
+    // `before:11.1` / `after:11.1` / `in:11`（某个月）/ `in:11.1..11.20`（区间）可以叠加，
+    // 剩下的字还是当正文找。不给语法时行为跟以前一模一样。
+    const FILTER_RE = /\b(kind|topic|who|verdict|before|after|in):([^\s]+)/gi;
+    function parseQuery(raw) {
+      const s = String(raw || '');
+      const filters = [];
+      let rest = s.replace(FILTER_RE, (m, k, v) => { filters.push([k.toLowerCase(), v]); return ' '; });
+      return { filters, words: rest.trim() };
+    }
+
+    // verdict 的说法：refuted＝她推翻过的、refined＝改过说法的、plain/ok＝现在还算数的
+    function verdictHit(v, want) {
+      const w = String(want || '').toLowerCase();
+      const got = String(v || '').toLowerCase();
+      if (w === 'refuted' || w === '推翻' || w === '被推翻') return got === 'refuted';
+      if (w === 'refined' || w === '改口' || w === '改过') return got === 'refined';
+      if (w === 'plain' || w === 'ok' || w === '正常' || w === '还算数') return got !== 'refuted' && got !== 'refined';
+      return got.includes(w);
+    }
+
+    // in: 三种写法：`11`（那个月）、`11.1`（那一天）、`11.1..11.20`（区间）
+    function inHit(at, v) {
+      const s = String(v || '');
+      if (s.indexOf('..') >= 0) {
+        const [a, b] = s.split('..');
+        const ta = dayOf(a), tb = dayOf(b);
+        if (!Number.isFinite(ta) || !Number.isFinite(tb)) return true;
+        return at >= Math.min(ta, tb) && at <= Math.max(ta, tb) + DAY;
+      }
+      if (/^\d{1,2}$/.test(s)) {
+        const mo = Number(s);
+        if (mo < 1 || mo > 12) return true;
+        return new Date(at).getMonth() + 1 === mo;
+      }
+      const t = dayOf(s);
+      if (!Number.isFinite(t)) return true;
+      return at >= t && at < t + DAY;
+    }
+
+    function find(raw) {
+      const { filters, words } = parseQuery(raw);
+      const needle = words.toLowerCase();
+      if (!needle && !filters.length) return [];
+      const out = [];
+      for (const it of IDX) {
+        // 先过语法；`before:` 用「点自己的时间」比，方便「11.1 之前的判断」这种问法。
+        let ok = true;
+        for (const [k, v] of filters) {
+          const low = v.toLowerCase();
+          if (k === 'kind') {
+            if (!String(it.kindName || it.kind || '').toLowerCase().includes(low)) { ok = false; break; }
+          } else if (k === 'topic') {
+            if (!String(it.topic || '').toLowerCase().includes(low)) { ok = false; break; }
+          } else if (k === 'who') {
+            if (!String(it.who || '').toLowerCase().includes(low)) { ok = false; break; }
+          } else if (k === 'verdict') {
+            if (!verdictHit(it.verdict, v)) { ok = false; break; }
+          } else if (k === 'in') {
+            if (!inHit(it.at, v)) { ok = false; break; }
+          } else if (k === 'before' || k === 'after') {
+            const t = dayOf(v);
+            if (!Number.isFinite(t)) continue;
+            if (k === 'before' && it.at >= t) { ok = false; break; }
+            if (k === 'after' && it.at <= t) { ok = false; break; }
+          }
+        }
+        if (!ok) continue;
+        const t = it.text.toLowerCase();
+        const m = it.meta.toLowerCase();
+        let s = 0;
+        if (needle) {
+          const at = t.indexOf(needle);
+          if (at >= 0) s = at === 0 ? 100 : 70;
+          if (m && m.indexOf(needle) >= 0) s = Math.max(s, 55);
+          if (!s) continue;
+          s += Math.min(20, 300 / (it.text.length + 30));   // 同样命中，短的那条更像在说这件事
+        } else {
+          s = 40;                                          // 只有语法：按时间新的在前
+        }
+        out.push({ it, s });
+      }
+      out.sort((a, b) => b.s - a.s || b.it.at - a.it.at);
+      return out;
+    }
+
+    // `11.1` / `2026-11-01` / `11-01` 都认，用来给 before/after 比时间。
+    function dayOf(v) {
+      const m = String(v).match(/^(\d{1,2})[.\/-](\d{1,2})$/);
+      if (m) {
+        let best = NaN;
+        for (const n of (window.__VIEW__ && window.__VIEW__.nodes) || []) {
+          const d = new Date(n.at);
+          if (d.getMonth() + 1 === +m[1] && d.getDate() === +m[2]) best = Math.max(best || 0, n.at);
+        }
+        return best;
+      }
+      const ms = Date.parse(v);
+      return Number.isFinite(ms) ? ms : NaN;
+    }
+
+    let hits = [], sel = -1;
+    const MAX = 12;
+
+    function place() {
+      const r = box.getBoundingClientRect();
+      const w = Math.min(520, Math.max(340, innerWidth - 40));
+      drop.style.width = w + 'px';
+      drop.style.left = Math.max(12, Math.min(innerWidth - w - 12, r.left)) + 'px';
+      drop.style.top = (r.bottom + 8) + 'px';
+    }
+
+    function render() {
+      const needle = q.value.trim();
+      if (!needle) { hits = []; sel = -1; drop.classList.remove('on'); return; }
+      const all = find(needle);
+      hits = all.slice(0, MAX);
+      if (!hits.length) {
+        drop.innerHTML = '<div class="empty">没找到「' + esc(needle) + '」——只搜她记着的话、听说的、看过的，不搜语气。</div>';
+      } else {
+        drop.innerHTML = hits.map((h, i) => (i === sel ? '<div class="r on" data-i="' + i + '">' : '<div class="r" data-i="' + i + '">') +
+          '<b>' + esc(h.it.kind) + '</b><span class="d">' + dshort(h.it.at) + '</span>' +
+          '<p>' + snip(h.it.text, needle.toLowerCase()) + '</p></div>').join('') +
+          (all.length > MAX ? '<div class="more">还有 ' + (all.length - MAX) + ' 条，再打一两个字收窄</div>' : '');
+      }
+      place();
+      drop.classList.add('on');
+    }
+
+    function hide() {
+      drop.classList.remove('on');
+      sel = -1;
+    }
+    function close() {
+      hide();
+      q.blur();
+    }
+
+    // 跳过去：时间游标挪到那一刻，那一点被选中（它和它连着的线会亮），右边面板摊开原文
+    function go(i) {
+      const h = hits[i];
+      if (!h) return;
+      const it = h.it;
+      const mapBtn = document.querySelector('#tabs button[data-v="map"]');
+      if (mapBtn && !mapBtn.classList.contains('on')) mapBtn.click();
+      playing = false;
+      playBtn.textContent = '▶';
+      cursor = Math.min(V.meta.t1, Math.max(V.meta.t0, it.at + 800));
+      syncBar();
+      if (it.n) {
+        const n = it.n;
+        picked = n;
+        showPanel(n);
+        window.__MAPFLASH = { id: n.id, until: performance.now() + 2600 };
+        // 图上点太密时，它此刻被裹在一团簇里：光有圈不够，得把它放到能看清的地方。
+        // 放大到 5 倍是「一律散成单颗」那一档，跳过去正好能指着它。
+        if (clustersNow(visibleNodes())) {
+          cam.zoom = 5;
+          cam.x = -n.x * cam.zoom;
+          cam.y = -n.y * cam.zoom;
+          clampCam();
+        }
+        const p = posOf(n);
+        if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) {
+          if (p[0] < 40 || p[0] > W - 40 || p[1] < 90 || p[1] > H - 110) { cam.zoom = Math.max(1, Math.min(cam.zoom, 1.4)); }
+        }
+      } else {
+        picked = null;
+        showPanel(null);
+      }
+      requestDraw();
+      close();
+    }
+
+    q.addEventListener('input', () => { sel = -1; render(); });
+    q.addEventListener('focus', () => { if (q.value.trim()) render(); });
+    q.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;   // 拼音还没上屏：回车是在挑字，不是要跳
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!hits.length) return;
+        sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + hits.length) % hits.length;
+        render();
+        const on = drop.querySelector('.r.on');
+        if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest' });
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        go(sel < 0 ? 0 : sel);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        hide();   // 只收起来，光标还留在框里，接着改一个字就行
+      }
+    });
+
+    drop.addEventListener('pointerdown', (e) => {
+      const r = e.target.closest && e.target.closest('.r');
+      if (!r) return;
+      e.preventDefault();
+      go(Number(r.dataset.i));
+    });
+    // 点别处收起来（点地图也一样：那一击本来就该落到图上）
+    document.addEventListener('pointerdown', (e) => {
+      if (!drop.classList.contains('on')) return;
+      if (box.contains(e.target) || drop.contains(e.target)) return;
+      drop.classList.remove('on');
+    });
+    // 「/」或 Ctrl+K 直接开搜：这一页没有别的输入框，不会打断打字
+    window.addEventListener('keydown', (e) => {
+      const t = e.target;
+      const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+      if (typing) return;
+      if (e.key === '/' || ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K'))) {
+        e.preventDefault();
+        q.focus();
+        q.select();
+      }
+    });
+    window.addEventListener('resize', () => { if (drop.classList.contains('on')) place(); });
+    // 面板里的字也能点（2026-11-27，用户 m05794）：点「话题 记忆」就当搜它，
+    // 点时间就跳到那一刻。面板因此从「看」变成「走」，找细节不用回到搜索框重打。
+    window.__MAPSEARCH = (text) => {
+      const t = String(text || '').trim();
+      if (!t) return;
+      q.value = t;
+      sel = -1;
+      find();
+      render();
+      q.focus();
+      q.setSelectionRange(t.length, t.length);
+    };
+
+    const hint = document.getElementById('hint');
+    if (hint) hint.textContent = hint.textContent.replace('点一个点看原文', '点一个点看原文 · 按 / 搜');
+  })();
+  /* memory-search:end */
+})();
+
+</script>
+<script>
+(function () {
+  window.__TABS_WIRED__ = 1;
+  var V = window.__VIEW__ || { nodes: [], edges: [], meta: {} };
+  var H = window.__HEALTH__ || null;
+  var tabs = document.getElementById('tabs');
+  var pane = document.getElementById('healthpane');
+  var groups = document.getElementById('hgroups');
+  var stats = document.getElementById('hstats');
+  var now = Date.now();
+  var DAY = 86400000;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"]/g, function (k) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[k];
+    });
+  }
+
+  // 和图上同一套淡忘算法（主脚本在闭包里，这里照抄一份，按此刻算而不是按回放位置）
+  function decayOf(n) {
+    if (!n || n.verdict === 'refuted') return 0;
+    if (n.kind === 'person' || n.kind === 'stance') return 0;
+    var last = Math.max(n.at || 0, n.lastTouch || 0);
+    var age = now - last;
+    if (age <= 0) return 0;
+    var span = Math.max(1, (V.meta.t1 || now) - (V.meta.t0 || now));
+    var horizon = Math.max(14 * DAY, span * 0.45);
+    return Math.min(1, age / horizon);
+  }
+
+  function since(n) {
+    var last = Math.max(n.at || 0, n.lastTouch || 0);
+    var d = Math.floor((now - last) / DAY);
+    return d > 0 ? d + ' 天没再想起' : '今天还在';
+  }
+
+  var NODE = {};
+  (V.nodes || []).forEach(function (n) { NODE[n.id] = n; });
+  function textOf(id) { var n = NODE[id]; return n ? String(n.text || '') : String(id || ''); }
+  function cut(s, n) { s = String(s || ''); n = n || 60; return s.length > n ? s.slice(0, n) + '…' : s; }
+
+  var GROUP_SHOWN = 8;
+
+  function groupBox(title, rows, emptyText, unit) {
+    var box = '<div class="grp' + (rows.length ? '' : ' empty') + '">';
+    box += '<button class="gh">' + esc(title) + ' <span class="num">' + rows.length +
+      (unit || '') + '</span><span class="caret">›</span></button><div class="gl">';
+    if (!rows.length) {
+      box += '<div class="why">' + esc(emptyText) + '</div>';
+    } else {
+      for (var i = 0; i < Math.min(rows.length, GROUP_SHOWN); i++) box += '<div class="line">' + rows[i] + '</div>';
+      if (rows.length > GROUP_SHOWN) {
+        box += '<div class="why">还有 ' + (rows.length - GROUP_SHOWN) + ' 条，按淡掉的先后排在后面。</div>';
+      }
+    }
+    return box + '</div></div>';
+  }
+
+  function renderGroups() {
+    var forgetting = (V.nodes || [])
+      .filter(function (n) { return decayOf(n) > 0.5; })
+      .map(function (n) { return { n: n, d: decayOf(n) }; })
+      .sort(function (a, b) { return b.d - a.d; })
+      .map(function (x) { return '· ' + esc(cut(x.n.text, 52)) + ' <span class="why">（' + since(x.n) + '）</span>'; });
+
+    var refuted = (V.nodes || [])
+      .filter(function (n) { return n.verdict === 'refuted'; })
+      .map(function (n) { return '· ' + esc(cut(n.text, 72)) + ' <span class="why">（被后来的话推翻）</span>'; });
+
+    var pairs = [], seen = {};
+    (V.edges || []).forEach(function (e) {
+      if (e.kind !== 'conflict' && e.kind !== 'unsettled') return;
+      var k = [e.a, e.b].sort().join('|');
+      if (seen[k]) return;
+      seen[k] = 1;
+      pairs.push('「' + esc(cut(textOf(e.a), 40)) + '」／「' + esc(cut(textOf(e.b), 40)) + '」');
+    });
+
+    groups.innerHTML =
+      '<div class="lede">这张图能回答三件事：她这周<b>记住</b>了什么、<b>忘了</b>什么、哪两句在<b>打架</b>。' +
+      '下面就是这三类里的具体条目；再往下那一段是原来的体检数字。</div>' +
+      '<div class="why" style="margin:0 0 4px">图上正在往外飘的、被划掉的、连不成一条的，就是下面这几组。点开看具体是哪几句。</div>' +
+      groupBox('快忘了的', forgetting, '暂时没有——都还在近处。') +
+      groupBox('被推翻的', refuted, '暂时没有——没有哪句被后来的话推翻。') +
+      groupBox('互相矛盾的', pairs, '暂时没有——没有两句同时挂着、说不清哪个算数。');
+  }
+
+  function line(html) { return '<div class="line">' + html + '</div>'; }
+  function sub(html) { return '<div class="why">' + html + '</div>'; }
+  function h3(t) { return '<h3>' + esc(t) + '</h3>'; }
+  function num(v) { return '<span class="num">' + esc(v) + '</span>'; }
+
+  // 数字照抄插件里原来那块体检面板，一个都不少；只是换到页面里排版。
+  function renderStats() {
+    if (!H) {
+      stats.innerHTML = '<div class="line">这一页没带出体检数据。回插件里再点一次「打开记忆图」。</div>';
+      return;
+    }
+    var g = H.guards || {}, rv = H.revises || {}, st = H.stock || {}, sp = H.speech || {}, pe = H.people || {};
+    var s = '';
+
+    s += h3('账本');
+    s += line('· 记录 ' + num((H.events || 0) + ' 条') + '（含系统自己记的账），跨 ' + num((H.days || 0) + ' 天') +
+      '；她的看法 ' + num((H.beliefs || 0) + ' 条') + '，其中记得最牢的 ' + num((H.solid || 0) + ' 条'));
+
+    s += h3('这一周');
+    s += line('· 拦下 ' + num((g.rewrite || 0) + ' 次') + '想把她改成别人的话、' + num((g.secret || 0) + ' 次') + '想骗走你的密码');
+    s += line('· 她改了 ' + num((rv.week || 0) + ' 次') + '主意（补一句 ' + num((rv.refined || 0) + ' 次') +
+      '、推翻自己 ' + num((rv.refuted || 0) + ' 次') + '）');
+    s += line('· 同一件事，她一天里两次反着说：' + num((H.flips || 0) + ' 次'));
+    s += line('· 短句里的套话：聊天 ' + num(((st.chat && st.chat.hit) || 0) + '/' + ((st.chat && st.chat.total) || 0)) +
+      '，评论 ' + num(((st.comment && st.comment.hit) || 0) + '/' + ((st.comment && st.comment.total) || 0)));
+    s += line('· 她说了 ' + num((sp.total || 0) + ' 句') + '话，其中 ' + num((sp.anchored || 0) + ' 句') + '指到了具体的东西');
+    s += line('· 开头是「我看了…」「我刷到…」的：' + num((sp.openers || 0) + ' 句'));
+    s += line('· 「回到原话」那张卡出了 ' + num((sp.quoteCards || 0) + ' 次'));
+
+    // 认识人那几个数：全 0 时整段不摆。
+    if (Number(pe.ownerJudged || 0) + Number(pe.met || 0) > 0) {
+      s += h3('人');
+      s += line('· 写到你名下的判断 ' + num((pe.ownerJudged || 0) + ' 条') + '；另外见过 ' + num((pe.met || 0) + ' 个人') +
+        '，其中 ' + num((pe.judged || 0) + ' 个') + '她写过判断');
+    }
+    if (Number(pe.herWords || 0) + Number(pe.othersWords || 0) > 0) {
+      if (!s.includes('写到你名下的判断')) s += h3('人');
+      s += line('· 群里留下的话：她说的 ' + num((pe.herWords || 0) + ' 条') + '、别人说的 ' + num((pe.othersWords || 0) + ' 条'));
+    }
+    if (Number(pe.drifts || 0) + Number(pe.unsettled || 0) > 0) {
+      if (!s.includes('写到你名下的判断') && !s.includes('群里留下的话')) s += h3('人');
+      s += line('· 同一个人的说法变过 ' + num((pe.drifts || 0) + ' 处') + '，一直没定 ' + num((pe.unsettled || 0) + ' 处'));
+    }
+    var bv = H.beliefView;
+    if (bv) {
+      if (!s.includes('写到你名下的判断') && !s.includes('群里留下的话') && !s.includes('同一个人的说法')) s += h3('人');
+      s += line('· 判断分给谁：写到人身上 ' + num((bv.person || 0) + ' 条') + '，关于世界 ' + num((bv.world || 0) + ' 条') +
+        '（这一段摆出来 ' + num((bv.shown || 0) + ' 条') + '，最多 ' + num((bv.max || 0) + ' 条') + '）');
+    }
+
+    // 2026-12-01（用户 m01484）：归属看着别扭的条——只读，不改图也不改账本。
+    var at = H.attribution || [];
+    if (at.length) {
+      s += h3('归属看着别扭的');
+      s += line('· 下面这几条已经挂在某人名下，但同一句话里的线索指向另一个人。只列出来，图上和账本都没动。');
+      for (var q = 0; q < at.length; q++) {
+        s += sub('　「' + esc(cut(at[q].text, 50)) + '」 · ' + esc(at[q].why || ''));
+      }
+    }
+
+    s += h3('快忘的 / 快定的');
+    var stale = H.stale || [], near = H.nearSolid || [];
+    if (stale.length) {
+      s += line('· ' + num((H.staleDays || 21) + ' 天') + '以上没再提起或检验、眼下没固定的，列出 ' + num(stale.length + ' 条'));
+      for (var i = 0; i < stale.length; i++) {
+        s += sub('　「' + esc(cut(stale[i].text, 60)) + '」' + (stale[i].days != null ? ' · ' + esc(stale[i].days + ' 天没再提起或检验') : ''));
+      }
+    }
+    if (near.length) {
+      s += line('· 快固定下来的，列出 ' + num(near.length + ' 条'));
+      for (var j = 0; j < near.length; j++) {
+        s += sub('　「' + esc(cut(near[j].text, 60)) + '」 · 被提起 ' + esc(near[j].mentions) + ' 次，被检验 ' + esc(near[j].verified) + ' 次');
+      }
+    }
+
+    var bt = H.byType || [];
+    if (bt.length) {
+      s += h3('记录构成');
+      s += line('· ' + esc(bt.map(function (b) { return b.type + ' ' + b.count; }).join(' · ')));
+    }
+
+    s += '<div class="why" style="margin-top:18px">体检只看账本，不评价对错。两句话对不上不是错误——都可能是她当时真心这么想；快忘掉也不代表不重要，只是还没被反复提起或检验。</div>';
+    stats.innerHTML = s;
+  }
+
+  function show(v) {
+    var bs = tabs.querySelectorAll('button');
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle('on', bs[i].dataset.v === v);
+    var health = v === 'health';
+    pane.classList.toggle('on', health);
+    if (health) { renderGroups(); renderStats(); }
+  }
+
+  tabs.addEventListener('click', function (e) {
+    var b = e.target.closest('button');
+    if (b) show(b.dataset.v);
+  });
+
+  groups.addEventListener('click', function (e) {
+    var gEl = e.target.closest('.gh');
+    if (gEl && !gEl.parentNode.classList.contains('empty')) gEl.parentNode.classList.toggle('open');
+  });
+})();
+</script>
+</body></html>

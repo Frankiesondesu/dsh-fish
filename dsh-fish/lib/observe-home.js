@@ -13,6 +13,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { readEvents, paths } from './store.js'
 import { claimBridgeSession, releaseBridgeSession } from './bridgeclaim.js'
+import { setRetiredSessions } from './claim.js'
 import { loadConfig, updateConfig, dateKey } from './settings.js'
 import { selfPronounOf, fillSelf } from './selfpronoun.js'
 // fork.31：观测台一律走缓存版派生（真账本 ~2s/次）。
@@ -20,10 +21,11 @@ import { deriveSelf, deriveSelfCached } from './derive.js'
 import { sayToHer } from './say.js'
 import { readInbox, markRead, writeInboxFile } from './inbox.js'
 import { avatarFile, avatarInfo, saveAvatar, removeAvatar } from './avatar.js'
-import { describeState, resetAll } from './reset.js'
+import { describeState, markRetired, retiredSessionIds } from './reset.js'
+import { armPending, attemptPending, cancelPending, clearPending, pendingSummary } from './reset-pending.js'
 import { applyHandover, hasOwnStart, IMPORT_TEMPLATE } from './import.js'
 import { bridgeUrl } from './bridgeserve.js'
-import { readHomeRecord, retireHomeSessions } from './retire.js'
+import { otherHomeSessionIds, readHomeRecord } from './retire.js'
 import { bootstrapHome, homeStatus, wakeIfBlank, rotateTalkSession } from './home.js'
 import { selfDocStatus, refreshSelfDoc } from './selfdoc.js'
 import { ensureDataReadme } from './readme.js'
@@ -79,6 +81,8 @@ export function createBridgeHandlers(env) {
       title: body.title,
       guest: body.guest,
       owner: body.owner,
+      // 2026-12-03（用户 m04727）：桥标明「这条是他转来的」，只影响标记与渲染。
+      relay: body.relay,
       log: flog('info'),
     })
     if (r?.ok && delivery.id) markDelivered(delivery.id)
@@ -185,7 +189,8 @@ export function buildHomeRoutes(env, bridgeHandlers) {
       const url = new URL(req.url ?? '/', 'http://x')
       const limit = Math.min(500, Number(url.searchParams.get('limit') ?? 200) || 200)
       const box = await readInbox(root, { limit })
-      await writeInboxFile(root, { limit: 60 }).catch(() => null)
+      // 2026-12-02（issue #184 第四条）：把刚读到的这份传进去，别再读一遍事件流。
+      await writeInboxFile(root, { limit: 60, box }).catch(() => null)
       send(res, 200, box)
     }],
 
@@ -293,7 +298,7 @@ export function buildHomeRoutes(env, bridgeHandlers) {
         const { events } = await readEvents(root).catch(() => ({ events: [] }))
         const blocked = hasOwnStart(events)
         const { config } = await loadConfig(root).catch(() => ({ config: null }))
-        const model = deriveSelfCached(events, { growthDays: config?.growthDays })
+        const model = deriveSelfCached(events, { growthDays: config?.growthDays, owner: config?.owner })
         return send(res, 200, {
           canImport: !blocked,
           reason: blocked ? '她已经有自己的起点了。想换成别人养的那一位，先重置成新的一局。' : '',
@@ -332,7 +337,7 @@ export function buildHomeRoutes(env, bridgeHandlers) {
     ['/reset', async (req, res) => {
       if (req.method === 'GET') {
         const info = await describeState(root)
-        return send(res, 200, { ...info, root })
+        return send(res, 200, { ...info, root, pending: pendingSummary(root) })
       }
       if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
       const body = await readBody(req)
@@ -340,12 +345,39 @@ export function buildHomeRoutes(env, bridgeHandlers) {
       let b = {}
       try { b = JSON.parse(body || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
       if (b.confirm !== 'reset') return send(res, 400, { error: '要带 confirm:"reset"' })
+      // 2026-11-28（外部报告）：先写意向书，再当场试搬。
+      // 为什么要先写：运行中插件的日志 / 压力缓存 / 心跳（instance.json）/ 自动备份
+      // 都可能正开着 root 里的文件，Windows 上父目录 rename 会 EPERM。意向书存在
+      // root 之外，搬不成也留着，下次 boot() 第一行兑现（那一刻没有写入者）。
+      // 旧会话的登记（home.json）就在 root 里，搬走之后读不到了一并记进意向书。
       const home = await readHomeRecord(root)
-      const r = /** @type {any} */ (await awayFromBeat(() => resetAll(root)))
-      if (!r.ok) return send(res, 409, { ok: false, error: r.why })
+      const before = await describeState(root)
+      // 2026-12-01（外部反馈）：家门口那条之外，群房/私聊房、桥的会话、没认领的会话
+      // 也都住着上一局的话。先收 id，写进意向书——搬不成时下次启动也照样归档。
+      const extra = await otherHomeSessionIds(root).catch(() => [])
+      armPending({ root, expect: before, retire: home, extra })
+      const r = /** @type {any} */ (await awayFromBeat(() => attemptPending({
+        root,
+        ctx,
+        log: flog('info'),
+      })))
+      if (!r.ok) {
+        // 失败三处都要留痕：日志（原来这里只 send，日志里一个字都没有）、
+        // 意向书（下次启动继续）、回执（界面把它显示在卡片里，不是页顶）。
+        flog('warn')(`重开没搬成（${r.code || '?'}）：${r.why || ''}；已排到下次启动，root=${root}`)
+        return send(res, 200, {
+          ok: false,
+          pending: true,
+          code: r.code || '',
+          error: r.why || '没搬成',
+          note: `这一刻有文件正被读写，没搬成${r.code ? `（${r.code}）` : ''}。已经排好：下次启动 DSH 时会先搬。想现在生效，就完全退出 DSH 再打开。`,
+          pendingInfo: pendingSummary(root),
+        })
+      }
       try { await fs.promises.mkdir(root, { recursive: true }) } catch { /* ignore */ }
       await reclaimTenant()
-      const retired = /** @type {any} */ (await retireHomeSessions(ctx, { root, home, log: flog('info') }))
+      // 旧会话已经由 attemptPending 归档（它拿的是意向书里的快照）；这里不再重复调。
+      const retired = /** @type {any} */ (r.retired ?? { ok: true, archived: [], failed: [], why: '' })
       const { config: cfg } = await loadConfig(root)
       const fresh = /** @type {any} */ (await bootstrapHome(ctx, /** @type {any} */ ({
         root,
@@ -356,6 +388,14 @@ export function buildHomeRoutes(env, bridgeHandlers) {
       const woke = fresh.ok
         ? await wakeIfBlank(ctx, /** @type {any} */ ({ sessionId: fresh.sessionId, root, log: flog('info'), freshOnly: !fresh.reused, verify: true }))
         : { woke: false }
+      // 搬完了：意向书收掉（boot 看到 done 也会收，这里收得更早一点）。
+      clearPending()
+      // 2026-12-01：把旧房间记成「上一局的会话」，并当场灌给认领判据——不用等重启，
+      // 桥下一秒拿着老 sessionId 再投也认不回来。归档失败的那几条也记上。
+      try {
+        await markRetired(root, [...(retired.archived ?? []), ...(retired.failed ?? []), ...extra])
+        setRetiredSessions(await retiredSessionIds(root))
+      } catch { /* 记不上只影响挡旧会话，不影响这一局已经开好 */ }
       send(res, 200, {
         ok: true,
         movedTo: r.movedTo,
@@ -368,6 +408,24 @@ export function buildHomeRoutes(env, bridgeHandlers) {
             ? '旧的一切已经封存，旧会话移进「已归档」。新的一局已经开好；点一下「叫醒大肥鱼」，侧栏里才会出现那条会话。'
             : '状态库已封存，新的一局也开好了；只有旧会话没全收进「已归档」。点一下「叫醒大肥鱼」，侧栏里才会出现会话。')
           : '状态库已封存，但新会话没建出来（重启 DSH 会自动建）。',
+      })
+    }],
+
+    ['/reset/cancel', async (req, res) => {
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
+      const body = await readBody(req)
+      /** @type {Record<string, any>} */
+      let b = {}
+      try { b = JSON.parse(body || '{}') } catch { return send(res, 400, { error: 'body 不是合法 JSON' }) }
+      if (b.confirm !== 'reset') return send(res, 400, { error: '要带 confirm:"reset"' })
+      const out = cancelPending({ root })
+      if (!out.ok) return send(res, 409, { ok: false, error: out.why || '没取消成' })
+      flog('info')(`重开意向撤销（removed=${out.removed}）`)
+      send(res, 200, {
+        ok: true,
+        removed: out.removed === true,
+        pending: pendingSummary(root),
+        note: out.removed ? '已取消，什么都没动。' : '没有排着的重开。',
       })
     }],
 

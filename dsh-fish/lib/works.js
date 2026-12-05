@@ -34,6 +34,7 @@ import { readFile, copyFile, mkdir, rm, stat, realpath } from 'node:fs/promises'
 import { paths, readJson, writeAtomic, mutateJson } from './store.js'
 import { dateKey } from './settings.js'
 import { clipText, cleanText } from './clip.js'
+import { logQuotaSkip } from './quota.js'
 
 /** 名字最多四十个字。再长列表里就摆不下了。 */
 export const WORK_TITLE_MAX = 40
@@ -205,9 +206,9 @@ function sane(raw) {
   return { version: 1, items }
 }
 
-export async function readWorks(root) {
+export async function readWorks(root, { readOnly = false } = {}) {
   try {
-    return sane(await readJson(worksFile(root), null))
+    return sane(await readJson(worksFile(root), null, { repair: !readOnly }))
   } catch {
     return sane(null)
   }
@@ -218,8 +219,8 @@ function byUpdated(a, b) {
 }
 
 /** 全部，最近的在前。 */
-export async function worksOf(root) {
-  const db = await readWorks(root)
+export async function worksOf(root, opts = {}) {
+  const db = await readWorks(root, opts)
   return db.items.slice().sort(byUpdated)
 }
 
@@ -351,6 +352,7 @@ function fileText({ title, intent, version, at, body }) {
  * @param {string} [o.basedOn] 也可以给 id
  * @param {string[]} [o.refs] 做它的时候她说的那几句话（事件 id）
  * @param {boolean} [o.newName] 改版时顺手换个名字（默认不换）
+ * @param {boolean} [o.reopen] 改一件已经收尾/放下的东西时，把它重新开成在做（默认不重开）
  * @param {number} [o.versionsPerDay] 一天最多几版（含当天第一版）；不给就用老默认 2
  * @param {boolean} [o.keepVersions] 每一版都留着（默认 true）；false = 只留最后一版
  * @param {number} [o.now]
@@ -364,6 +366,7 @@ export async function makeWork(root, {
   basedOn = '',
   refs = [],
   newName = false,
+  reopen = false,
   versionsPerDay = WORK_VERSIONS_PER_DAY,
   keepVersions = true,
   now = Date.now(),
@@ -420,6 +423,7 @@ export async function makeWork(root, {
       n + daysOn(it).filter((d) => d === dk).length
     ), 0)
     if (versionsToday >= versionsCap) {
+      logQuotaSkip('work', { used: versionsToday, cap: versionsCap, root })
       out = {
         ok: false,
         note: parent
@@ -428,7 +432,7 @@ export async function makeWork(root, {
       }
       return
     }
-    if (!parent) {
+    if (!parent || (reopen && parent.state !== 'wip')) {
       const wip = fresh.items.filter((it) => it.state === 'wip')
       if (wip.length >= WORK_WIP_MAX) {
         out = {
@@ -438,6 +442,12 @@ export async function makeWork(root, {
         return
       }
     }
+
+    // 改一件已经收起来的（收尾 or 放下）：默认**保持原状态**。
+    // 「重新登记成品」「只改一句说明」都不是重开——主人让重存一张图，不该把收尾冲掉，
+    // 更不该让叫醒时又说「还没弄完」（2026-12-04，issue #204）。要真重开由调用方给 reopen。
+    const wasClosed = parent?.state === 'done' || parent?.state === 'dropped'
+    const keptState = wasClosed && !reopen ? parent.state : ''
 
     const version = parent ? versionOf(parent) + 1 : 1
     const workId = parent ? parent.id : `w-${at}-${Math.random().toString(16).slice(2, 6)}`
@@ -469,7 +479,7 @@ export async function makeWork(root, {
         title: finalTitle,
         intent: aim || item?.intent || '',
         kind,
-        state: 'wip',
+        state: keptState || 'wip',
         updatedAt: at,
         day: item?.day || dk,
         line: oneLine(body) || `（${KIND_TEXT[kind] || KIND_TEXT.file}）`,
@@ -483,6 +493,13 @@ export async function makeWork(root, {
       // 老账第一次记时，原来那几版按 versions 现算补进 revDays，不迁移文件。
       next.rev = version - 1
       next.revDays = [...daysOn(item), dk]
+      // 重开时那三个收尾字段要一起清掉：wip 配着 finishedAt 是账面自相矛盾，
+      // 谁读到都会以为「收过尾又还在弄」（2026-12-04，issue #204）。保持原状态时一个都不动。
+      if (!keptState && wasClosed) {
+        next.finishedAt = 0
+        next.droppedAt = 0
+        next.droppedReason = ''
+      }
       return next
     }
 
@@ -501,8 +518,10 @@ export async function makeWork(root, {
           ok: true,
           id: workId,
           version,
-          state: 'wip',
-          note: `《${finalTitle}》改了第 ${version} 版。`,
+          state: keptState || 'wip',
+          note: keptState
+            ? `《${finalTitle}》换了第 ${version} 版。这件是收起来的，这次只算重新登记，没有重开。`
+            : `《${finalTitle}》改了第 ${version} 版。`,
         }
         return
       }
@@ -615,8 +634,8 @@ export async function readWorkText(root, { title = '', id = '', version = 0 } = 
 }
 
 /** 给界面用：标题、第几版、状态、一句话、有没有新的。 */
-export async function listWorks(root, { limit = WORK_LIST_MAX } = {}) {
-  const items = await worksOf(root)
+export async function listWorks(root, { limit = WORK_LIST_MAX, readOnly = false } = {}) {
+  const items = await worksOf(root, { readOnly })
   return items.slice(0, Math.max(1, Math.min(WORK_LIST_MAX, Number(limit) || WORK_LIST_MAX))).map((it) => ({
     id: it.id,
     title: it.title,
@@ -634,8 +653,8 @@ export async function listWorks(root, { limit = WORK_LIST_MAX } = {}) {
 }
 
 /** 状态页那一栏：一共几件、第一件、最近一件。 */
-export async function worksSummary(root) {
-  const items = await worksOf(root)
+export async function worksSummary(root, opts = {}) {
+  const items = await worksOf(root, opts)
   const kept = items.filter((it) => it.state !== 'dropped')
   const first = kept.length ? kept[kept.length - 1] : null
   const latest = kept.length ? kept[0] : null
@@ -670,6 +689,11 @@ export async function worksForDesk(root, { now = Date.now() } = {}) {
     wip: {
       id: wipItem.id,
       title: wipItem.title,
+      // issue #190（2026-12-01）：桌上只回标题，回读时就只剩「东西的名字」。
+      // 《面包剑，九格》这个名字被压回「剑」，做过的九帧排成一页变成「我折过剑」，
+      // 看过的那条视频也挤进同一层。intent 是她当时自己写下的「想做成什么样」，
+      // 一起摆回去，标题才有第二层意思——这里只回原话，不改写、不判断。
+      intent: String(wipItem.intent ?? '').trim(),
       stale: touched < at - WORK_DESK_DAYS * DAY,
       kind: wipItem.kind || 'text',
     },

@@ -163,16 +163,18 @@
           // issue #32：`counts.utterance` 含对话行（flags 带 uncommitted），把它们减掉之后
           // 才是「她自己写下、不是答他的话」的句数；那些行单列成「聊天」。
           rowTip('互动计数', `说 ${Math.max(0, (s.counts.utterance ?? 0) - (s.counts.chat ?? 0))} · 改口 ${s.counts.revise} · 拒绝 ${s.counts.refusal} · 重聚 ${s.counts.reunion}${s.counts.chat ? ` · 聊天 ${s.counts.chat}` : ''}`, S('说=她写过几句自己的判断（含留话）；改口=按照规则推翻或修正历史认知并指明改的是哪条（确认还成立也算一次）；拒绝=她明确登记拒绝过什么；重聚=久别之后她自己写下的感受。聊天=对话里她回你的话，单列，不算进「说」。')),
-          s.quality ? h('div', { style: { marginTop: '4px', marginBottom: '2px' } },
+          // 2026-12-04（issue #184）：这一块由「状态」页签自己取（/quality）。
+          // 退回到 s.quality 只是兜底——老数据、离线回放里它还可能挂在 state 上。
+          ((qv) => (qv ? h('div', { style: { marginTop: '4px', marginBottom: '2px' } },
             h('div', {
               style: { display: 'flex', gap: '8px', alignItems: 'baseline', fontSize: '13px', marginBottom: '5px' },
             },
               h('span', { style: { opacity: 0.65, flex: '0 0 auto', minWidth: '84px' } }, '判断漂移'),
               h('span', { style: { flex: '1', opacity: 0.8 } }, QUALITY_TITLE,
                 h('span', { title: QUALITY_HELP, style: { opacity: 0.45, marginLeft: '5px', cursor: 'help' } }, 'ⓘ'))),
-            rowTip('稳定', qStability(s.quality.stability), stabilityTip(s.quality.stability)),
-            rowTip('一致', qConsistency(s.quality.consistency), CONSISTENCY_HELP),
-            rowTip('新鲜', qNovelty(s.quality.novelty), NOVELTY_HELP)) : null) : null,
+            rowTip('稳定', qStability(qv.stability), stabilityTip(qv.stability)),
+            rowTip('一致', qConsistency(qv.consistency), CONSISTENCY_HELP),
+            rowTip('新鲜', qNovelty(qv.novelty), NOVELTY_HELP)) : null))(quality ?? s.quality)) : null,
 
         // ---- 规则（R3，2026-10-24） ----
         // 这一块**只读 + 裁决**：没有新建、没有编辑。
@@ -251,7 +253,7 @@
           '醒来通常带一张事件卡。定时醒来取「每天定时醒几次」和「每天几张事件卡」里小的；主动搭话另算，不占这个数。这是上限，不是保证：没有可出的事、或落点太靠后，可能少醒一次。',
           h('div', { className: 'grid2' },
             Num({ label: '每天定时醒几次', value: wakes, onChange: setWakes, min: 0, max: 12, unit: '次',
-              hint: S('只限定时醒来（含空醒）。你手动叫醒会记一次、挤掉后面的定时醒来，但手动本身随时能按（每天醒 0 次时除外）。0 为关掉定时醒来，右上角「现在叫醒大肥鱼」也叫不醒；直接跟她说话不受影响。范围 0–12：每醒一次都是一次模型调用，开得越密越慢、越费钱；醒来时段只有 3 小时，12 次已经接近每 15 分钟一次。') }),
+              hint: S('只限定时醒来（含空醒）。你手动叫醒会记一次、挤掉后面的定时醒来，但手动本身随时能按（每天醒 0 次时除外）。0 为关掉定时醒来，右上角「现在叫醒大肥鱼」也叫不醒；直接跟她说话不受影响。范围 0–12：每醒一次都是一次模型调用，开得越密越慢、越费钱。醒来时段有几段时，这几下会按段长分到各段里——两段都开、次数却只有 1，就只会醒在其中一段。') }),
             Num({ label: '每天几张事件卡', value: eventsPerDay, onChange: setEventsPerDay, min: 0, max: 12, unit: '张',
               hint: S('只限定时醒来；和「每天定时醒几次」取小的（两个都调大才有效）。0 为关掉定时醒来，手动按钮也叫不醒；直接跟她说话不受影响。范围 0–12。') }),
             Num({ label: '对话停下来多久才叫醒', value: quietMin, onChange: setQuietMin, min: 0, max: 60, unit: '分钟',
@@ -259,8 +261,36 @@
             Sel({ label: '每天问题卡数', value: questionsPerDay, onChange: setQuestionsPerDay, options: [0, 1, 2, 3, 4, 5, 6],
               fmt: (v) => (Number(v) === 0 ? '0 张 · 不出问题卡' : `${v} 张`),
               hint: S('每天最多几张问答类事件卡；她向你提请求的卡不归它管。') }),
-            TimeRange({ label: S('她醒着的时间段'), from: wakeFrom, to: wakeTo, onFrom: setWakeFrom, onTo: setWakeTo,
-              hint: S('只在这段里自己醒：定时醒来、空醒、主动搭话都算。过了结束时间，她不会再自己醒；你发消息、有人 @ 她、你按「叫醒」，任何时间都能把她叫醒。开始和结束不能相同。') }))),
+            // 醒来时段可以有多段（2026-11-30，用户 m01985）：有人的作息是
+            // 「中午醒一段、晚上醒一段」。段与段之间她不会自己醒，定时醒来按段长
+            // 分配，所以两段都要至少留够醒一次的时长。
+            h('div', { className: 'fld' },
+              h('div', { className: 'fl' },
+                h('span', { className: 'flabel' }, S('她醒着的时间段')),
+                h('span', { className: 'fhint' }, S('只在这些段里自己醒：定时醒来、空醒、主动搭话都算。可以加几段——中午一段、晚上一段；段与段之间她不会自己醒。过了结束时间，她不会再自己醒；你发消息、有人 @ 她、你按「叫醒」，任何时间都能把她叫醒。每段的开始和结束不能相同，最多 4 段。'))),
+              (Array.isArray(wakeSegs) ? wakeSegs : []).map((seg, i) => h('div', { key: `wake-${i}`, style: { display: 'flex', gap: '8px', alignItems: 'flex-start' } },
+                h('div', { style: { flex: '1' } },
+                  TimeRange({
+                    label: (Array.isArray(wakeSegs) && wakeSegs.length > 1) ? `第 ${i + 1} 段` : '',
+                    from: seg[0],
+                    to: seg[1],
+                    onFrom: (v) => setWakeSegAt(i, 0, v),
+                    onTo: (v) => setWakeSegAt(i, 1, v),
+                  })),
+                (Array.isArray(wakeSegs) && wakeSegs.length > 1)
+                  ? h('button', {
+                      className: 'ghost',
+                      style: { marginTop: '22px' },
+                      onClick: () => setWakeSegs((list) => list.filter((_, j) => j !== i)),
+                    }, '删掉这段')
+                  : null)),
+              (Array.isArray(wakeSegs) && wakeSegs.length < 4)
+                ? h('button', {
+                    className: 'ghost',
+                    style: { marginTop: '6px' },
+                    onClick: () => setWakeSegs((list) => [...list, ['12:00', '14:00']]),
+                  }, '再加一段')
+                : null))),
         // 说话（1.0，用户 m04784）：把两件跟「她怎么说话」有关的事放到一处。
         // 「纠正鱼八股」是强行约束说话方式，和「不硬性规定她怎么说」的规矩相冲突，
         // 所以默认关、标实验性，文案必须直说。
@@ -295,7 +325,7 @@
             Num({ label: '安静多久才搭话', value: proactiveIdle,
               onChange: pickProactiveIdle,
               min: QUIET_MINUTES[0], max: QUIET_MINUTES[1], unit: '分钟',
-              hint: S('离上一句话（你的或她的）不到这么多分钟，她不会开口。10 分钟–24 小时；她真的开了口之后重新计时，空醒只隔 30 分钟。') })),
+              hint: S('离上一句话（你的或她的）不到这么多分钟，她不会开口。10 分钟–24 小时；她真的开了口之后重新计时。空醒隔 30 分钟，醒了只做了件事、没跟你说话隔 60 分钟。') })),
           adv('高级',
             Text({ label: '发话工具', value: proactiveTools, wide: true,
               placeholder: '工具名，逗号分隔；不填就只认正文',

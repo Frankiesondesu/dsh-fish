@@ -72,7 +72,7 @@ test('服务端有 /paths，客户端不再自己拼路径', () => {
   assert.equal(CLIENT.includes('joinPath('), false)
   // 也不许再把日志目录印在页面上
   assert.equal(CLIENT.includes('logTail.dir'), false)
-  assert.ok(CLIENT.includes("jget('/paths')"))
+  assert.ok(CLIENT.includes("get('/paths', setDataPaths)"))
   assert.ok(CLIENT.includes('复制数据文件夹路径'))
 })
 

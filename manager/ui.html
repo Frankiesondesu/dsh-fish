@@ -332,6 +332,7 @@
     <div class="spacer"></div>
     <div class="bulk">
       <button class="primary" id="stalebtn" data-stale disabled>重启待重启</button>
+      <button class="primary" data-all="minimal" title="只起 DSH / LuckyLillia / QQ 桥；跳过话轮、全双工、查看器。够她在 QQ 上说话。">最小启动</button>
       <button class="primary" data-all="start">全部启动</button>
       <button data-all="restart">全部重启</button>
       <button class="danger" data-all="stop">全部停止</button>
@@ -594,8 +595,9 @@ async function act(key, action, name) {
 }
 
 async function actAll(action) {
-  const label = { start: '全部启动', stop: '全部停止', restart: '全部重启' }[action] || action;
-  if (action !== 'start' && !confirm(label + '？\n\n这会动到所有服务（DSH 重启会断她会话）。')) return;
+  const label = { minimal: '最小启动', start: '全部启动', stop: '全部停止', restart: '全部重启' }[action] || action;
+  // 两种启动都不确认：最小启动只「拉起缺的那几项」，不动在跑的，也不关任何东西。
+  if (action !== 'start' && action !== 'minimal' && !confirm(label + '？\n\n这会动到所有服务（DSH 重启会断她会话）。')) return;
   busy = label;
   render();
   try {

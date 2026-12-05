@@ -22,9 +22,18 @@
 import { appendEvent, readEvents } from './store.js'
 import { hearMark, setHearMark } from './home.js'
 import { loadConfig } from './settings.js'
+import { isDigestEvent, looksLikeSystemHeard } from './schema.js'
+import { withoutRejectedHeard } from './shared.js'
 
-/** 一句最多多少字（对齐 talkmem 的 TALK_SNIPPET） */
-export const HEAR_SNIPPET = 160
+/**
+ * 一句最多多少字（对齐 talkmem 的 TALK_SNIPPET）。
+ *
+ * 2026-11-29（用户 m01632）：160 → 320。存的本来就是「开头一段」，160 字经常
+ * 把后半句切掉、语义可能反过来；提一倍能少切很多，代价只是每条多一百来字。
+ */
+export const HEAR_SNIPPET = 320
+/** 群里别人的话默认最多多少字（跟「他的话」分开：那一路只是凭据，不参与判断）。 */
+export const OTHERS_SNIPPET = 160
 /** 太短的话不值得记：「嗯」「好」记下来也翻不出什么 */
 export const HEAR_MIN_CHARS = 8
 /** 默认每几轮记一次 */
@@ -49,7 +58,7 @@ export const HEAR_STATUS_WORDS = [
  * 纯函数，永不抛；不是这种句子就返回空串（长句交给 pickHearSentence）。
  */
 export function pickHearStatus(text) {
-  const s = stripLeadingHeader(text)
+  const s = stripLeadingHeader(stripBridgeEnvelope(text))
   if (!s) return ''
   const parts = s
     .split(/[。！？!?；;\n]+/)
@@ -90,7 +99,7 @@ export function latestHeardId(events = [], { now = Date.now(), days = HEAR_LINK_
   const since = Number(now) - Number(days) * 86_400_000
   let best = ''
   let bestTs = -Infinity
-  for (const ev of events ?? []) {
+  for (const ev of withoutRejectedHeard(events ?? [])) {
     if (!ev || String(ev.type ?? '') !== 'heard' || ev.scene === 'group') continue
     const text = String(ev.text ?? '').trim()
     // 两三个字的「嗯」「在吗」本来就不会被写成 heard；真写进来了也别当锚点——
@@ -105,6 +114,38 @@ export function latestHeardId(events = [], { now = Date.now(), days = HEAR_LINK_
   }
   return best
 }
+
+/**
+ * 去掉桥给自己那句话套的边界包装（2026-11-27，issue #180 后半）。
+ *
+ * QQ 桥转进来的是整段 XML 包装：
+ *   <user_message qq="1778861520" nickname="​">我回来了，感觉怎么样</user_message>
+ * 包装行有四十多个字符，比他说的话长得多，`pickHearSentence` 取最长那句就会
+ * 把包装行记成「他说」。桌面直打没有这层包装，所以只有桥这条路坏。
+ *
+ * 只认两种边界：以 `<user_message` 开头，或者带 `</user_message>` 收尾。
+ * 正文中间提到这个词的（她自己在聊工具、贴报错）一个字符都不动——
+ * 宁可漏裁，不能把他的话从记忆里抹掉。
+ * 剥的只是标签本身，标签里的字原样留着。
+ */
+const BRIDGE_TAG = String.raw`<\/?\s*user_message\b(?:[^>"']|"[^"]*"|'[^']*')*>`
+const BRIDGE_ENVELOPE_TAG = new RegExp(BRIDGE_TAG, 'gi')
+const BRIDGE_TAG_ONLY = new RegExp(String.raw`^(?:\s*(?:${BRIDGE_TAG})\s*)+$`, 'i')
+
+export function stripBridgeEnvelope(text) {
+  const t = String(text ?? '')
+  if (!/<user_message\b|<\/\s*user_message\s*>/i.test(t)) return t
+  if (!/^\s*<user_message\b/i.test(t) && !/<\/\s*user_message\s*>\s*$/i.test(t)) return t
+  return t.replace(BRIDGE_ENVELOPE_TAG, '')
+}
+
+/**
+ * 这句「他说的话」其实是宿主/系统塞进上下文的文本吗（2026-11-28，issue #181 后续）。
+ *
+ * 实现放在 `schema.js`：`derive.js` 要用它，而 `hear.js` 依赖 `settings.js`、
+ * `settings.js` 又依赖 `derive.js`——在这里实现会把 `talkmem.js` 的常量拖进 TDZ。
+ */
+export { looksLikeSystemHeard } from './schema.js'
 
 /**
  * 去掉桥塞在正文**开头**的来源抬头（2026-11-09，issue #96）。
@@ -141,12 +182,15 @@ export function stripLeadingHeader(text) {
  * 纯函数，永不抛。
  */
 export function pickHearSentence(text) {
-  const s = stripLeadingHeader(text)
+  const s = stripLeadingHeader(stripBridgeEnvelope(text))
   if (!s) return ''
   const parts = s
     .split(/[。！？!?；;\n]+/)
     .map((p) => p.trim())
-    .filter(Boolean)
+    // 第二种兜底（issue #182）：边界没落在整段首尾时（桥在包装前后又加了字），
+    // 纯标签行比正文长，按长度挑就会挑到它。整行只有标签的丢掉；标签后面跟着
+    // 字的整行留着——宁可留一个标签，也不把他的话切掉。
+    .filter((p) => p && !BRIDGE_TAG_ONLY.test(p))
   if (!parts.length) return ''
   let best = parts[0]
   for (const p of parts) if (p.length > best.length) best = p
@@ -158,7 +202,7 @@ export function pickHearSentence(text) {
  * 到点了就记一句。返回 { written, why?, id?, text? }，永不抛。
  *
  * @param {string} root
- * @param {{text?:string, day?:number, stage?:number, turns?:number, config?:object, log?:Function}} o
+ * @param {{text?:string, day?:number, stage?:number, turns?:number, config?:object, who?:{id?:string,name?:string}, sessionId?:string, log?:Function}} o
  */
 /**
  * 群聊里**他本人**说的那一句（2026-11-08，用户 m00394）。
@@ -187,12 +231,17 @@ export async function rememberGroupWord(root, o = {}) {
   if (!(every > 0)) return { written: false, why: 'off' }
   const sentence = pickHearSentence(o.text)
   if (!sentence) return { written: false, why: 'nothing-to-keep' }
+  // 系统塞进上下文的时间头不是他的话（2026-12-01，X01）。老记录不删，
+  // 但新的不再往账本里添；翻回忆那边也有一道同样的过滤。
+  if (looksLikeSystemHeard(sentence)) return { written: false, why: 'system-text' }
   try {
     const ev = await appendEvent(
       {
         type: 'heard',
         text: sentence,
         scene: 'group',
+        // 2026-12-03（用户 m04727）：他转来的那句标一下，翻回忆时能分清来路。
+        ...(o.relay === true ? { flags: ['relay'] } : {}),
         // 这句话是谁说的（1.0.8，认识人 S1，2026-11-22）。
         // 群聊里原来只有「有人在说」，没有「谁在说」——一句原话因此谁也挂不上。
         ...(o.who && (o.who.id || o.who.name) ? { who: { id: String(o.who.id ?? ''), name: String(o.who.name ?? '') } } : {}),
@@ -239,15 +288,19 @@ export async function rememberGroupMemberWord(root, o = {}) {
     if (!who) return { written: false, why: 'unknown-speaker' }
 
     const flat = String(o.text ?? '').replace(/\s+/g, ' ').trim()
+    if (looksLikeSystemHeard(flat)) return { written: false, why: 'system-text' }
     // 太短的话不值得记（「嗯」「好」），和他那边同一个门槛。
     if (flat.length < HEAR_MIN_CHARS) return { written: false, why: 'too-short' }
-    const chars = Math.max(1, Number(gate.othersCharMax ?? HEAR_SNIPPET) || HEAR_SNIPPET)
+    // 别人的话仍按 160 起算：这一路只是凭据，不该跟着「他的话」一起被抬到 320。
+    const chars = Math.max(1, Number(gate.othersCharMax ?? OTHERS_SNIPPET) || OTHERS_SNIPPET)
     const sentence = flat.length > chars ? flat.slice(0, chars - 1) + '…' : flat
 
     const day = Number(o.day ?? 0)
     const { events } = await readEvents(root).catch(() => ({ events: [] }))
     // 只数「今天、群聊、别人说的」那几条；她自己的话（utterance）不算在额度里。
-    const mine = (e) => e?.type === 'voice' && e?.scene === 'group' && Number(e?.day) === day
+    // 1.1.4（外部报告 B7）：群房折叠出来的要点也是 voice+group，但它不是「谁说的那一句」，
+    // 算进额度里就等于折叠替别人占掉了今天的名额。
+    const mine = (e) => e?.type === 'voice' && e?.scene === 'group' && Number(e?.day) === day && !isDigestEvent(e)
     const today = events.filter(mine)
     if (today.length >= Number(gate.othersPerDayMax ?? 5)) return { written: false, why: 'per-day' }
     const same = today.filter((e) => {
@@ -295,6 +348,9 @@ export async function hearTurn(root, o = {}) {
   }
 
   const kept = short || sentence
+  // 时间头 / 模型切换提示这类系统行，开头的几句会被 pickHearSentence 当成
+  // 「最长的一句」留下。它不是他说的话，写进去只会在翻回忆时冒充一句原话。
+  if (looksLikeSystemHeard(kept)) return { written: false, why: 'system-text' }
 
   // 短状态句挂在那句旧话后面（见 latestHeardId）：单独一条「好了」她读了也没用。
   // 读盘失败就当没接上——补丁是加分的，不能为了它把这句本身弄丢。
@@ -311,8 +367,21 @@ export async function hearTurn(root, o = {}) {
     // 是按「开始时间 + 这一趟的会话 id」取的；没有 id 的条目一律当时间窗内的，
     // 于是家里记下的这句原话会混进那趟的清单，被人一划就当成那趟的东西标掉。
     // 家里这条也是「他说过什么」，不该跟着别人的一趟一起不算。
+    //
+    // 也带 `who`（2026-11-27，issue #181）：不带的话「他说的这句」不挂在任何人身上，
+    // `people.js` 的 `firstAt` / `said` 就永远空着，身份段只能退回兜底。
+    const who = o.who && (o.who.id || o.who.name)
+      ? { who: { id: String(o.who.id ?? ''), name: String(o.who.name ?? '') } }
+      : {}
     const ev = await appendEvent(
-      { type: 'heard', text: kept, ...(re ? { re } : {}), ...(o.sessionId ? { sessionId: String(o.sessionId) } : {}) },
+      {
+        type: 'heard',
+        text: kept,
+        ...(o.relay === true ? { flags: ['relay'] } : {}),
+        ...(re ? { re } : {}),
+        ...(o.sessionId ? { sessionId: String(o.sessionId) } : {}),
+        ...who,
+      },
       { day: Number(o.day ?? 0), stage: Number(o.stage ?? 1), source: 'system' },
       root,
     )

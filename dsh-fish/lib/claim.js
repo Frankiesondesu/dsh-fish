@@ -39,12 +39,33 @@ const claimedNow = new Set() // 这一次跑起来后被显式认领过的 id（
 // 认回桥的那一句，不是把门开给所有插件。`/claim` 是桥显式点名、说不出 kind 的
 // 那条路，它记成「不限 kind」，由点名这件事本身担保。
 const bridgeSessions = new Map() // 归一后的会话 id → Set<kind>（空集 = 不限）
+// 2026-12-01（外部反馈）：重开一局之前建出来的会话。桥拿着老 sessionId 继续投、
+// 或者有人从「已归档」里把旧会话放回来，这些 id 都不许再被认成她的房间——
+// 否则新鱼一睁眼就在上一局的对话里。id 由 lib/reset.js 的戳记（reset.json）给，
+// 启动时灌一次、重开成功后当场再灌一次。
+const retired = new Set()
 
 function stripSid(sessionId) {
   return String(sessionId ?? '').replace(/^session-/, '')
 }
 
 /** 记下「这条会话是桥的」；认领成功与 /claim 都会调它。`kind` 是认领它的那种来信。 */
+/** 灌入「上一局的会话」名单（reset.json 的 retired 字段）。 */
+export function setRetiredSessions(ids) {
+  retired.clear()
+  for (const id of Array.isArray(ids) ? ids : []) {
+    const sid = stripSid(id)
+    if (sid) retired.add(sid)
+  }
+  return retired.size
+}
+
+/** 这条会话是不是上一局留下的（不许认、不许当她的房间）。 */
+export function isRetiredSession(sessionId) {
+  const sid = stripSid(sessionId)
+  return Boolean(sid) && retired.has(sid)
+}
+
 export function markBridgeSession(sessionId, kind = '') {
   const sid = stripSid(sessionId)
   if (!sid) return false
@@ -119,6 +140,8 @@ export function whenHers(sessionId, herDir, fn) {
 export function claimSession(sessionId, herDir, via = '') {
   const sid = stripSid(sessionId)
   if (!sid) return false
+  // 上一局的房间：不装备、不记桥、不写台账。调用方照常投递，只是她不会把它当成新家。
+  if (retired.has(sid)) return false
   const key = keyOf(sid, herDir)
   const set = waiters.get(key)
   if (!set || !set.size) return false
@@ -186,6 +209,41 @@ export function underDir(cwd, dir) {
   const d = normClaimDir(dir)
   if (!c || !d) return false
   return c === d || c.startsWith(`${d}/`)
+}
+
+// 用户明确声明「桥建会话的目录」（`config.bridge.dirs`）。只给记账侧用：
+// 这些目录里 `kind:'user'`、又没有 `clientTimeZone`、也没有 `rpcId` 的消息，
+// 既不是桌面客户端打的（一定带时区），也不是宿主 `prompt()` 送的（一定带 rpcId），
+// 只剩「桥自己 append 进来」这一种可能。声明是显式的，所以不靠猜。
+const declaredBridgeDirs = new Set()
+
+/** 由 `index.js` 在注册时灌入；空数组 = 不认任何桥目录。 */
+export function setBridgeDirs(dirs) {
+  declaredBridgeDirs.clear()
+  for (const d of Array.isArray(dirs) ? dirs : []) {
+    const n = normClaimDir(d)
+    if (n) declaredBridgeDirs.add(n)
+  }
+}
+
+/** cwd 是否落在用户声明的桥目录里。 */
+export function inBridgeDir(cwd) {
+  const c = normClaimDir(cwd)
+  if (!c) return false
+  for (const d of declaredBridgeDirs) if (underDir(c, d)) return true
+  return false
+}
+
+/**
+ * cwd 是不是就在她自己家里（含 home 本身）。
+ *
+ * 1.1.4（用户 m04091）：桥没有填 `bridge.dirs`、但把会话建在她家目录里时，
+ * 这一条让那句「kind:user、没有时区、没有 rpcId」的来信仍然按桥来信算。
+ * 本地客户端打的字一定带时区，所以这里不会误认。
+ */
+export function inHerHome(cwd, herDir) {
+  if (!herDir) return false
+  return underDir(cwd, herDir)
 }
 
 /** 会话一建出来就记下 agent：显式认领要能按 id 找到它。 */

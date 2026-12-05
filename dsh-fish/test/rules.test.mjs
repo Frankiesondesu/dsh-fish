@@ -12,13 +12,14 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { readObserveSourceSync } from '../test-support/observe-source.mjs'
 import { RULES, LAYERS, promptBans, rulesByLayer, ruleById } from '../lib/rules.js'
 import { personaLine, buildSections, HARD_BANS } from '../lib/persona.js'
 import { appendEvent, readEvents } from '../lib/store.js'
 import { deriveSelf, consistency, novelty } from '../lib/derive.js'
 import { parseRefusal } from '../lib/refuse.js'
 import {
-  assess, offerDueDay, offerLimits, pendingOffer, offerHistory, activeGrants, grantableRules, ruleStatus, EVIDENCE,
+  assess, evidenceLastDay, offerDueDay, offerLimits, pendingOffer, offerHistory, activeGrants, grantableRules, ruleStatus, EVIDENCE,
 } from '../lib/unlock.js'
 
 const NOW = Date.parse('2026-10-24T12:00:00+08:00')
@@ -105,6 +106,21 @@ test('证据不够时不出卡', () => {
   const m = modelOf(events)
   assert.equal(assess('learn-affection', m, events).ready, false)
   assert.equal(offerDueDay('learn-affection', m, events), null)
+})
+
+test('规则证据：十五万条记录仍按相关事件的有效成长日计算跨度', () => {
+  const events = Array.from({ length: 150_000 }, (_, i) => ({
+    type: ['revise', 'refusal', 'narration'][i % 3], day: 4 + i % 9,
+  }))
+  events.push(null, { type: 'utterance', day: 1000 }, { type: 'meta', day: 1 },
+    { type: 'revise', day: '100' }, { type: 'refusal', day: -1 })
+  const model = { facts: { revises: 2, corrected: 1, refusals: 2, narrations: 1 } }
+  const result = assess('learn-affection', model, Object.freeze(events))
+  assert.deepEqual(result.checks.find((c) => c.key === 'spanDays'), { key: 'spanDays', need: 3, have: 9, ok: true })
+  assert.equal(result.ready, true)
+  assert.equal(evidenceLastDay(events), 12)
+  assert.equal(evidenceLastDay([]), 0)
+  assert.equal(assess('learn-affection', model, []).checks.find((c) => c.key === 'spanDays').have, 0)
 })
 
 test('证据够了才有 due day，且落在证据最后一天之后', () => {
@@ -258,8 +274,14 @@ test('rules.holdDays 真的接上了：一张申请挂几天算搁置跟着设�
 
 test('pendingOffer 的每个调用点都把 config 算出来的 limits 传进去', () => {
   // 只接一处的话，调度器以为还在等、会话里的卡却答不上（或者反过来）。
-  for (const f of ['scheduler.js', 'grant.js', 'cardanswer.js', 'observe-state.js', 'observe-config.js']) {
-    const src = readFileSync(new URL(`../lib/${f}`, import.meta.url), 'utf8')
+  // 观测台已经拆成好几个 observe*.js：按整体扫，以后哪个子模块新加一处调用也逃不掉。
+  // （只认两个固定文件名的话，新拆出来的文件里漏传 offerLimits 测试照样绿。）
+  const sources = [
+    ...['scheduler.js', 'grant.js', 'cardanswer.js']
+      .map((f) => [f, readFileSync(new URL(`../lib/${f}`, import.meta.url), 'utf8')]),
+    ['observe*.js', readObserveSourceSync()],
+  ]
+  for (const [f, src] of sources) {
     const calls = src.match(/pendingOffer\([^\n]*/g) || []
     assert.ok(calls.length > 0, `${f} 里应该有 pendingOffer 的调用`)
     for (const c of calls) assert.ok(c.includes('offerLimits('), `${f}：${c}`)

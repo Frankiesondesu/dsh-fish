@@ -8,7 +8,8 @@
  *   - 只认她自己的判断（deriveSelf 的 active beliefs），且要和他这句话碰得上；
  *   - 最多 1 条，按主题词/近义词/原话关键词给分，过了门槛才摆；
  *   - 只给她原话和日期，加一句「只是当时说过，不代表现在也这么想」；
- *   - 「规矩」不摆：规矩是硬约束，不是可对照的旧判断；
+ *   - 「规矩」和「立场」也进比对（1.1.6，用户 m06547）：规矩是硬约束，摆法是
+ *     「现在就按这个来」；立场是「这类事上你站住过」。三种东西三种口气，不混成一句。
  *   - 拿不到最新派生（进程刚起、还没写过身份文档）就不摆，不猜。
  *
  * 为什么用 memory 里的最新派生，而不是每句话都重算事件流：
@@ -27,6 +28,8 @@ import { lastDerived } from './derive.js'
 import { logLine } from './log.js'
 import { loopsCached } from './loops.js'
 import { pickForText, pickMatch, canShowMore, blockedCached, recordShown } from './match.js'
+import { buildStances } from './stance.js'
+import { rulesOf } from './selfrules.js'
 
 const RULE_TOPIC = '规矩'
 const OLD_TEXT_MAX = 80
@@ -105,6 +108,93 @@ export function cueScore(belief, humanLower) {
   return null
 }
 
+/**
+ * 「她说过的那句话」和眼前这件事重合几个二字组（1.1.6，用户 m06547）。
+ * 判断那条走 `cueScore`（topic/近义词/原话三路）；规矩与立场没有 topic，
+ * 只走这一路，门槛和判断那条一样 0.6。宁可少摆：碰不上就不出现，
+ * 比每轮都念一遍价值观好。
+ */
+function wordsScore(said, lower) {
+  const s = String(said ?? '')
+  if (!s || !lower) return 0
+  const shared = [...bigrams(s)].filter((g) => lower.includes(g)).length
+  return shared >= 3 ? 0.6 : 0
+}
+
+/** 她站住过的立场 + 自己定的规矩，各自化成候选（1.1.6，用户 m06547）。 */
+export function valueCandidates(model, lower) {
+  const out = []
+  try {
+    for (const s of buildStances(model ?? {}, { limit: 12 })) {
+      const text = String(s?.text ?? '').replace(/\s+/g, ' ').trim()
+      const score = wordsScore(text, lower)
+      if (!text || score < CUE_MIN_SCORE) continue
+      out.push({ kind: 'stance', score, via: 'words', text, at: Date.parse(String(s?.since ?? '')) || 0 })
+    }
+  } catch { /* 立场算不出来，不挡判断那一路 */ }
+  try {
+    for (const r of rulesOf(model?.beliefs ?? [])) {
+      const text = String(r?.text ?? '').replace(/\s+/g, ' ').trim()
+      const score = wordsScore(text, lower)
+      if (!text || score < CUE_MIN_SCORE) continue
+      out.push({ kind: 'rule', score, via: 'words', text, at: Date.parse(String(r?.since ?? '')) || 0 })
+    }
+  } catch { /* 同上 */ }
+  return out
+}
+
+/** 同分时谁先摆：规矩（硬约束）> 立场（站住过）> 判断（当时说过）。 */
+const KIND_RANK = { rule: 0, stance: 1, belief: 2 }
+
+/**
+ * 他这句话碰到的最高分那一条；没有就 null。
+ * 纯函数，给测试与日志用（`cueBullet` 只负责把它摆成一行）。
+ */
+export function cuePick(model, text) {
+  const t = String(text ?? '').trim()
+  if (!t) return null
+  const lower = t.toLowerCase()
+  const cands = []
+  for (const b of model?.beliefs ?? []) {
+    const hit = cueScore(b, lower)
+    if (!hit || hit.score < CUE_MIN_SCORE) continue
+    const said = String(b?.text ?? '').replace(/\s+/g, ' ').trim()
+    if (!said) continue
+    cands.push({
+      kind: 'belief',
+      score: hit.score,
+      via: hit.via,
+      text: said,
+      at: Date.parse(String(b?.since ?? '')) || 0,
+      topic: String(b?.topic ?? ''),
+    })
+  }
+  cands.push(...valueCandidates(model, lower))
+  if (!cands.length) return null
+  cands.sort((x, y) => (y.score - x.score) || (KIND_RANK[x.kind] - KIND_RANK[y.kind]) || (y.at - x.at))
+  return cands[0]
+}
+
+/** 摆出来的那一行。三种东西三种口气，别混成一句话。 */
+function renderPick(pick) {
+  const said = String(pick?.text ?? '').trim()
+  if (!said) return ''
+  const clipped = [...said].length > OLD_TEXT_MAX
+    ? `${[...said].slice(0, OLD_TEXT_MAX).join('')}…`
+    : said
+  const at = Number(pick.at ?? 0)
+  const when = at > 0 ? dateKey(new Date(at)).slice(5) : ''
+  const stamp = when ? `（${when}）` : ''
+  if (pick.kind === 'rule') {
+    // 规矩不是「旧话」：它是她现在就认的那条线，所以不给她「不代表现在也这么想」。
+    return `- 这是你自己定下的规矩：「${clipped}」${stamp}。跟眼前这件事对得上就按它来；对不上，按眼前的事。`
+  }
+  if (pick.kind === 'stance') {
+    return `- 这类事上你站住过：「${clipped}」${stamp}。要是这条还算数，就按它来；不算数了，就照眼前的事。`
+  }
+  return `- 你以前说过：「${clipped}」${stamp}。只是你当时说过，不代表现在也这么想。`
+}
+
 /** 他一开口就记下这句话（同步，能在宿主组装提示词之前跑到）。 */
 export function rememberHuman(sessionId, text, { at = Date.now() } = {}) {
   const sid = String(sessionId ?? '')
@@ -175,30 +265,16 @@ export function cueLineFrom(model, text, { root } = {}) {
 
 /** 只给那一行（不带小标题），合并出口要用它。 */
 export function cueBullet(model, text, { root } = {}) {
-  const t = String(text ?? '').trim()
-  if (!t) return ''
-  const lower = t.toLowerCase()
-  const scored = []
-  for (const b of model?.beliefs ?? []) {
-    const hit = cueScore(b, lower)
-    if (hit && hit.score >= CUE_MIN_SCORE) scored.push({ b, ...hit })
-  }
-  if (!scored.length) return ''
-  scored.sort((x, y) => (y.score - x.score) || ((Date.parse(y.b.since) || 0) - (Date.parse(x.b.since) || 0)))
-  const { b, score, via } = scored[0]
-  const said = String(b.text ?? '').replace(/\s+/g, ' ').trim()
-  if (!said) return ''
-  // 命中留一行日志：只给通道、分数、主题词，不打他的原话（H，1.0.7）。
+  let pick = null
+  try { pick = cuePick(model, text) } catch { pick = null }
+  if (!pick) return ''
+  // 命中留一行日志：只给通道、分数、种类，不打他的原话（H，1.0.7）。
   try {
-    if (root) logLine('info', ['cue', `via=${via}`, `score=${score.toFixed(2)}`, `topic=${String(b.topic ?? '')}`], root)
+    if (root) {
+      logLine('info', ['cue', `via=${pick.via}`, `score=${Number(pick.score).toFixed(2)}`, `kind=${pick.kind}`, `topic=${String(pick.topic ?? '')}`], root)
+    }
   } catch { /* 日志挂了不挡 cue */ }
-  const clipped = [...said].length > OLD_TEXT_MAX
-    ? `${[...said].slice(0, OLD_TEXT_MAX).join('')}…`
-    : said
-  const at = Date.parse(b.since)
-  const when = Number.isFinite(at) ? dateKey(new Date(at)).slice(5) : ''
-  const stamp = when ? `（${when}）` : ''
-  return `- 你以前说过：「${clipped}」${stamp}。只是你当时说过，不代表现在也这么想。`
+  return renderPick(pick)
 }
 
 /**

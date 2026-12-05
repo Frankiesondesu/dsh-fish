@@ -101,6 +101,30 @@ test('client.js 能被 ModuleLoader 装载，且导出了 apply / inject', async
   assert.equal(typeof exports.FishSection, 'function')
 })
 
+test('观测站入口是可聚焦卡片，沿用同源路径并在应用内打开', async () => {
+  // 2026-12-04：入口只在 /state 说观测站开着时出现（config.webui.enabled，默认关）。
+  const { exports } = await loadClient({ react: fakeReact({ 0: stateWith({ webui: { enabled: true } }) }) })
+  const page = exports.FishSection()
+  const collect = (node) => [...(node?.props?.className === 'webui-entry' ? [node] : []),
+    ...(node?.children ?? []).flatMap(collect)]
+  const [entry] = collect(page)
+  assert.equal(entry.type, 'a')
+  assert.equal(entry.props.href, '/dsh-fish-webui/')
+  assert.equal(typeof entry.props.onClick, 'function')
+  assert.ok(textOf(entry).includes('打开观测站'))
+})
+
+test('观测站关着时不摆入口（默认关，2026-12-04）', async () => {
+  // 关着时后端连 /dsh-fish-webui 都不注册；摆一个点开 404 的按钮比没有更糟。
+  for (const state of [stateWith(), stateWith({ webui: { enabled: false } })]) {
+    const { exports } = await loadClient({ react: fakeReact({ 0: state }) })
+    const page = exports.FishSection()
+    const collect = (node) => [...(node?.props?.className === 'webui-entry' ? [node] : []),
+      ...(node?.children ?? []).flatMap(collect)]
+    assert.deepEqual(collect(page), [], '/state 没开 webui（或缺这一项）就不该有入口')
+  }
+})
+
 
 test('设置页不再画会话压力图，压力入口挪到对话页（2026-11-17 用户 m02888）', async () => {
   const react = fakeReact({})
@@ -726,20 +750,22 @@ test('扫码页签下也点得到保存与测试两颗键（issue #52）', async
 // 2026-10-28 晚：用户 m00416
 // ---------------------------------------------------------------------------
 
-test('刷视频记录按条翻页：每页条数随实际量自适应，日期只在换天时出现一次（m00416）', async () => {
+test('刷视频记录按条翻页：每页条数随实际量自适应，按天分块（m00416 / 2026-12-01）', async () => {
   const src = await readFile(CLIENT, 'utf8')
 
   // 原来是「一天一组、一页三天」，一天刷 10 条、查 3 天就是 30 条挤一屏
   assert.ok(src.includes('(g.items || []).map((it) => ({ ...it, date: g.date }))'), '要摊平成一条一条')
   assert.ok(!src.includes('一页三天'), '旧口径的文案要清掉')
-  assert.ok(src.includes('histSlice[i - 1].date !== it.date'), '换天处才插日期标签')
-  // 2026-10-28 晚（用户 m0xxxx「按实际刷的视频数量动态调整」）：
-  // 每页条数不是死 12 条，而是先看总量、再看日均密度分档，上限 12。
-  assert.ok(src.includes('const HIST_PAGE_MAX = 12'), '上限是 12 条')
-  assert.ok(src.includes('histTotal <= 8 ? histTotal'), '一共不到 8 条就一页全放下')
+  // 2026-12-01（用户要求参考 dsh-bili-scroll）：单列小图改成两列大图卡片之后，
+  // 一页里的条目要按「连续的日期」重新分块，每天一个日期头——不再靠「换天时才插一枚标签」。
+  assert.ok(src.includes('const histPageGroups = []'), '这一页要按天重新分块')
+  assert.ok(src.includes('if (g && g.date === it.date) g.items.push(it)'), '同一天的条目并进同一块')
+  assert.ok(src.includes("className: 'histgrid'"), '每块里面是两列网格')
+  assert.ok(src.includes('className: `tag histhow ${it.how}`'), '来路标签还在卡片上')
+  // 每页条数不是死数，而是先看总量、再看日均密度分档；两列之后一页要凑偶数，上限 8 条。
+  assert.ok(src.includes('const HIST_PAGE_MAX = 8'), '上限是 8 条（两列四行）')
+  assert.ok(src.includes('histTotal <= 8 ? histTotal + (histTotal % 2)'), '一共不到 8 条就一页全放下，并凑成偶数')
   assert.ok(src.includes('histPerDay > 20 ? 6'), '一天 20 条以上的重度用户，一页只给 6 条')
-  assert.ok(src.includes('histPerDay > 10 ? 8'), '一天 10~20 条，一页 8 条')
-  assert.ok(src.includes('histPerDay > 5 ? 10'), '一天 5~10 条，一页 10 条')
   assert.ok(src.includes('const histPages = Math.max(1, Math.ceil(histTotal / histPageSize))'), '页数按自适应条数算')
   // 只有一页时连翻页条都不出，别让人看到「第 1 / 1 页」
   assert.ok(src.includes('const histPager = histPages > 1'), '一页就不出翻页条')
@@ -895,12 +921,12 @@ test('设置页切页不能把判据 showTab 当成开关用（issue #12）', as
 
 test('时段控件下面补一行 24 小时制：00:00 不会被读成中午十二点', async () => {
   // 「每天几点醒」在「生长」页（lib/client.js 里 growPage 那张卡），默认停在「状态」页，
-  // 得把 tab 拨过去。tab 是本组件第 48 个 useState（0 基下标 47）。
-  // 下标挪过几次：本 fork 加 rotateWhenKB 时 44→45；0.9.7 又在白名单那组加了一个
-  // state（只在特定场合才给她的工具）、T1 在 docBudget 后面加了 echoOn，顶到 46；
-  // 0.9.8 在 rotateAfter 后面加了 carryTurns（换会话带几轮原话），顶到 47。
-  // 以后再往它前面加 state，这里要跟着挪。
-  const react = fakeReact({ 47: 'grow' })
+  // 得把 tab 拨过去。tab 是本组件第 49 个 useState（0 基下标 48）。
+  // 下标挪过几次：fork 加 rotateWhenKB 44→45；上游 0.9.7 在白名单那组加了一个 state、
+  // T1 在 docBudget 后加 echoOn，顶到 46；0.9.8 在 rotateAfter 后加 carryTurns，顶到 47；
+  // 上游 1.1.9 的白名单处境草稿（toolsHintsText，issue #208）又在 tab 之前，仍停在 47
+  // （fork 的 videoOffPeak 等 state 在 tab 之后，不挪下标）。以后再往它前面加 state，这里要跟着挪。
+  const react = fakeReact({ 48: 'grow' })
   const { exports } = await loadClient({ react })
   react.resetCursor()
   const txt = textOf(exports.FishSection()).join(' ')
@@ -962,4 +988,26 @@ test('对话页综合分：A/B/C 三种公式平均，缺了退回上下文占�
 test('胶囊用轻量请求，不触发历史房间分析（2026-11-18，用户 m04207）', async () => {
   const src = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.ok(src.includes("&light=1"), '胶囊请求要标 light=1')
+})
+
+test('手机窄屏：样式只在 600 以下的媒体查询里改，桌面那套原样不动（2026-12-01）', async () => {
+  const src = await readFile(CLIENT, 'utf8')
+
+  // 桌面规则必须逐字还在——窄屏是一层追加，不是把桌面那套改掉。
+  assert.ok(src.includes("'.dfish .page{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;align-items:start}'"),
+    '桌面 .page 的四列自适应原样保留')
+  assert.ok(src.includes("'.dfish .tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;"),
+    '桌面 .tabs 的换行原样保留')
+
+  assert.ok(src.includes("'@media (max-width: 600px){'"), '窄屏规则装在一个媒体查询里')
+  assert.ok(src.includes("'.dfish .page{grid-template-columns:minmax(0,1fr);gap:12px}'"), '窄屏下页面单列')
+  assert.ok(src.includes("'.dfish .tabs{flex-wrap:nowrap;overflow-x:auto"), '页签改成一行横滑，不再摊三行')
+  assert.ok(src.includes("'.dfish .histgrid{grid-template-columns:minmax(0,1fr);gap:10px}'"), '两列卡片在窄屏回落单列')
+  assert.ok(src.includes("'.dfish .chartscroll>svg{min-width:620px}'"), '图表给一条横滑的下限宽度，不把字缩没')
+  assert.ok(src.includes("'.dfish .calwrap{display:block!important;width:100%;box-sizing:border-box}'"), '月历窄屏撑满一行')
+  assert.ok(src.includes("'.dfish .pressure-table{min-width:520px;table-layout:auto}'"), '六列固定表改成横滑')
+  assert.ok(src.includes("'data-dsh-adapt': 'off'"), '开关退出宿主的 44×44 规则，免得胶囊被撑成方块')
+
+  // 五个图（回测 / 真实与预测 / 对比 / 走势 / 归因）都要套上可横滑的盒子。
+  assert.equal(src.split("chartBox(h('svg'").length - 1, 5, '五张图各包一层 chartscroll')
 })

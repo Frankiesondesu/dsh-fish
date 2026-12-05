@@ -16,7 +16,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { pickHearSentence, pickHearStatus, hearTurn, rememberGroupWord, latestHeardId, HEAR_LINK_DAYS, HEAR_SNIPPET, HEAR_MIN_CHARS } from '../lib/hear.js'
+import { pickHearSentence, pickHearStatus, stripBridgeEnvelope, looksLikeSystemHeard, hearTurn, rememberGroupWord, rememberGroupMemberWord, latestHeardId, HEAR_LINK_DAYS, HEAR_SNIPPET, HEAR_MIN_CHARS } from '../lib/hear.js'
 import { hearMark, bumpTurns } from '../lib/home.js'
 import { readEvents, appendEvent } from '../lib/store.js'
 import { validateEvent, isContactEvent } from '../lib/schema.js'
@@ -24,6 +24,11 @@ import { searchEvents, renderRecall, RECALL_LIMIT, RECALL_DAYS } from '../lib/re
 import { eventsSince } from '../lib/outing.js'
 
 const DAY = 86_400_000
+
+// 旁听记的是{T}本人说的话。1.1.4（用户 m02973）起 heard 必须带 who，
+// 这里统一补上，省得每个用例各写一遍——不补就写不进事件流，这正是要的效果。
+const OWNER = { id: 'owner', name: '' }
+const hear = (root, o) => hearTurn(root, { who: OWNER, ...o })
 
 async function withRoot(fn) {
   const root = await mkdtemp(join(tmpdir(), 'fish-hear-'))
@@ -49,6 +54,12 @@ test('旁听：太短的话不记', () => {
   assert.equal(pickHearSentence('嗯。'), '')
   assert.equal(pickHearSentence('好'), '')
   assert.ok(HEAR_MIN_CHARS >= 2)
+})
+
+test('旁听：160–320 字之间的话不再被切（2026-11-29，用户 m01632）', () => {
+  assert.equal(HEAR_SNIPPET, 320)
+  const body = '我' + '很'.repeat(250)
+  assert.equal(pickHearSentence(`${body}。`), body, '没到上限就整句留着')
 })
 
 test('旁听：太长截断到上限', () => {
@@ -77,13 +88,72 @@ test('旁听：桥加在开头的来源抬头不会被当成「他说」的那�
 
 // ---------------------------------------------------------------- 写事件
 
+test('旁听：桥套的 <user_message> 包装不会被当成「他说」的那句（issue #180）', () => {
+  // 2026-11-27：QQ 桥递进来的是整段 XML 包装。包装行四十多个字符、他说的话十几个，
+  // 取最长句就记成了包装——她每轮读到「你记着他说过的一句：「<user_message qq=…」。
+  const raw = '<user_message qq="1778861520" nickname="\u2060">我回来了，感觉怎么样</user_message>'
+  assert.equal(stripBridgeEnvelope(raw), '我回来了，感觉怎么样')
+  assert.equal(pickHearSentence(raw), '我回来了，感觉怎么样')
+  // 换行包的形状也认
+  assert.equal(
+    pickHearSentence('<user_message qq="1">\n我回来了，感觉怎么样\n</user_message>'),
+    '我回来了，感觉怎么样',
+  )
+  // 短状态句同样先剥包装
+  assert.equal(pickHearStatus('<user_message qq="1">到家了</user_message>'), '到家了')
+  // 正文中间提到这个词、或者整段不像包装的，一个字都不动——宁可漏裁
+  const prose = '我跟他聊了 <user_message> 这个标签是怎么回事'
+  assert.equal(stripBridgeEnvelope(prose), prose)
+  assert.equal(pickHearSentence(prose), prose)
+  // 包装没闭合（桥中途断了）：标签照样不是他的话，只把标签去掉，字留着
+  assert.equal(stripBridgeEnvelope('<user_message qq="1">这半截没闭合'), '这半截没闭合')
+  // 属性值里带 `>`（昵称里就有）：不能按第一个 `>` 截断，否则标签残一半（issue #182 复核）
+  assert.equal(
+    stripBridgeEnvelope('<user_message qq="1" nickname="<蓝>">明天九点。</user_message>'),
+    '明天九点。',
+  )
+  // 包装没落在首尾（桥在前后又加了字）：纯标签行不能靠长度赢过正文（issue #182 建议 2）
+  assert.equal(
+    pickHearSentence('我跟他聊了这个标签是怎么用的\n<user_message qq="1778861520" nickname="">\n真的有意思'),
+    '我跟他聊了这个标签是怎么用的',
+  )
+})
+
+test('旁听：记住的那句挂在他身上（issue #181）', async () => {
+  await withRoot(async (root) => {
+    const cfg = { memory: { hearEvery: 3 } }
+    await hear(root, {
+      text: '今天我在想一件事，想了很久',
+      turns: 3,
+      day: 2,
+      stage: 1,
+      config: cfg,
+      who: { id: 'owner', name: '' },
+    })
+    const { events } = await readEvents(root)
+    const heard = events.filter((e) => e.type === 'heard')
+    assert.equal(heard.length, 1)
+    // 不带 who 的话 people.js 的 firstAt / said 永远是空，身份段只能退回兜底。
+    assert.deepEqual(heard[0].who, { id: 'owner', name: '' })
+  })
+})
+
+test('旁听：0.9.x 记进来的系统文本不会被当成他说的话（issue #181 后续）', () => {
+  assert.equal(looksLikeSystemHeard('Browser time zone for this request: unavailable. Ask the user…'), true)
+  assert.equal(looksLikeSystemHeard('[model changed: assistant turns above this point were folded]'), true)
+  assert.equal(looksLikeSystemHeard('Time sampled while preparing turn 1'), true)
+  assert.equal(looksLikeSystemHeard('今天外面下雨了，你那边呢'), false)
+  assert.equal(looksLikeSystemHeard('我回来了，感觉怎么样蓝'), false)
+  assert.equal(looksLikeSystemHeard(''), false)
+})
+
 test('旁听：不到轮数不写，到了才写一条 heard', async () => {
   await withRoot(async (root) => {
     const cfg = { memory: { hearEvery: 3 } }
     const text = '今天我在想一件事，想了很久'
-    assert.equal((await hearTurn(root, { text, turns: 1, day: 2, stage: 1, config: cfg })).written, false)
-    assert.equal((await hearTurn(root, { text, turns: 2, day: 2, stage: 1, config: cfg })).written, false)
-    const ok = await hearTurn(root, { text, turns: 3, day: 2, stage: 1, config: cfg })
+    assert.equal((await hear(root, { text, turns: 1, day: 2, stage: 1, config: cfg })).written, false)
+    assert.equal((await hear(root, { text, turns: 2, day: 2, stage: 1, config: cfg })).written, false)
+    const ok = await hear(root, { text, turns: 3, day: 2, stage: 1, config: cfg })
     assert.equal(ok.written, true)
     assert.ok(ok.id)
 
@@ -104,11 +174,11 @@ test('旁听：装上时 turns 已经过去好几轮，下一轮就记（本机 
     await bumpTurns(root, 1)
     // 0.8.0 装上旁听时本机 turns 已经 4。旧写法（turns % every === 0）要等到 6 才记，
     // 中间这段时间 events.jsonl 里一条 heard 都没有，看上去像功能没生效。
-    assert.equal((await hearTurn(root, { text, turns: 4, day: 6, stage: 1, config: cfg })).written, true)
+    assert.equal((await hear(root, { text, turns: 4, day: 6, stage: 1, config: cfg })).written, true)
     // 记过一次之后重新数：4 → 7 之间不再记
-    assert.equal((await hearTurn(root, { text, turns: 5, day: 6, stage: 1, config: cfg })).written, false)
-    assert.equal((await hearTurn(root, { text, turns: 6, day: 6, stage: 1, config: cfg })).written, false)
-    assert.equal((await hearTurn(root, { text, turns: 7, day: 6, stage: 1, config: cfg })).written, true)
+    assert.equal((await hear(root, { text, turns: 5, day: 6, stage: 1, config: cfg })).written, false)
+    assert.equal((await hear(root, { text, turns: 6, day: 6, stage: 1, config: cfg })).written, false)
+    assert.equal((await hear(root, { text, turns: 7, day: 6, stage: 1, config: cfg })).written, true)
 
     const { events } = await readEvents(root)
     assert.equal(events.filter((e) => e.type === 'heard').length, 2)
@@ -120,18 +190,18 @@ test('旁听：轮次标记记在 home.json 的 hearAt 上，普通记账不会�
     const cfg = { memory: { hearEvery: 3 } }
     const text = '今天我在想一件事，想了很久'
     await bumpTurns(root, 1) // 先让 home.json 存在（真实链路同此）
-    await hearTurn(root, { text, turns: 3, day: 2, stage: 1, config: cfg })
+    await hear(root, { text, turns: 3, day: 2, stage: 1, config: cfg })
     assert.equal(await hearMark(root), 3)
     // bumpTurns 写回 home.json 时用的是 `{...saved, turns}`，不能把 hearAt 丢掉
     await bumpTurns(root, 1)
     assert.equal(await hearMark(root), 3)
-    assert.equal((await hearTurn(root, { text, turns: 4, day: 2, stage: 1, config: cfg })).written, false)
+    assert.equal((await hear(root, { text, turns: 4, day: 2, stage: 1, config: cfg })).written, false)
   })
 })
 
 test('旁听：hearEvery=0 就是完全不记', async () => {
   await withRoot(async (root) => {
-    const r = await hearTurn(root, { text: '今天我在想一件事，想了很久', turns: 30, day: 5, stage: 1, config: { memory: { hearEvery: 0 } } })
+    const r = await hear(root, { text: '今天我在想一件事，想了很久', turns: 30, day: 5, stage: 1, config: { memory: { hearEvery: 0 } } })
     assert.equal(r.written, false)
     const { events } = await readEvents(root)
     assert.equal(events.filter((e) => e.type === 'heard').length, 0)
@@ -139,11 +209,22 @@ test('旁听：hearEvery=0 就是完全不记', async () => {
 })
 
 test('旁听：她不能自己伪造一条「他说过」', () => {
-  const ok = validateEvent({ type: 'heard', text: '今天我在想一件事' }, { day: 1, stage: 1, source: 'system' })
+  // 1.1.4（用户 m02973）起系统侧写 heard 也要说清是谁说的——不说就等于默认是{T}。
+  const ok = validateEvent(
+    { type: 'heard', text: '今天我在想一件事', who: OWNER },
+    { day: 1, stage: 1, source: 'system' },
+  )
   assert.equal(ok.type, 'heard')
+  let noWho = null
+  try {
+    validateEvent({ type: 'heard', text: '今天我在想一件事' }, { day: 1, stage: 1, source: 'system' })
+  } catch (e) {
+    noWho = e
+  }
+  assert.equal(noWho?.code, 'HEARD_NO_WHO', '不写 who 的 heard 一律拒')
   let err = null
   try {
-    validateEvent({ type: 'heard', text: '今天我在想一件事' }, { day: 1, stage: 1, source: 'tool' })
+    validateEvent({ type: 'heard', text: '今天我在想一件事', who: OWNER }, { day: 1, stage: 1, source: 'tool' })
   } catch (e) {
     err = e
   }
@@ -287,6 +368,25 @@ test('回忆：认领的 +4 不能盖过字面命中差很多的情况', () => {
 
 // ---------------------------------------- 2026-11-08（用户 m00394）群里他本人的话
 
+test('群里别人的话仍是 160 字上限：不跟着「他的话」一起抬到 320（2026-11-29）', async () => {
+  await withRoot(async (root) => {
+    const long = '别' + '人'.repeat(400)
+    const r = await rememberGroupMemberWord(root, {
+      text: `${long}。`,
+      day: 1,
+      stage: 1,
+      who: { id: 'qq:10001' },
+      config: { people: { others: { rememberOthers: true } } },
+    })
+    assert.equal(r.written, true)
+    const { events } = await readEvents(root)
+    const ev = events.find((e) => e.type === 'voice')
+    assert.ok(ev, '要真的落进事件流')
+    assert.ok(ev.text.length <= 160, `别人的话最多 160 字，实际 ${ev.text.length}`)
+    assert.ok(ev.text.endsWith('…'))
+  })
+})
+
 test('群里他本人说的一句：记成 heard + scene:group，只留最长的一句', async () => {
   await withRoot(async (root) => {
     const r = await rememberGroupWord(root, {
@@ -317,7 +417,7 @@ test('群里那句没有值得留的句子就不写，也不抛', async () => {
 test('家里记下的那句也带会话 id：出门/请神算「这一趟多了什么」时分得清（issue #68）', async () => {
   await withRoot(async (root) => {
     const cfg = { memory: { hearEvery: 1 } }
-    const a = await hearTurn(root, {
+    const a = await hear(root, {
       text: '今天我在想一件事，想了很久',
       turns: 1,
       sessionId: 'session-home',
@@ -327,7 +427,7 @@ test('家里记下的那句也带会话 id：出门/请神算「这一趟多了�
     })
     assert.equal(a.written, true)
     // 调用方没给会话 id 时照旧不写这个字段：老调用点（单测、脚本）不用跟着改
-    const b = await hearTurn(root, { text: '今天我在想一件事，想了很久', turns: 2, day: 2, stage: 1, config: cfg })
+    const b = await hear(root, { text: '今天我在想一件事，想了很久', turns: 2, day: 2, stage: 1, config: cfg })
     assert.equal(b.written, true)
 
     const { events } = await readEvents(root)
@@ -363,11 +463,11 @@ test('旁听：短状态句跳过「每几轮」的间隔，长句照旧（肚�
     await bumpTurns(root, 1)
     // 第 1 轮的长句：还不到 interval
     assert.equal(
-      (await hearTurn(root, { text: '今天肚子有点胀，可能是吃多了', turns: 1, day: 3, stage: 1, config: cfg })).written,
+      (await hear(root, { text: '今天肚子有点胀，可能是吃多了', turns: 1, day: 3, stage: 1, config: cfg })).written,
       false,
     )
     // 第 2 轮只有两个字：照样记
-    const ok = await hearTurn(root, { text: '好了', turns: 2, day: 3, stage: 1, config: cfg })
+    const ok = await hear(root, { text: '好了', turns: 2, day: 3, stage: 1, config: cfg })
     assert.equal(ok.written, true)
     assert.equal(ok.text, '好了')
     const { events } = await readEvents(root)
@@ -379,7 +479,7 @@ test('旁听：短状态句跳过「每几轮」的间隔，长句照旧（肚�
 
 test('旁听：hearEvery=0 时短状态句也不记（这个开关管全部）', async () => {
   await withRoot(async (root) => {
-    const r = await hearTurn(root, { text: '好了', turns: 9, day: 3, stage: 1, config: { memory: { hearEvery: 0 } } })
+    const r = await hear(root, { text: '好了', turns: 9, day: 3, stage: 1, config: { memory: { hearEvery: 0 } } })
     assert.equal(r.written, false)
     assert.equal(r.why, 'off')
   })
@@ -407,10 +507,10 @@ test('旁听：短状态句落库时带 re，指回上一句长话（换房间�
   await withRoot(async (root) => {
     const cfg = { memory: { hearEvery: 3 } }
     await bumpTurns(root, 3)
-    const first = await hearTurn(root, { text: '今天肚子有点胀，可能是吃多了', turns: 3, day: 3, stage: 1, config: cfg })
+    const first = await hear(root, { text: '今天肚子有点胀，可能是吃多了', turns: 3, day: 3, stage: 1, config: cfg })
     assert.equal(first.written, true)
     // 另一个房间（sessionId 不同）里他回了一句「好了」
-    const second = await hearTurn(root, { text: '好了', turns: 4, day: 3, stage: 1, config: cfg, sessionId: 's-other-room' })
+    const second = await hear(root, { text: '好了', turns: 4, day: 3, stage: 1, config: cfg, sessionId: 's-other-room' })
     assert.equal(second.written, true)
     const { events } = await readEvents(root)
     const heard = events.filter((e) => e.type === 'heard')
@@ -422,8 +522,8 @@ test('旁听：短状态句落库时带 re，指回上一句长话（换房间�
 
 test('回忆：被接上的那句会带一句「他后来接着说」，brief 档不展开', async () => {
   await withRoot(async (root) => {
-    const a = await appendEvent({ type: 'heard', text: '今天肚子有点胀，可能是吃多了' }, { day: 3, stage: 1, source: 'system' }, root)
-    await appendEvent({ type: 'heard', text: '好了', re: a.id }, { day: 3, stage: 1, source: 'system' }, root)
+    const a = await appendEvent({ type: 'heard', text: '今天肚子有点胀，可能是吃多了', who: OWNER }, { day: 3, stage: 1, source: 'system' }, root)
+    await appendEvent({ type: 'heard', text: '好了', re: a.id, who: OWNER }, { day: 3, stage: 1, source: 'system' }, root)
     const { events } = await readEvents(root)
 
     const { rows } = searchEvents(events, '肚子')
@@ -468,3 +568,4 @@ test('回忆：事件流翻不到但本子上记着时，不要回「没翻到�
   assert.match(out, /不过你自己的本子上记着/)
   assert.match(out, /买猫粮/)
 })
+

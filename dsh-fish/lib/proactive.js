@@ -31,6 +31,8 @@ import { deriveSelf } from './derive.js'
 import { toolArrived } from './wish.js'
 import { doneAsksOf } from './ask.js'
 import { fillOwner } from './pronoun.js'
+import { clipText } from './clip.js'
+import { SHARED_POINTER, withoutRejectedHeard } from './shared.js'
 
 /** 一天的默认上限。 */
 export const PROACTIVE_DEFAULTS = Object.freeze({
@@ -178,6 +180,21 @@ export const SILENT_MARK = 'proactive-silent:'
  */
 export const FAIL_MARK = 'proactive-fail:'
 
+/**
+ * 「醒着、做了件事、没跟人说话」的回合（2026-12-05，外部报告「点点 30 分钟唤醒」）。
+ *
+ * 这一类自 2026-11-17 加入起**什么账都不记**：额度、封顶、冷却三样都看不见它。
+ * 于是四道闸全部绕过后，只剩调度器自己的 `lastProbe` 30 分钟节流在挡——
+ * 真机一天醒 22 次、间隔稳定 30 分钟，`quietMinutes` 形同不存在。
+ *
+ * 它不是「开口」：不写 `proactive-turn:`，不占 `maxPerDay`、不起开口冷却。
+ * 但它也不是什么都没发生——她花掉了一次醒来、一段上下文。所以它和
+ * `proactive-silent:` / `proactive-fail:` 共用同一个每日封顶（4 次），
+ * 并单独给它一条 60 分钟间隔：`SILENT_QUIET_MINUTES` 的 30 分钟只够挡住
+ * 「连着醒」，挡不住「一整天每半小时干一次活」。
+ */
+export const TOOL_MARK = 'proactive-tool:'
+
 /** 一天最多允许几次静默醒来。不占 `maxPerDay`，单独封顶。 */
 export const SILENT_MAX_PER_DAY = 4
 
@@ -189,6 +206,15 @@ export const QUIET_MAX_MINUTES = 24 * 60
 export const SILENT_QUIET_MINUTES = 30
 /** 兼容旧导出：小时数。 */
 export const SILENT_QUIET_HOURS = SILENT_QUIET_MINUTES / 60
+
+/**
+ * 一次「动了手但没说话」之后，至少隔这么久才再让她醒（2026-12-05）。
+ *
+ * 不复用 `quietMinutes`（默认 360 分钟）——那是「他刚跟她说过话」的冷却，
+ * 用在动手回合上，她白天几乎没法再碰自己的活。也不复用 30 分钟的空醒冷却，
+ * 那正好等于调度器自己的节流，等于没改。
+ */
+export const TOOL_QUIET_MINUTES = 60
 
 /** 今天已经开过几次空手回合（meta `proactive-turn:<dk>:<ts>`）。 */
 export function turnsToday(events = [], dk = '') {
@@ -273,6 +299,29 @@ export function lastFailAt(events = []) {
   for (const e of events) {
     if (e?.type !== 'meta') continue
     if (!String(e.text ?? '').startsWith(FAIL_MARK)) continue
+    const ts = tsMs(e)
+    if (Number.isFinite(ts) && ts > at) at = ts
+  }
+  return at
+}
+
+/** 今天已经「醒着做了件事、没说话」几次（meta `proactive-tool:<dk>:<ts>`）。 */
+export function toolsToday(events = [], dk = '') {
+  if (!dk) return 0
+  let n = 0
+  for (const e of events) {
+    if (e?.type !== 'meta') continue
+    if (String(e.text ?? '').startsWith(`${TOOL_MARK}${dk}:`)) n += 1
+  }
+  return n
+}
+
+/** 上一次「醒着做了件事、没说话」是什么时候（毫秒）。 */
+export function lastToolAt(events = []) {
+  let at = 0
+  for (const e of events) {
+    if (e?.type !== 'meta') continue
+    if (!String(e.text ?? '').startsWith(TOOL_MARK)) continue
     const ts = tsMs(e)
     if (Number.isFinite(ts) && ts > at) at = ts
   }
@@ -400,8 +449,10 @@ export function proactiveState({ config = {}, events = [], now = Date.now(), awa
   if (!cfg.enabled) return { ...base, ok: false, why: '主动说话是关着的' }
   // 只在醒着的时间窗里：凌晨三点收到一句「我想你了」不是她自主，是她打乱了作息。
   // 配置里没有 window 时（测试/老数据）不拦，保持纯函数可测。
-  const win = Array.isArray(config?.window) && config.window.length === 2 ? config.window : null
-  if (win && !inWindow({ window: win }, new Date(now))) return { ...base, ok: false, why: '这个点不在她醒着的时段里' }
+  // 多段（2026-11-30）：任意一段命中都算醒着；只看第一段会把中午那一次醒判成「不在时段里」。
+  const hasWindow = Array.isArray(config?.windows)
+    || (Array.isArray(config?.window) && config.window.length === 2)
+  if (hasWindow && !inWindow(config, new Date(now))) return { ...base, ok: false, why: '这个点不在她醒着的时段里' }
   // fork.54：免打扰时段。他在睡觉/开会，劲儿再满也不是时候。
   if (cfg.dnd.length && dndActive(cfg.dnd, new Date(now))) return { ...base, ok: false, why: '现在是免打扰时段' }
   if (away?.kind) return { ...base, ok: false, why: '她不在家' }
@@ -412,7 +463,8 @@ export function proactiveState({ config = {}, events = [], now = Date.now(), awa
   // 2026-11-26（用户 m00123）：没送出去的那几次也算「醒过但没落地」，
   // 一起进这个封顶；理由分开说，别把「发送失败」讲成「她懒得说话」。
   const fails = failsToday(events, dk)
-  if (silentToday(events, dk) + fails >= SILENT_MAX_PER_DAY) {
+  const tools = toolsToday(events, dk)
+  if (silentToday(events, dk) + tools + fails >= SILENT_MAX_PER_DAY) {
     return { ...base, ok: false, why: fails > 0 ? '今天醒过太多次、都没落地' : '今天已经安静地醒过太多次了' }
   }
   // 上一次醒来她没开口：只隔一小会儿，别让「醒来」本身变成一种机械动作。
@@ -424,6 +476,12 @@ export function proactiveState({ config = {}, events = [], now = Date.now(), awa
   const lastSilent = lastSilentAt(events)
   if (lastSilent && now - lastSilent < SILENT_QUIET_MINUTES * 60_000) {
     return { ...base, ok: false, why: '上次醒来她没开口，隔一会儿再说' }
+  }
+  // 「做了件事但没说话」也要有间隔（2026-12-05，外部报告「点点 30 分钟唤醒」）。
+  // 这一类以前什么账都不记，四道闸全部绕过，只剩调度器 30 分钟的节流在挡。
+  const lastTool = lastToolAt(events)
+  if (lastTool && now - lastTool < TOOL_QUIET_MINUTES * 60_000) {
+    return { ...base, ok: false, why: '上次醒来她做了件事、没跟人说话，隔一会儿再说' }
   }
   // 2026-11-25（外部报告「主动回合每 30 分钟一次」）：她自己开过口，也要把
   // 「安静多久」重新计时。`idleHoursOf` 只量事件流里的话（她自己的回合里用正文
@@ -451,11 +509,12 @@ export function proactiveState({ config = {}, events = [], now = Date.now(), awa
 }
 
 /** 最近几天可以用作材料的条目（她自己的话、听见的话）。 */
-export function recentMaterial(events = [], { now = Date.now(), days = 3, limit = 8 } = {}) {
+export function recentMaterial(events = [], { now = Date.now(), days = 3, limit = 8, sharedSession = false } = {}) {
   const since = now - days * 86_400_000
   const out = []
-  for (const e of events) {
+  for (const e of withoutRejectedHeard(events)) {
     if (!PROACTIVE_MATERIAL.includes(e?.type)) continue
+    if (sharedSession && e?.type === 'heard') continue
     const ts = tsMs(e)
     if (!Number.isFinite(ts) || ts < since) continue
     const text = String(e.text ?? '').trim()
@@ -523,23 +582,28 @@ export function looseEnds(events = [], { now = Date.now(), has = null } = {}) {
  * 空手回合的处境正文（走 system prompt 段，不进对话）。
  * 只写事实与许可，不写"你应该"。
  */
-export function proactiveSection({ now = Date.now(), state = {}, material = [], loose = [], sendTools = [], countSeen = false, canLook = false, doing = false, tools = [], notes = [], works = null, interest = '' } = {}) {
+// fork 的 canLook（bili 关着就不给她够不着的念头）+ 上游 1.1.9 的 sharedSession/pronoun 并存。
+export function proactiveSection({ now = Date.now(), state = {}, material = [], loose = [], sendTools = [], countSeen = false, canLook = false, doing = false, tools = [], notes = [], works = null, interest = '', sharedSession = false, pronoun } = {}) {
   const at = new Date(now)
   const hh = String(at.getHours()).padStart(2, '0')
   const mm = String(at.getMinutes()).padStart(2, '0')
   const idle = Number.isFinite(state.idleHours) ? `${state.idleHours.toFixed(1)} 小时` : '很久'
+  const safeMaterial = sharedSession ? material.filter((m) => m?.type !== 'heard') : material
   const lines = [
     doing
       ? '（现在没有人跟你说话。这一轮不是谁找你，也不是日程安排的醒；是你自己醒着。你可以开口，也可以动手，也可以什么都不做。）'
       : '（现在没有人跟你说话。这一轮不是谁找你，也不是日程安排的醒；是你自己醒着，想不想开口由你。）',
     `现在是 ${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')} ${hh}:${mm}；距离上一次${countSeen ? '{T}来或你留下记录' : '留下记录'}已经 ${idle}。`,
   ]
-  if (material.length) {
+  if (safeMaterial.length) {
     lines.push('最近这几天你写下/听见的（要引用就指回 id，别改写事实）：')
-    for (const m of material) {
+    for (const m of safeMaterial) {
       const t = m.text.length > 60 ? `${m.text.slice(0, 59)}…` : m.text
       lines.push(`- [${m.id}] ${m.type}：${t}`)
     }
+  }
+  if (sharedSession) {
+    lines.push(`- ${SHARED_POINTER}`)
   }
   if (loose.length) {
     lines.push('还有几件事悬着：')
@@ -553,10 +617,14 @@ export function proactiveSection({ now = Date.now(), state = {}, material = [], 
   // 只摆事实：不写第几版、不催、不说该做完了。
   const wipTitle = String(works?.wip?.title ?? '').trim()
   if (wipTitle) {
+    // issue #190：动手回合里也一样，名字之外要有她自己写的那句「想做成什么样」，
+    // 不然她接上的只是「一个叫面包剑的东西」，接下来会去改一把不存在的剑。
+    const aim = clipText(String(works?.wip?.intent ?? ''), 24, '…')
     lines.push(
-      works?.wip?.stale
+      (works?.wip?.stale
         ? `你手上还有一件《${wipTitle}》，有些天没动了。`
-        : `你手上还有一件《${wipTitle}》，是你自己弄了一半的。`,
+        : `你手上还有一件《${wipTitle}》，是你自己弄了一半的。`)
+      + (aim ? `你当时想做成的是「${aim}」。` : ''),
     )
   }
   // fork.19（2026-11-02 真机）：两个去处必须如实说清——只写在对话里的，{T}不在这个
@@ -592,7 +660,7 @@ export function proactiveSection({ now = Date.now(), state = {}, material = [], 
   // 只在她的记录里点到过某件手边工具时才点名，不列全量清单（用户 m01618）。
   if (doing) lines.push(doingSection({ material, loose, tools, notes }))
 
-  return fillOwner(lines.join('\n'))
+  return fillOwner(lines.join('\n'), pronoun)
 }
 
 /** 事件流里有没有这个 id，且能不能当材料。 */
@@ -643,7 +711,7 @@ export async function writeSay(root, { text = '', refs = [], sessionId = '', why
   // day/stage 必须是真实的成长坐标（2026-11-06，issue #41）：原来写死 {day:1, stage:1}，
   // 而 writeDream 用的是 deriveSelf 的 model.day/model.stage。写死的那条会被
   // consistency() 当成阶段 1 的旧话去处，跟真正说过的话配不上对。
-  const model = deriveSelf(events, { growthDays: config.growthDays })
+  const model = deriveSelf(events, { growthDays: config.growthDays, owner: config.owner })
   const stamp = { day: model.day, stage: model.stage, source: 'tool' }
   // appendEvent 返回的就是写进去的那条事件（不是 {ok, event}，0.7.4 那次参数错位就是栽在这），
   // 所以判空只能判返回值本身。

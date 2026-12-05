@@ -28,6 +28,60 @@ import { logLine } from './log.js'
 import { send, sentTooLarge, readBody } from './observe-http.js'
 
 /**
+ * 查一次登录态要现发一次 B 站（约 1 秒）。一分钟内重复打开设置页时复用同一个答案
+ * ——`/state` 与它并行之后，这一秒不再挡页面，但也没必要每次都打一趟（issue #184）。
+ */
+const BILI_STATE_TTL_MS = 60_000
+let biliStateCache = { key: '', at: 0, body: /** @type {any} */ (null) }
+
+/**
+ * 2026-12-02（外部报告：1.1.6 观测台里 `/bili/state` 一次 4~8 秒、`/comment` 一次 8~15 秒，
+ * 越晚越慢，宿主单线程被占着、她的会话跟着发顿）。
+ *
+ * 这两个接口都是「打开页面顺手问一句」，答案晚一分钟也没关系。三件事把它们钉住：
+ * ① 失败的答案也缓存 30 秒——B 站连不上时不缓存，页面每刷新一次就再卡一次；
+ * ② 同一个键同时只打一趟 B 站（single-flight）——几处并行请求不再各打各的；
+ * ③ 评论扫描每轮最多 9 秒，超时就交上一份结果，不把这一轮挂死。
+ */
+const BILI_STATE_FAIL_TTL_MS = 30_000
+let biliStateFail = { key: '', at: 0, body: /** @type {any} */ (null) }
+let biliStateInflight = { key: '', p: /** @type {Promise<any> | null} */ (null) }
+
+const REPLIES_TTL_MS = 60_000
+const REPLIES_BUDGET_MS = 9_000
+let repliesCache = { key: '', at: 0, list: /** @type {any[]} */ ([]) }
+let repliesInflight = { key: '', p: /** @type {Promise<any[] | null> | null} */ (null) }
+
+/**
+ * 评论扫描的结果还够不够新。抽出来直接测，不用起 HTTP 服务。
+ */
+export function repliesFresh(entry, key, now, ttl = REPLIES_TTL_MS) {
+  return Boolean(entry) && entry.key === key && Boolean(entry.list) && now - entry.at < ttl
+}
+
+function withBudget(p, ms) {
+  let timer
+  const timeout = new Promise((resolve) => {
+    timer = /** @type {any} */ (setTimeout(() => resolve(null), ms))
+    timer.unref?.()
+  })
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer))
+}
+
+/** 缓存键：同一个家 + 同一份 cookie 才算同一条答案。 */
+function biliStateKey(root, cookie) {
+  return `${root}|${String(cookie ?? '').slice(-16)}`
+}
+
+/**
+ * 这份缓存还够不够新。抽出来是为了能直接测，不用起 HTTP 服务。
+ * `?fresh=1` 时调用方自己绕过它。
+ */
+export function biliStateFresh(entry, key, now, ttl = BILI_STATE_TTL_MS) {
+  return Boolean(entry) && entry.key === key && Boolean(entry.body) && now - entry.at < ttl
+}
+
+/**
  * 引导文案：别人第一次装，本机没有现成 cookie。
  */
 export const COOKIE_HINT = [
@@ -133,18 +187,48 @@ export function buildBiliRoutes(env) {
       if (req.method !== 'GET') return send(res, 405, { error: '只支持 GET' })
       const ow = await readOwner(root)
       if (!ow?.cookie) return send(res, 200, { ok: false, state: 'none', note: '还没存 B 站登录。' })
-      try {
-        const c = createClient({ cookie: ow.cookie, log: () => {} })
-        const me = /** @type {any} */ (await c.me())
-        if (!me?.isLogin) {
-          return send(res, 200, { ok: false, state: 'expired', note: 'B 站登录已过期，需要重新登录。', why: me?.why ?? '' })
-        }
-        return send(res, 200, { ok: true, state: 'ok', name: String(me.uname ?? ''), mid: String(me.mid ?? ''), canWrite: Boolean(me.canWrite) })
-      } catch (err) {
-        const msg = String(/** @type {any} */ (err)?.message ?? err)
-        logLine('warn', ['登录态：查状态时没连上 B 站', msg.slice(0, 160)], root)
-        return send(res, 200, { ok: false, state: 'error', note: `没连上 B 站：${msg.slice(0, 60)}` })
+      const fresh = /[?&]fresh=1(?:&|$)/.test(String(req.url ?? ''))
+      const key = biliStateKey(root, ow.cookie)
+      if (!fresh && biliStateFresh(biliStateCache, key, Date.now())) {
+        return send(res, 200, { ...biliStateCache.body, cached: true })
       }
+      if (!fresh && biliStateFail.key === key && Date.now() - biliStateFail.at < BILI_STATE_FAIL_TTL_MS) {
+        return send(res, 200, { ...biliStateFail.body, cached: true })
+      }
+      // 同一个键已经有一趟在问，跟着等它，不再打第二趟（2026-12-02）
+      if (biliStateInflight.p && biliStateInflight.key === key) {
+        try {
+          return send(res, 200, await biliStateInflight.p)
+        } catch {
+          return send(res, 200, { ok: false, state: 'error', note: '没连上 B 站：还在查，先等这一趟。' })
+        }
+      }
+      /** 只有「查到了」才记好答案：登录过期是稳定状态，也记；连不上记短期，下次还能重试。 */
+      const ask = async () => {
+        try {
+          const c = createClient({ cookie: ow.cookie, log: () => {} })
+          const me = /** @type {any} */ (await c.me())
+          if (!me?.isLogin) {
+            const body = { ok: false, state: 'expired', note: 'B 站登录已过期，需要重新登录。', why: me?.why ?? '' }
+            biliStateCache = { key, at: Date.now(), body }
+            return body
+          }
+          const body = { ok: true, state: 'ok', name: String(me.uname ?? ''), mid: String(me.mid ?? ''), canWrite: Boolean(me.canWrite) }
+          biliStateCache = { key, at: Date.now(), body }
+          return body
+        } catch (err) {
+          const msg = String(/** @type {any} */ (err)?.message ?? err)
+          logLine('warn', ['登录态：查状态时没连上 B 站', msg.slice(0, 160)], root)
+          const body = { ok: false, state: 'error', note: `没连上 B 站：${msg.slice(0, 60)}` }
+          biliStateFail = { key, at: Date.now(), body }
+          return body
+        }
+      }
+      const p = ask()
+      biliStateInflight = { key, p }
+      const body = await p.catch((err) => ({ ok: false, state: 'error', note: `没连上 B 站：${String(err?.message ?? err).slice(0, 60)}` }))
+      biliStateInflight = { key: '', p: null }
+      return send(res, 200, body)
     }],
 
     ['/bili/qr', async (req, res) => {
@@ -193,7 +277,7 @@ export function buildBiliRoutes(env) {
         const { events } = await readEvents(root)
         const { config } = await loadConfig(root)
         const dk = dateKey()
-        const model = deriveSelfCached(events, { growthDays: config?.growthDays })
+        const model = deriveSelfCached(events, { growthDays: config?.growthDays, owner: config?.owner })
         const r = /** @type {any} */ (await quietBrowse(root, model, config, dk, { events, force: true }, (/** @type {string} */ k, /** @type {unknown} */ m) => logLine('info', [k, String(m ?? '')], root)))
         const picks = r.picks ?? []
         return send(res, r.ok ? 200 : 409, {
@@ -299,7 +383,24 @@ export function buildBiliRoutes(env) {
       /** @type {any[]} */
       let replies = []
       if (c.enabled === true && online) {
-        replies = await scanReplies({ root, events, dateKey: dk }).catch(() => [])
+        const key = `${root}|${dk}`
+        if (repliesFresh(repliesCache, key, Date.now())) {
+          replies = repliesCache.list
+        } else if (repliesInflight.p && repliesInflight.key === key) {
+          replies = (await repliesInflight.p) ?? repliesCache.list
+        } else {
+          const cookie = (await readOwner(root).catch(() => null))?.cookie ?? ''
+          const client = createClient({ cookie, timeoutMs: 6_000, log: () => {} })
+          const p = withBudget(scanReplies({ root, events, dateKey: dk, client }), REPLIES_BUDGET_MS)
+            .then((list) => {
+              if (Array.isArray(list)) repliesCache = { key, at: Date.now(), list }
+              return Array.isArray(list) ? list : repliesCache.list
+            })
+            .catch(() => repliesCache.list)
+          repliesInflight = { key, p }
+          replies = await p
+          repliesInflight = { key: '', p: null }
+        }
       }
       send(res, 200, {
         enabled: c.enabled === true,
@@ -323,11 +424,12 @@ export function buildBiliRoutes(env) {
       const { events } = await readEvents(root)
       const { config } = await loadConfig(root)
       const a = config.at ?? {}
+      const dk = dateKey()
       send(res, 200, {
         enabled: a.enabled === true,
         online: biliOn(config),
-        repliedToOthers: repliedToOthers(events),
-        usedToday: mentionsToday(events, dateKey()),
+        repliedToOthers: repliedToOthers(events, dk),
+        usedToday: mentionsToday(events, dk),
         perDayMax: Number(a.perDayMax ?? 20),
       })
     }],

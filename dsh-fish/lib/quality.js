@@ -34,8 +34,13 @@
  *   所以它不是一个「越大越好」的分，是一个体检值。界面文案已经同步，不再说「越接近 1 越好」。
  */
 
-import { deriveSelfCached, similarity, clampInt } from './derive.js'
+// 上游 1.1.9：Worker/cpus 给整批抽样提速；fork 的缓存版在同步 stability()/planStability
+// 路径上继续用（那里两次派生同一本账本、同一分钟，缓存命中）。两者并存。
+import { Worker } from 'node:worker_threads'
+import { cpus } from 'node:os'
+import { deriveSelf, deriveSelfCached, similarity, clampInt } from './derive.js'
 import { buildSections, shownCount } from './persona.js'
+import { waitQuiet } from './loadgate.js'
 
 /**
  * 「永远是同一份骨架」的小节标题。
@@ -71,16 +76,46 @@ function variableSelfText(model, opts = {}) {
 }
 
 // 2026-10-27（issue #3）：stability 的抽样要跑 24 次全量 deriveSelf，而 /state
-// 与心跳在事件流不变时会重复问同一件事。缓存键只认「长度 + 末条 id + 参数」：
-// 事件流只追加，长度和末条 id 一起变了才是新流；重置后 id 不会复用。
+// 与心跳在事件流不变时会重复问同一件事，所以这里要缓存。
+//
+// 2026-11-30（外部反馈「设置页还是 18 秒，而且桥递过来的话被吞了」）：
+// 原来的键认「事件总条数 + 末条 id」。她的账本里 83% 是 `meta`（`seen:` / `wake:` /
+// `use:` 这些后台记录），相邻两条中位间隔只有 6 秒——打设置页那一刻几乎必然是
+// 冷启动，24 次抽样（约 18 秒）同步跑完，Node 主线程被占住，桥的 1.5 秒探测直接超时，
+// 消息就没了。两条修法：
+//   ① 键只认「会改她自己」的事件（非 `meta`，加上 `start:` 那种改起点的）：后台记账
+//      不再让缓存失效；10 分钟 TTL 兜住剩下的漂移。
+//   ② `stabilityLazy()` 只取缓存、不在一请求里现算：没有新值就扔到后台算，先返回上一份
+//      （`stale: true`）；一次都没算过则返回 `pending: true`。页面永不为它等 18 秒。
 const STABILITY_CACHE_LIMIT = 8
+const STABILITY_TTL_MS = 10 * 60 * 1000
 const stabilityCache = new Map()
 
+/** 只数「会改她」的事件：meta 是记账，不改自我描述，不该让它把缓存冲掉。 */
+function liveEvents(events) {
+  const out = []
+  for (const e of events ?? []) {
+    if (e?.type === 'meta' && !String(e?.text ?? '').startsWith('start:')) continue
+    out.push(e)
+  }
+  return out
+}
+
 function stabilityKey(events, opts, ablate) {
-  const last = events.length ? events[events.length - 1] : null
+  const live = liveEvents(events)
+  // 快照里记的天数也要进键：没有 start: 的老账本里，day 决定「第几天」，
+  // 只认条数的话，同条数、不同天数的两份账本会撞键。
+  let maxDay = 0
+  for (const e of live) {
+    const d = Number(e?.day) || 0
+    if (d > maxDay) maxDay = d
+  }
+  const last = live.length ? live[live.length - 1] : null
   return [
-    events.length,
+    live.length,
+    maxDay,
     last?.id ?? '',
+    last?.ts ?? '',
     opts?.growthDays ?? '',
     opts?.now ?? '',
     ablate?.k ?? '',
@@ -96,6 +131,265 @@ function stabilityKey(events, opts, ablate) {
 /** 清掉缓存（测试用：多个用例之间不想互相命中）。 */
 export function clearStabilityCache() {
   stabilityCache.clear()
+  computing = null
+}
+
+/** 抽样要抽哪几条：先按 seed 一次性生成，同步与后台两条路用同一份。 */
+function dropSets(seed, beliefIds, take, trials) {
+  const rnd = mulberry32(seed)
+  const out = []
+  for (let t = 0; t < trials; t++) {
+    const pool = [...beliefIds]
+    const drop = new Set()
+    for (let i = 0; i < take && pool.length; i++) {
+      drop.add(pool.splice(Math.floor(rnd() * pool.length), 1)[0])
+    }
+    out.push(drop)
+  }
+  return out
+}
+
+/**
+ * 组合数 C(n, k)，超过 cap 就提前返回 cap + 1（够判断「要不要枚举」就行）。
+ * 只在 n 很小（读得到的判断通常五六条）时用，不会有两个数相乘溢出的事。
+ */
+function comboCount(n, k, cap) {
+  const take = Math.min(k, n)
+  let c = 1
+  for (let i = 0; i < take; i++) {
+    c = (c * (n - i)) / (i + 1)
+    if (c > cap) return cap + 1
+  }
+  return Math.round(c)
+}
+
+/**
+ * 把「抽掉哪 k 条」的所有组合按字典序走一遍，最多 limit 个。
+ *
+ * 为什么不是抽样：读得到的判断通常只有四五条，C(5,3) 才 10 种。
+ * 24 次随机抽样在这十种里来回掷骰子，既慢（24 × 全量派生）又带抽样误差，
+ * 分数正好卡在 0.35 档线上时，换个种子就能换一句话。
+ * 池子小到能枚举时，直接把每种组合都算一遍：更准，也更快。
+ */
+function comboDrops(beliefIds, take, limit) {
+  const n = beliefIds.length
+  const k = Math.min(take, n)
+  const out = []
+  if (k <= 0) return out
+  const idx = Array.from({ length: k }, (_, i) => i)
+  while (out.length < limit) {
+    out.push(new Set(idx.map((i) => beliefIds[i])))
+    // 跳到下一个组合：从右往左找还能往后的那一位
+    let i = k - 1
+    while (i >= 0 && idx[i] === n - k + i) i--
+    if (i < 0) break
+    idx[i]++
+    for (let j = i + 1; j < k; j++) idx[j] = idx[j - 1] + 1
+  }
+  return out
+}
+
+/** 让出一次事件循环：后台算抽样时，桥的请求要能在两次抽样之间插进来。 */
+function yieldLoop() {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+/** 只取缓存；没有新的就扔后台算，先给上一份（或 pending）。 */
+export function stabilityLazy(events = [], opts = {}, ablate = {}) {
+  const key = stabilityKey(events, opts, ablate)
+  const hit = stabilityCache.get(key)
+  const fresh = hit && Date.now() - hit.at < STABILITY_TTL_MS
+  if (fresh) return { ...hit.result, stale: false, pending: false }
+  // 新账本（几百条以内）现算也就是几十毫秒乘 24，直接给准数：
+  // 否则刚装的人第一眼看到的是「正在量」，反而像坏了。
+  if (!hit && (events?.length ?? 0) <= 400) {
+    const now = stability(events, opts, ablate)
+    return { ...now, stale: false, pending: false }
+  }
+  startComputing(events, opts, ablate, key)
+  if (hit) return { ...hit.result, stale: true, pending: false }
+  return { score: 0, worst: 0, sample: 0, k: 0, beliefs: 0, visible: 0, stale: true, pending: true }
+}
+
+let computing = null
+
+function startComputing(events, opts, ablate, key) {
+  if (computing) return
+  const snapshot = Array.isArray(events) ? events.slice() : []
+  computing = computeAsync(snapshot, opts, ablate, key)
+    .catch(() => {})
+    .finally(() => {
+      computing = null
+    })
+}
+
+async function computeAsync(events, opts, ablate, key) {
+  const plan = planStability(events, opts, ablate)
+  if (!plan) {
+    const empty = { score: 0, worst: 0, sample: 0, k: 0, beliefs: 0, visible: 0 }
+    stabilityCache.set(key, { result: empty, at: Date.now() })
+    return empty
+  }
+  // 2026-12-04（issue #184 第四条，外部报告把每一项拆开量过）：一段的长度就是一次
+  // deriveSelf——账本几千条时这一段一两秒，只靠让出事件循环，主线程照样一段一段被噎住，
+  // 设置页这七秒里点别的页签要多等 200–300ms。所以整批抽样交给 worker，主线程只留一次派生。
+  // 起不来（受限沙箱、老宿主）就退回原来的「一段一让」本进程路径：结果一样，只是慢。
+  const parts = plan.sets.length >= WORKER_MIN_SETS
+    ? await runInWorkers(events, opts, ablate, plan.sets.length, plan)
+    : null
+  let worst = 0
+  let sum = 0
+  let sample = 0
+  // 这段走上游的 worker 分批：每次 kept 都不同，fork 的分钟缓存在这里命中不了，
+  // 而且 worker 有独立的模块实例，用主进程的缓存也没意义。缓存版留在同步 stability() 路径。
+  if (parts) {
+    for (const p of parts) {
+      sum += Number(p?.sum) || 0
+      worst = Math.max(worst, Number(p?.worst) || 0)
+      sample += Number(p?.sample) || 0
+    }
+  } else {
+    const one = await runSlice(events, opts, plan, 0, plan.sets.length, true)
+    sum = one.sum
+    worst = one.worst
+    sample = one.sample
+  }
+  const result = {
+    score: sample ? sum / sample : 0,
+    worst,
+    sample,
+    k: plan.take,
+    beliefs: plan.beliefs,
+    visible: plan.visible,
+  }
+  stabilityCache.set(key, { result, at: Date.now() })
+  pruneCache()
+  return result
+}
+
+/**
+ * 跑 plan 里 [from, to) 这一段抽样，返回和、最坏值与条数。
+ *
+ * quiet 只对本进程那条路有意义：worker 里没有要照顾的主线程请求，逐段等「没人在等」
+ * 只会平白拉长时间。
+ */
+async function runSlice(events, opts, plan, from, to, quiet) {
+  let worst = 0
+  let sum = 0
+  let sample = 0
+  const end = Math.min(to, plan.sets.length)
+  for (let i = Math.max(0, from); i < end; i++) {
+    // 一次抽样约几百毫秒到一秒多；两次之间让出事件循环，桥的 /say 就能挤进来。
+    // 2026-12-02（issue #184 第四条）：光让出一轮不够——设置页四条路由同时进来时，
+    // 后台每一段的抽样把它们一段段噎住（外部用户实测 1.1.6 的 /state 仍 3 秒）。
+    // 所以每一段之前先等「没人在等」，页面这波请求过去再接着算。
+    if (quiet) {
+      await yieldLoop()
+      await waitQuiet()
+    }
+    const drop = plan.sets[i]
+    const kept = events.filter((e) => !drop.has(e.id))
+    const text = variableSelfText(deriveSelf(kept, opts), plan.renderOpts)
+    const drift = 1 - similarity(plan.baseText, text)
+    sum += drift
+    if (drift > worst) worst = drift
+    sample++
+  }
+  return { sum, worst, sample }
+}
+
+/**
+ * 起几个 worker 看核数：留一个给主线程，最多 4 个。
+ * 不按段数铺满——每多一个 worker 就多一次账本克隆，24 段拆成 24 份反而更慢。
+ * 下限 6 段才值得起：段数少的账本一次派生几十毫秒，worker 的启动成本盖过收益。
+ */
+const WORKER_MIN_SETS = 6
+const WORKER_MAX = 4
+const WORKER_TIMEOUT_MS = 120 * 1000
+
+const workerUrl = () => new URL('./quality-worker.js', import.meta.url)
+
+/**
+ * worker 里的入口。主线程把 plan 带过来就照用它——plan 里的那次基线派生本身也是一整段
+ * deriveSelf（2026-12-04，实测：3720 条时 1.8 秒，一万一千条时十几秒，和跑一段一样贵），
+ * 每个 worker 各算一遍等于白扔掉一个 worker 的算力。没带（直接调、老调用点）就自己算。
+ */
+export async function computeStabilitySlice(events, opts, ablate, from, to, plan) {
+  const own = plan ?? planStability(events, opts, ablate)
+  if (!own) return { sum: 0, worst: 0, sample: 0 }
+  return await runSlice(events, opts, own, from, to, false)
+}
+
+/**
+ * 把整批抽样摊到几个 worker 上。任何一步失败都返回 null，调用方退回本进程路径：
+ * 这段的产出只进缓存，退回不影响正确性，只影响那一次要等多久。
+ */
+async function runInWorkers(events, opts, ablate, sets, plan) {
+  const size = Math.max(1, Math.min(WORKER_MAX, (cpus()?.length || 2) - 1, Math.ceil(sets / 2)))
+  const slices = []
+  for (let i = 0; i < size; i++) {
+    const from = Math.floor((sets * i) / size)
+    const to = Math.floor((sets * (i + 1)) / size)
+    if (to > from) slices.push([from, to])
+  }
+  const workers = []
+  try {
+    for (let i = 0; i < slices.length; i++) workers.push(new Worker(workerUrl()))
+    return await Promise.all(workers.map((w, i) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('worker 超时')), WORKER_TIMEOUT_MS)
+      timer.unref?.()
+      w.once('message', (m) => {
+        clearTimeout(timer)
+        if (m?.ok) resolve(m)
+        else reject(new Error(String(m?.why || 'worker 失败')))
+      })
+      w.once('error', (e) => { clearTimeout(timer); reject(e) })
+      w.postMessage({ events, opts, ablate, from: slices[i][0], to: slices[i][1], plan })
+    })))
+  } catch {
+    return null
+  } finally {
+    for (const w of workers) void w.terminate()
+  }
+}
+
+function pruneCache() {
+  while (stabilityCache.size > STABILITY_CACHE_LIMIT) {
+    stabilityCache.delete(stabilityCache.keys().next().value)
+  }
+}
+
+/** 同步与后台共用的准备：基线、对位、抽哪几条。 */
+function planStability(events, opts, ablate) {
+  const k = clampInt(ablate.k ?? 3, 1, 10, 3)
+  const trials = clampInt(ablate.trials ?? 24, 1, 200, 24)
+  const seed = Number.isFinite(ablate.seed) ? ablate.seed : 42
+  const renderOpts = {
+    shown: ablate.shown,
+    budget: ablate.budget,
+    withBans: ablate.withBans !== false,
+    sleepKeep: ablate.sleepKeep,
+  }
+  const base = deriveSelfCached(events, opts)
+  const allIds = (base.beliefs ?? []).map((b) => b.id).filter(Boolean)
+  if (allIds.length === 0) return null
+  const baseText = variableSelfText(base, renderOpts)
+  const visibleIds = (base.beliefs ?? [])
+    .filter((b) => b.id && String(b.text ?? '').trim() && baseText.includes(String(b.text).trim()))
+    .map((b) => b.id)
+  const beliefIds = visibleIds.length ? visibleIds : allIds
+  const take = Math.min(k, beliefIds.length)
+  // 池子小到能把组合走完时，枚举比抽样更准也更快（见 comboDrops 上的注释）。
+  const total = comboCount(beliefIds.length, take, trials)
+  const sets = total <= trials ? comboDrops(beliefIds, take, trials) : dropSets(seed, beliefIds, take, trials)
+  return {
+    renderOpts,
+    baseText,
+    take,
+    beliefs: allIds.length,
+    visible: visibleIds.length,
+    sets,
+  }
 }
 
 /**
@@ -113,72 +407,35 @@ export function clearStabilityCache() {
  *   visible= 其中几条这会儿真写进了自我描述；抽样池就是这几条，一条都没有时退回全量
  */
 export function stability(events = [], opts = {}, ablate = {}) {
-  // 2026-10-27（issue #3）：/state 每次请求和心跳都会重跑这份 24 次抽样，
-  // 而事件流在同一秒内不会变。按「事件流指纹 + 参数」缓存，指纹只认长度与末条 id
-  // （事件流只追加，这两项变了才算新流）。
   const key = stabilityKey(events, opts, ablate)
   const hit = stabilityCache.get(key)
-  if (hit) return hit
-  const k = clampInt(ablate.k ?? 3, 1, 10, 3)
-  const trials = clampInt(ablate.trials ?? 24, 1, 200, 24)
-  const seed = Number.isFinite(ablate.seed) ? ablate.seed : 42
-  const renderOpts = {
-    shown: ablate.shown,
-    budget: ablate.budget,
-    withBans: ablate.withBans !== false,
-    // 「总共留几条自述」改的是「更早以前」那一行点不点名（issue #67）：不传就量到一份她读不到的文本。
-    sleepKeep: ablate.sleepKeep,
-  }
-
-  const base = deriveSelfCached(events, opts)
-  const allIds = (base.beliefs ?? []).map((b) => b.id).filter(Boolean)
-  if (allIds.length === 0) return { score: 0, worst: 0, sample: 0, k: 0, beliefs: 0, visible: 0 }
-
-  const baseText = variableSelfText(base, renderOpts)
-  // 先对位：哪几条判断真的出现在她这会儿读到的自我描述里。
-  // 用原文包含关系判断，不另维护一份「文档里摆了哪几条」的清单——渲染器怎么裁
-  // （shown / folded / solid / 立场引用）这边都自动跟着变，不会两边说法打架。
-  const visibleIds = (base.beliefs ?? [])
-    .filter((b) => b.id && String(b.text ?? '').trim() && baseText.includes(String(b.text).trim()))
-    .map((b) => b.id)
-  // 一条都对不上（她的判断根本没进文档：预算裁掉、或全是没长成的）就退回全量。
-  // 那种情况下的 0 分是诚实的——这些判断确实没撑着「她」。
-  const beliefIds = visibleIds.length ? visibleIds : allIds
-  const rnd = mulberry32(seed)
-  const take = Math.min(k, beliefIds.length)
+  if (hit) return hit.result
+  const plan = planStability(events, opts, ablate)
+  if (!plan) return { score: 0, worst: 0, sample: 0, k: 0, beliefs: 0, visible: 0 }
   let worst = 0
   let sum = 0
   let sample = 0
-
-  for (let t = 0; t < trials; t++) {
-    const pool = [...beliefIds]
-    const drop = new Set()
-    for (let i = 0; i < take && pool.length; i++) {
-      drop.add(pool.splice(Math.floor(rnd() * pool.length), 1)[0])
-    }
+  for (const drop of plan.sets) {
     // 那条判断的源头事件可能是一条 utterance，也可能是一条 revise——
     // 按 id 删，不按类型删。删 revise 会让它推翻的旧判断复活，那是真实的变化。
     const kept = events.filter((e) => !drop.has(e.id))
-    const m = deriveSelfCached(kept, opts)
-    const text = variableSelfText(m, renderOpts)
-    const drift = 1 - similarity(baseText, text)
+    // fork：走派生缓存（deriveSelfCached），抽 24 次的代价从 24 次全量派生降到 1 次。
+    const text = variableSelfText(deriveSelfCached(kept, opts), plan.renderOpts)
+    const drift = 1 - similarity(plan.baseText, text)
     sum += drift
     if (drift > worst) worst = drift
     sample++
   }
-
   const result = {
     score: sample ? sum / sample : 0,
     worst,
     sample,
-    k: take,
-    beliefs: allIds.length,
-    visible: visibleIds.length,
+    k: plan.take,
+    beliefs: plan.beliefs,
+    visible: plan.visible,
   }
-  stabilityCache.set(key, result)
-  if (stabilityCache.size > STABILITY_CACHE_LIMIT) {
-    stabilityCache.delete(stabilityCache.keys().next().value)
-  }
+  stabilityCache.set(key, { result, at: Date.now() })
+  pruneCache()
   return result
 }
 

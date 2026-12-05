@@ -18,6 +18,8 @@ import { paths, writeAtomic, readEvents, readDaily, readConfig } from './store.j
 import { dateKey } from './settings.js'
 // 她自己的第三人称（1.0.1，issue #139）：只填固定标题里的 {S}，不碰引用的原话。
 import { normalizeSelfPronoun, fillSelf } from './selfpronoun.js'
+// 判断的来路（2026-12-03，用户 m04463）：报告是给外人看的，听说的不能印成知道的。
+import { basisText } from './basis.js'
 
 /** 她的话（可引用进报告的）：只取 HER_TYPES，meta 一律不进正文 */
 const QUOTABLE = new Set(['utterance', 'revise', 'reunion', 'narration', 'refusal', 'answer'])
@@ -180,8 +182,13 @@ export function buildReport(o = {}) {
     for (const q of quotes) {
       const t = localClock(tsOf(q))
       const tag = q.type === 'revise' ? `（改写自 ${(q.refs ?? []).join(',') || '?'}）` : ''
+      // 来源（2026-12-03，用户 m04463）：日报是给外人看的。她把一句听来的话
+      // 认成自己的判断时，这里不标，读的人就会当成她亲眼见的。
+      // 没填来源的**不补一句「没说来源」**——大多数判断本来就来自她亲眼所见，
+      // 每行都挂一句反而是噪声，只在真有来源时标出来。
+      const src = basisText(q.basis)
       L.push(`> ${String(q.text ?? '').replace(/\n+/g, ' ')}${tag}`)
-      L.push(`> — ${t}${q.verdict ? ` · ${q.verdict}` : ''}`)
+      L.push(`> — ${t}${q.verdict ? ` · ${q.verdict}` : ''}${src ? ` · 来源：${src}` : ''}`)
       L.push('')
     }
   } else {

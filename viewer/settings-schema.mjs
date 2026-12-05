@@ -47,7 +47,7 @@ export const TTS_VOICES = [
 export const SETTINGS = [
   { group: '成长节奏', key: 'growthDays', label: '成长天数', kind: 'num', min: 7, max: 180, step: 1, hint: '走完四个阶段用多少天' },
   { group: '成长节奏', key: 'wakesPerDay', label: '每天醒来几次', kind: 'num', min: 0, max: 12, step: 1, hint: '0 = 只在你找她的时候才在' },
-  { group: '成长节奏', key: 'window', label: '她醒着的时间', kind: 'window', hint: '之外不叫她、不主动说话' },
+  { group: '成长节奏', key: 'window', label: '她醒着的时间', kind: 'window', hint: '之外不叫她、不主动说话。1.1.6 起可以分成 1–4 段（中午一段、晚上一段）——多段在 DSH 自己的设置页配；在这里改会合并回一段' },
 
   { group: '每日配额', key: 'daily.events', label: '每天推几条成长事件', kind: 'num', min: 0, max: 12, step: 1 },
   { group: '每日配额', key: 'daily.questions', label: '其中她向你提问几条', kind: 'num', min: 0, max: 6, step: 1, hint: '防退化成问答机器' },
@@ -92,6 +92,8 @@ export const SETTINGS = [
   // 1.0.6（用户 m00805）：给外部桥用的本机投递口，默认关。与主仓 fish/bridge/（QQ 桥，
   // 独立进程）是两回事——这个是宿主插件内那条 /dsh-fish/say 之外的备用口子。
   { group: '桥接投递口', key: 'bridge.port', label: '投递口端口', kind: 'num', min: 0, max: 65535, step: 1, hint: '0 = 不开（默认）。开了只绑 127.0.0.1，给外部 IM 桥投递消息用；接 QQ 用主仓的桥，不走这里' },
+  // 上游 1.1.9：桥认下来的会话名单（speakerId），名单里的私聊才算「他」。
+  { group: '桥接投递口', key: 'bridge.ownerIds', label: '认作他的会话名单', kind: 'list', hint: '逗号分隔的 speakerId。填了之后私聊只认名单里那几个，没带的按外客算；留空 = 老路（私聊都算他）' },
 
   { group: '日记', key: 'diary.enabled', label: '她每天写日记', kind: 'bool' },
   { group: '日记', key: 'diary.visible', label: '日记给你看', kind: 'bool', hint: '默认关——这是她的本子' },
@@ -101,10 +103,16 @@ export const SETTINGS = [
   // 量闸（每天几条/每条几字/同人一天一条）上游客户端不画、是代码层配额，进 INTERNAL。
   { group: '认识人', key: 'people.others.enabled', label: '记下她在群里说的话', kind: 'bool', hint: '1.0.9（认识人 S2-a）：她在群聊或别人私聊里说出口的话留一句在本机（默认每天最多 8 条、每条 300 字、同一个人一天一条）。这只算「我跟这个人说过话」的凭据，不变成她的判断。关掉就不再记新的，已经记下的不删；没接群聊桥时开着也没有东西可记。这个开关同时管「认识的人」档案——关掉，她的世界里就只有你一个' },
   { group: '认识人', key: 'people.others.rememberOthers', label: '记下群里别人说的话', kind: 'bool', danger: true, hint: '1.0.9（认识人 S2-b）：群里别人说的那一句留在本机记忆里（默认每天最多 5 条、每条 160 字、同一个人一天一条；不知道是谁说的不记）。注意这件事撤不回来——记录只能往后写、删不掉，开之前想清楚。关掉就不再记新的，已经记下的不删' },
+  // 上游 1.1.9（2026-12-04，用户 m01166）：群聊隐私三态。null=没配过（按自动，配了桥就算开），
+  // true/false=他表过态。查看器用下拉表达三态：存 "auto" 会被服务端压回 null（没配过）。
+  { group: '认识人', key: 'privacy.sharedSession', label: '群聊里藏起私聊内容', kind: 'select', options: [['auto', '自动（没表过态，配了桥就开）'], ['on', '开（一直藏）'], ['off', '关（按他说的，不藏）']], danger: true, hint: '保守档下群聊轮不摆私聊 heard 的原文；默认「自动」= 配了桥就算开。选关是你的明确表态，系统不再替你开' },
+  { group: '认识人', key: 'privacy.hideOnlyInGroup', label: '只在群聊轮藏', kind: 'bool', hint: '默认关（保守档：不分场次一律藏）。开着则只在群聊轮收紧、私聊轮照常写原话。上面那项选「关」时这一项没有作用' },
 
   { group: '回忆与遗忘', key: 'recall.oldDays', label: '多久以前的事开始忘', kind: 'num', min: 0, max: 365, step: 1, hint: '天；0 = 不设门槛' },
   { group: '回忆与遗忘', key: 'recall.minCue', label: '要多具体的线索才想得起来', kind: 'num', min: 0, max: 1, step: 0.05, hint: '0 = 什么都翻得到，调大忘得更狠' },
   { group: '回忆与遗忘', key: 'recall.jitter', label: '门槛的「今天状态」浮动', kind: 'num', min: 0, max: 1, step: 0.05, hint: '0 = 完全确定；0.2 = 上下浮 20%' },
+  // 上游 1.1.9（1.1.8 起）：「没查却说查过了」也记账，只记不改她的话。
+  { group: '回忆与遗忘', key: 'claim.unchecked', label: '记下「没查却说查过」', kind: 'bool', hint: '只记账（meta claim），不改她说过的话。关掉就整个不记' },
 
   { group: '冷落', key: 'absenceAfterDays', label: '你多久不出现算冷落', kind: 'num', min: 1, max: 30, step: 1, hint: '天' },
 
@@ -117,6 +125,8 @@ export const SETTINGS = [
   { group: '刷站', key: 'browse.keywords', label: '额外的搜索词', kind: 'list', hint: '逗号分隔；空 = 只看首页/排行' },
   { group: '刷站', key: 'browse.window', label: '什么时候能上网', kind: 'window', hint: '醒着不一定要上网，上网只在醒着时发生' },
   { group: '刷站', key: 'browse.voices', label: '让她读评论区', kind: 'bool', hint: '关掉也能上网，只是她再也读不到别人的说法' },
+  // 上游 1.1.9（issue #208）：自动整理往回看几天，默认 7，服务端会夹到 1–60。
+  { group: '刷站', key: 'browse.pendingDays', label: '自动整理往回看几天', kind: 'num', min: 1, max: 60, step: 1, hint: '手动整理按最近优先；这个数只管自动整理。默认 7 天' },
 
   { group: '避雷', key: 'avoid.keywords', label: '不想看的关键词', kind: 'list', hint: '逗号分隔' },
   { group: '避雷', key: 'avoid.upMids', label: '屏蔽的 UP 主', kind: 'list', hint: 'mid，逗号分隔' },
@@ -170,6 +180,9 @@ export const SETTINGS = [
   { group: '记忆与上下文', key: 'memory.sleepKeep', label: '总共留多少条自述', kind: 'num', min: 0, max: 100, step: 1, hint: '超出后最早的折进「更早以前」；0 = 一条不留' },
   { group: '记忆与上下文', key: 'memory.beliefsShown', label: '一轮摆几条判断', kind: 'num', min: 1, max: 8, step: 1, hint: '其余折成一行' },
   { group: '记忆与上下文', key: 'memory.hearEvery', label: '每几轮旁听你一句话', kind: 'num', min: 0, max: 50, step: 1, hint: '0 = 不记；记的是你曾经说过什么' },
+  // 上游 1.1.9（2026-12-05，用户 m02670）：连续记忆默认关；只决定她认不认识 her_soul，
+  // 不改身份段其他内容。关着时工具不挂在她的工具面上（fork.13：不说有一扇锁着的门）。
+  { group: '记忆与上下文', key: 'soul.enabled', label: '连续记忆（her_soul）', kind: 'bool', hint: '默认关。开着她才看得到那张「这一阵接得上什么」的卡；关着连工具名都不给她' },
 
   { group: '规则与申请', key: 'rules.offers', label: '允许她提「想改一条规矩」', kind: 'bool', hint: '关掉只是最近别来要东西，已有授权不撤销' },
   { group: '规则与申请', key: 'rules.holdDays', label: '几天不处理算搁置', kind: 'num', min: 1, max: 30, step: 1, hint: '搁置不算驳回、不加重冷却' },
@@ -185,6 +198,8 @@ export const SETTINGS = [
   { group: '工具面', key: 'tools.preset', label: '会话 preset', kind: 'text', hint: '宿主按 preset 收窄工具；宿主那侧没打通前留空（写了也不生效，别写一个假装生效的名字）' },
   { group: '工具面', key: 'tools.allow', label: '额外放行的工具', kind: 'list', hint: '宿主工具名白名单（如 schedule_create、bring_back），逗号分隔；空 = 只给她自己的那些' },
   { group: '工具面', key: 'tools.restrict', label: '工具面收窄', kind: 'bool', danger: true, hint: '关掉她会看到宿主的全部工具，会开始做很多她本来不做的事' },
+  // 上游 1.1.9（观测站 beta）：默认关；开着才注册第二套只读界面（/dsh-fish-webui）。
+  { group: '工具面', key: 'webui.enabled', label: '观测站（beta，第二套界面）', kind: 'bool', danger: true, hint: '默认关。开着才挂那条只读界面的路由；关着一条都不注册。和查看器是两回事' },
 
   // 自动备份（1.0.1 上游，用户 m00002）：到点自己存一份。目标列表/口令在数据页管，
   // 这里只放节奏开关。lastAt / extras 是运行时状态，不做成旋钮（见测试里的 INTERNAL）。

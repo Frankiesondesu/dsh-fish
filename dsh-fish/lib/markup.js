@@ -34,6 +34,11 @@
  * （`stripToolMarkup` / `stripLeakedToolSyntax`）已经全干净，只剩 `stripToolShell`
  * 自己对 F 仍原样返回——三个函数对同一段给出两个答案。这里把 F 也收进配对扫：
  * 开标签被 DSML 残标打断时先补回 `<`，仍然认不出 `text` 段就按原样返回。
+ *
+ * 2026-12-02（issue #193）：上面两道门都要求先看到 `parameter` 或 DSML 标记，
+ * 于是**裸的壳标签**两道门都进不去——模型只吐一个 `</invoke>` 时它被当成她的正文
+ * 显示出来、也不落「只剩工具调用标记」那行日志。`SHELL_TAGS` 本来就认识它，
+ * 缺的是「贴着首尾的壳残留」这道门，见 `cutShellEdges()`。
  */
 
 /**
@@ -50,10 +55,125 @@ const SHELL_PAIR = /<parameter\s+name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))\
  * 以及剥完剩下的孤立 `</parameter>`（DSML 分支里删掉了开标签，收尾没人管）。
  * 只在「已经认出参数段」或「已经撞上 DSML 标记」的文本上用，正常正文碰不到它。
  */
-const SHELL_TAGS = /<\/?(?:invoke|calls|function_calls)\b[^>]*>|<\/\s*parameter\s*>/gi
+/**
+ * 一个壳标签的**唯一写法**，其余常量都从它拼出来（2026-12-02 收口）。
+ *
+ * 收成一处的原因：同一份标签写法原来抄了四遍（`SHELL_TAGS` / `SHELL_ONE` /
+ * `SHELL_LEAD` / `SHELL_TRAIL`），改一处漏三处就会互相漂。第一次漂的结果是
+ * `</ invoke>`、`< invoke name="…">`（`<` 或 `/` 后面带空格）四个常量全都不认，
+ * 探针二把它们照样漏成正文——模型吐标记时带不带空格不由我们决定。
+ *
+ * 认识：`<` 任意空白 `[/]` 任意空白 `invoke|calls|function_calls` …`>`，以及孤立的
+ * `</parameter>`（DSML 分支删掉了开标签，收尾没人管）。**开**的 `<parameter …>`
+ * 不在里面：正文中间提到却没写收尾的那种，按既定设计必须原样留着。
+ */
+const SHELL_TAG_SRC = '<\\s*/?\\s*(?:invoke|calls|function_calls)\\b[^>]*>|<\\s*/\\s*parameter\\s*>'
+
+/** 全部壳标签（带 g，剥壳用）。别在 `.test()` 里直接用它——它会记 lastIndex。 */
+const SHELL_TAGS = new RegExp(SHELL_TAG_SRC, 'gi')
 
 /** 剥完壳剩下的尾巴：只有空白和标点才当成壳的一部分吸收掉（`</invoke>。`）。 */
-const SHELL_TAIL = /^[\s。，、！？；：…—,.;:!?~)\]】」』”’]*$/
+const SHELL_TAIL = /^[\s。，、！？；：…—,.;:!?~)\]】」』”’>]*$/
+
+/** 一个壳标签（不带 g，供 `.test()` / `.match()` 逐次用）。 */
+const SHELL_ONE = new RegExp(SHELL_TAG_SRC, 'i')
+
+/** 贴着行首的一串壳标签（只在那一行除了壳什么都没有时才用，见 `SHELL_LEAD_RUN`）。 */
+const SHELL_LEAD = new RegExp(`^[ \\t]*(?:${SHELL_TAG_SRC}[ \\t]*)+`, 'i')
+
+/** 贴着行尾的壳标签，连同它后面的标点尾巴（`</invoke>。`）。 */
+const SHELL_TRAIL = new RegExp(`\\s*(?:${SHELL_TAG_SRC})[\\s。，、！？；：…—,.;:!?~)\\]】」』”’>]*$`, 'i')
+
+/**
+ * 贴在**中间某一行**行尾的壳（`今天风挺大。</invoke>` 后面还接着下一段）。
+ *
+ * `SHELL_TRAIL` 只认整段的末尾，`dropShellLines` 只认「整行只有壳」，两样都够不着
+ * 这种夹在中间的——她会把 `</invoke>` 连同上一句一起说出来（issue #193 同一族）。
+ *
+ * 收得比上面两个都窄：壳前面必须已经是**句子收尾**（`。！？…` 这类）。
+ * `你可以写 </invoke>` 是她在讲这个标签，句子没说完，留着。
+ */
+const LINE_END_SHELL = new RegExp(
+  `([。！？…~!?"'」』）)])[ \\t]*(?:(?:${SHELL_TAG_SRC})[ \\t]*)+[。，、！？；：…—,.;:!?~)\\]】」』”’>]*$`,
+  'i',
+)
+
+/**
+ * 句末之后的壳，**后面还接着她的话**（`把窗关上了。</invoke>然后我坐下了。`）。
+ *
+ * 与 `LINE_END_SHELL` 同一条判据（壳前面必须已经是句子收尾），只是不要求贴在行尾。
+ * 2026-12-03 复查：`LINE_END_SHELL` 认行尾、`SHELL_TRAIL` 认整段末尾，两样都够不着
+ * 「同一行里壳后面还有话」——用户看到的就是 `把窗关上了。</invoke>然后我坐下了。`。
+ * 壳前面没有句末记号的（`前半句</invoke>后半句`、`写 </invoke> 这个标签`）仍然不动。
+ */
+const SENTENCE_SHELL = new RegExp(
+  `([。！？…~!?」』”’）)\\n])[ \\t]*(?:(?:${SHELL_TAG_SRC})[ \\t]*)+[。，、！？；：…—,.;:!?~)\\]】>]*`,
+  'gi',
+)
+/**
+ * 位置 `at` 上的壳标签是不是被引号夹着的**引用**（`她写：「</invoke>」。`）。
+ *
+ * 这种形状 she 在讲这个标签，删掉就是替她删字；但只看正则分不出来——
+ * `SHELL_TRAIL` 会把 `</invoke>」。` 整串当残骸收走。所以额外看两边：
+ * 前面紧挨着开引号、壳后面紧跟着收引号，才认定是引用。
+ *
+ * @param {string} text
+ * @param {number} at 壳标签的起始位置
+ */
+function inQuotedTag(text, at) {
+  const src = String(text ?? '')
+  // `at` 可能落在壳前面的空白上（`SHELL_TRAIL` 的 `\s*` 会把它一起匹配进来），先跳过。
+  const start = at + (src.slice(at).match(/^[ \t]*/) || [''])[0].length
+  const before = src.slice(0, start).replace(/[ \t]*$/, '')
+  if (!/["'「『“‘]/.test(before.slice(-1))) return false
+  const sticky = new RegExp(SHELL_TAG_SRC, 'iy')
+  sticky.lastIndex = start
+  const m = sticky.exec(src)
+  if (!m) return false
+  const after = src.slice(start + m[0].length).replace(/^[ \t]*/, '')
+  return /["'」』”’]/.test(after.slice(0, 1))
+}
+
+/** 同上，不带 g——`.test()` 用它，免得记 lastIndex。 */
+const SENTENCE_SHELL_ONE = new RegExp(SENTENCE_SHELL.source, 'i')
+
+/**
+ * 结尾的半截壳：`我把窗关上了。</invoke`（模型把标记截断了，没写 `>`）。
+ *
+ * 2026-12-03 复查后**连收两次**，因为它原先会吃掉她真说的话：
+ *
+ * 1. 字符类改成「可打印 ASCII 且不含 `>`」。早先写 `[^>]*$` 时，
+ *    `这个标签叫 \`</invoke\`，用来收尾。` 会被切成 `这个标签叫 \``——连后面的
+ *    中文半句一起没了，而那句话里真正像标记的只有 `</invoke`。
+ * 2. 前面必须跟**句子已经收尾的记号**（`。！？…`）或换行或整段开头。
+ *    `我把窗关上了。</invoke` 是壳残留（上一句已经说完了）；
+ *    `那个闭合标签就是 </invoke` 是她在说话（「就是」后面接的是名词），留着。
+ *
+ * 分不清就不删——与项目一贯的「宁可漏判，不可把她真说的话切掉」一致。
+ */
+const SHELL_HALF = '<\\s*/?\\s*(?:invoke|calls|function_calls|parameter)\\b[\\x20-\\x3d\\x3f-\\x7e]*$'
+/** 半截壳前面得是「这句话已经说完了」的记号；整段开头也算。 */
+const SHELL_HALF_TOP = new RegExp(`(^|[。！？…~!?\\n])([ \\t]*${SHELL_HALF})`, 'i')
+/** 末尾有没有半截壳（不带捕获组，给「要不要打日志」用）。 */
+const SHELL_HALF_END = new RegExp(SHELL_HALF, 'i')
+
+/**
+ * 贴着整段开头的**未闭合**参数段开标签（`<parameter name="content">`）。
+ *
+ * 为什么单开一条（2026-12-04，issue #205）：`SHELL_TAG_SRC` 当年故意不认开标签，
+ * 理由是「正文中间提到却没写收尾的那种，按既定设计必须原样留着」——那条理由对
+ * **中间**成立（她可能在讲这个标签长什么样），对**开头**不成立：一句话涉及不到
+ * 以调用体开头。实测那一轮她的正文第一句就是 `<parameter name="content">补了一篇日记…`，
+ * 收尾漏了，成对清洗（`SHELL_PAIR`）扫不出配对，于是界面上原样显示、也原样进账本。
+ *
+ * 所以只在两个条件同时成立时才认：① 贴整段开头（含前面只有空白）；② 全文没有
+ * 任何 `</parameter>`。条件是「与」，缺一条都不动——成对的走 `stripToolShell` 更早
+ * 那一步，中间引用的留给她。
+ */
+const OPEN_PARAM_LEAD = /^[ \t]*(?:<parameter\s+name\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)\s*>[ \t]*)+/i
+/** 全文里有没有参数段的收尾（不带 g，`.test()` 不记 lastIndex）。 */
+const CLOSE_PARAM_ANY = /<\/parameter\s*>/i
+
 
 /** 标记的核心片段。全角竖线 `｜` 是 U+FF5C，别写成半角 `|`。 */
 const TOKEN = '｜｜DSML｜｜'
@@ -64,7 +184,251 @@ const WHOLE = /<\/?｜｜DSML｜｜[^>]*>/gi
 
 /** 这段正文里有没有工具调用标记（给「要不要打一行日志」用）。 */
 export function hasToolMarkup(text) {
-  return CORE.test(String(text ?? ''))
+  const raw = String(text ?? '')
+  if (CORE.test(raw)) return true
+  // issue #193：裸的壳标签（`</invoke>`、`</calls>`）不含 DSML 标记，但它同样是
+  // 「这一步没有正文」的证据。只认这三个标签词，`<div>`、`a < b` 碰不到。
+  if (SHELL_ONE.test(raw)) return true
+  // 流被截断在标签中间（`</invoke`、`<function_calls`）——末尾那半截没有 `>`。
+  // 这一条**只管「要不要打那行日志」**：半闭合的标签和她真说的话分不开
+  // （`那个闭合标签就是 </invoke` 也以它结尾、也没写 `>`），正文层不动它。
+  return SHELL_HALF_END.test(raw)
+}
+
+/** 把 `SHELL_TAGS` 那份写法按 g 跑一遍（每次都从头，别让 lastIndex 串台）。 */
+function stripShellTags(text) {
+  SHELL_TAGS.lastIndex = 0
+  return String(text ?? '').replace(SHELL_TAGS, '')
+}
+
+/**
+ * 整段只有壳标签（`</invoke>`、`</calls>`、`</parameter>`，可带句号之类的尾巴），
+ * 一句真话都没有。issue #193。
+ *
+ * 判据刻意窄：壳标签去掉之后，剩下的只能是空白与标点。中间夹着真话的
+ * （`前半句</invoke>后半句`）不算——那是正文里提到，删了就是替她删字。
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isOnlyShell(text) {
+  const t = String(text ?? '')
+  if (!t.trim()) return false
+  const rest = stripShellTags(t)
+  return rest !== t && SHELL_TAIL.test(rest)
+}
+
+/**
+ * 切掉「贴在某一句话末尾」的壳（`今天风挺大。</invoke>` → `今天风挺大。`），
+ * 后面还接着别的行时也照样切——那一行已经说完了，壳是残留。
+ *
+ * 只在**句子已经收尾**之后动（见 `LINE_END_SHELL`）；围栏里的不动。
+ */
+function cutLineEndShells(text) {
+  if (!text.includes('\n')) return text
+  const lines = text.split('\n')
+  let fenced = false
+  let changed = false
+  const kept = lines.map((line) => {
+    if (FENCE.test(line)) {
+      fenced = !fenced
+      return line
+    }
+    if (fenced) return line
+    // `\r` 单独拿出来：切完要原样贴回去，不能顺手把 CRLF 改成 LF。
+    const cr = line.endsWith('\r') ? '\r' : ''
+    const body = cr ? line.slice(0, -1) : line
+    const m = body.match(LINE_END_SHELL)
+    if (!m) return line
+    changed = true
+    return body.slice(0, m.index + m[1].length) + cr
+  })
+  return changed ? kept.join('\n') : text
+}
+
+/**
+ * 切掉「句子收尾之后、同一行里还接着说话」的壳（`把窗关上了。</invoke>然后我坐下了。`
+ * → `把窗关上了。然后我坐下了。`）。围栏里的不动。
+ */
+function cutSentenceShells(text) {
+  SENTENCE_SHELL.lastIndex = 0
+  if (!SENTENCE_SHELL_ONE.test(text)) return text
+  let out = ''
+  let cursor = 0
+  let m
+  let changed = false
+  while ((m = SENTENCE_SHELL.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      SENTENCE_SHELL.lastIndex += 1
+      continue
+    }
+    const at = m.index + m[1].length
+    // 围栏里的是她在教人写标记，删了就是替她改代码。
+    if (inFence(text, at)) continue
+    // 引号夹着的（`她写：「</invoke>」。`）是引用，不是残骸。
+    if (inQuotedTag(text, at)) continue
+    // 只留「句子收尾」那一个字，壳（连同尾随空白）丢掉。
+    out += text.slice(cursor, at)
+    cursor = m.index + m[0].length
+    changed = true
+  }
+  if (!changed) return text
+  out += text.slice(cursor)
+  return out
+}
+
+/**
+ * 「这句话已经说完了」的记号。半截壳（`</invoke` 没有 `>`）**只在它后面**才当成残骸：
+ * `我把窗关上了。</invoke` 是壳残留，`那个闭合标签就是 </invoke` 是她在说话。
+ */
+const SENTENCE_END = /[。！？…~!?"'」』）)\n]/
+
+/**
+ * 剥掉贴着首尾的壳标签，以及**独立成行**的壳标签（`话。</invoke>`、`</invoke>\n话`、
+ * `第一段\n</invoke>\n第二段`）。
+ *
+ * 只动**边上**的和**独占一行**的那些：夹在两句真话中间同一行的
+ * （`前半句</invoke>后半句`）留着——那是正文里提到，删了就是替她删字。
+ * 壳标签剥完只剩空白/标点的，整段返回空串。
+ *
+ * @param {string} text
+ * @param {{context?: string, atStart?: boolean, atEnd?: boolean}} [options] 流式用。
+ *   `context` 是这段文字**前面**已经放出去的那几个字；`atStart` / `atEnd` 是「这一块
+ *   是不是就是整段话的开头 / 末尾」。流里的一块往往只是整段中间的一小截，两头都不等于
+ *   整段的两头——两头都按「就是边缘」去切，就会替她删掉正在讲的那个标签
+ *   （2026-12-03 复查出的两处误删：`` `</invoke` `` 被吞成 `` ` ``、`你可以写 </invoke>`
+ *   里的壳在流式里没了）。
+ * @returns {string}
+ */
+function cutShellEdges(text, { context = '', atStart = true, atEnd = true } = {}) {
+  let t = String(text ?? '')
+  if (!t) return t
+  if (!(SHELL_ONE.test(t) || SHELL_HALF_END.test(t) || OPEN_PARAM_LEAD.test(t))) return t
+  const before = String(context ?? '').slice(-1)
+  // 「这一块的开头，算不算整段话的开头」：真正在开头，或者上一块正好停在句末。
+  const opensSegment = atStart || !before || SENTENCE_END.test(before)
+  // 整段只有壳：不管在不在末尾，都是「这一步她没有正文」。
+  // 但围栏里的不算——`~~~\n</invoke>\n~~~` 是她在教人写这个标签，剥完只剩围栏线，
+  // 正好也满足「只剩空白和标点」，会连代码块一起吞掉。
+  if (!FENCE_ANY.test(t) && isOnlyShell(t)) return ''
+  // 未闭合的参数段开标签贴在整段开头（2026-12-04，issue #205）：只剥这一圈，
+  // 后面全是她真说的话。三条闸一起守：开头（流里要真是这一整段的开头）、不在围栏里、
+  // 全文没有收尾标签——缺一条就交回原样，宁可漏判。剥完什么都不剩时也不动：
+  // 那种是「这一步她没有正文」，交给下面那几条。
+  //
+  // 有收尾标签的不归这里管：成对的 `content` 段走上面 `scanShellPairs` 那条老路
+  // （issue #166 —— 参数不是 `text` 的整段都是调用体，不是正文，结果本来就是空）。
+  if (opensSegment && !CLOSE_PARAM_ANY.test(t) && !inFence(t, 0)) {
+    const opened = t.replace(OPEN_PARAM_LEAD, '')
+    if (opened !== t && opened.trim()) t = opened
+  }
+  // 流被截断在标签中间（`我把窗关上了。</invoke`）：末尾那半截没有 `>`，
+  // 上面几个带 `>` 的正则全都够不着。**只认紧跟在句末/换行/整段开头之后的**——
+  // 前面还有半句话说没说完的（`那个闭合标签就是 </invoke`）留着，那是她在说话。
+  // 围栏（```）里的不动：她在代码块里教人写标记时，那是内容不是残骸。
+  const half = t.match(SHELL_HALF_TOP)
+  if (half) {
+    // `half[1]` 为空 = 这个匹配是靠 `^` 落在**这一块**的开头；那只有在它真的是整段开头、
+    // 或者上一块停在句末时才算数（流里被切开的块不算）。
+    const ok = half[1] ? true : opensSegment
+    if (ok) {
+      const at = half.index + half[1].length
+      if (!inFence(t, at)) t = t.slice(0, at)
+    }
+  }
+  t = dropShellLines(t)
+  t = cutLineEndShells(t)
+  // 同一行里「句子收尾 + 壳 + 接着说」（`把窗关上了。</invoke>然后我坐下了。`）：
+  // 上面两条只管行尾和整段末尾，这种夹在句子中间的原来一个都不认（2026-12-03 复查）。
+  t = cutSentenceShells(t)
+  // 外面可能裹着两三层（`</invoke></calls>`），逐层剥到不再变。
+  for (let i = 0; i < 8; i += 1) {
+    const prev = t
+    // 行首的壳：同样要知道「这块开头算不算整段开头」，否则流里一句
+    // `你可以写 </invoke>`（壳被切在下一块开头）会被当行首残骸剥掉。
+    if (!inFence(t, 0) && opensSegment) t = t.replace(SHELL_LEAD, '')
+    // 这一条只认「整段正文的末尾」。流里一块的末尾后面还可能接着她的话，
+    // `你可以写 </invoke>` 就是这种情况——那句还没说完，壳是她正在讲的东西。
+    if (atEnd) {
+      const trail = t.match(SHELL_TRAIL)
+      if (trail && !inFence(t, trail.index) && !inQuotedTag(t, trail.index)) t = t.slice(0, trail.index)
+    }
+    if (t === prev) break
+  }
+  return SHELL_TAIL.test(t) ? '' : t
+}
+
+/**
+ * 一串完整壳标签贴在「句子已收尾」之后的起点（`今天风挺大。</invoke>` 的 `</`）；
+ * 没有就 -1。流式用：这种位置到底是残骸、还是她在讲这个标签，得看下一块写的是什么。
+ * @param {string} text
+ * @returns {number}
+ */
+export function shellResidueStart(text) {
+  const m = String(text ?? '').match(LINE_END_SHELL)
+  return m ? m.index + m[1].length : -1
+}
+
+/** 这一行是不是只由壳标签和空白标点组成（`</invoke>`、`  </calls>。`）。 */
+function isShellLine(line) {
+  const t = String(line ?? '').trim()
+  if (!t) return false
+  const rest = stripShellTags(t)
+  return rest !== t && SHELL_TAIL.test(rest)
+}
+
+/** 围栏（```` ``` ```` / `~~~`）的开合行；里面的内容是她要原样给人看的。 */
+const FENCE = /^\s{0,3}(?:```|~~~)/
+/** 同上，但只要这段文字里**任何一行**是围栏线就算（`FENCE` 没带 `m`，只认第一行）。 */
+const FENCE_ANY = /^\s{0,3}(?:```|~~~)/m
+
+/**
+ * 位置 `at` 是不是落在还没合上的围栏里。
+ *
+ * 只用于「要不要剥这一圈」的判断：她在代码块里写 `</invoke>` 时不能删。
+ */
+export function inFence(text, at) {
+  let offset = 0
+  let fenced = false
+  for (const line of String(text).split('\n')) {
+    const end = offset + line.length
+    if (FENCE.test(line)) {
+      fenced = !fenced
+      offset = end + 1
+      continue
+    }
+    if (at <= end) return fenced
+    offset = end + 1
+  }
+  return fenced
+}
+
+/**
+ * 丢掉那些「整行只有壳标签」的行。多行正文里夹一个裸壳时（`第一段` / `</invoke>` /
+ * `第二段`），它既不在首尾、又不是只有整段——`cutShellEdges` 的边缘判断够不着，
+ * 留着她就「说」出一行 `</invoke>`。整行只有壳才丢，行里带真话的不动。
+ *
+ * 围栏里的不动：她在代码块里教人写 `</invoke>` 时那是内容，删一行就是替她改代码。
+ */
+function dropShellLines(text) {
+  if (!text.includes('\n')) return text
+  const lines = text.split('\n')
+  let fenced = false
+  let dropped = false
+  const kept = []
+  for (const line of lines) {
+    if (FENCE.test(line)) {
+      fenced = !fenced
+      kept.push(line)
+      continue
+    }
+    if (!fenced && isShellLine(line)) {
+      dropped = true
+      continue
+    }
+    kept.push(line)
+  }
+  return dropped ? kept.join('\n') : text
 }
 
 /** 把 `SHELL_PAIR` 扫一遍，按出现顺序返回 `{ name, start, end, inner }`（不 splice）。 */
@@ -94,19 +458,26 @@ function scanShellPairs(source) {
  * 不动的形状：收尾没闭合的、正文中间提到 `<parameter>` 而没写 `</parameter>` 的
  * ——宁可漏判，不可把她真说的话切掉。
  *
+ * 2026-12-02（issue #193）：没有 `parameter` 的**裸壳标签**也走这里。整段只有壳就返回
+ * 空串，壳贴在首尾就剥掉那一圈（`话。</invoke>` → `话。`）；夹在两句真话中间的不动。
+ *
  * @param {string} text
  * @returns {string}
  */
-export function stripToolShell(text) {
+export function stripToolShell(text, { context = '', atStart = true, atEnd = true } = {}) {
   const original = String(text ?? '')
-  if (!original || !/parameter/i.test(original)) return original
+  if (!original) return original
+  // issue #193：`</invoke>` / `</calls>` 这类没有参数段的壳，原来在门口就被退回去了。
+  if (!/parameter/i.test(original)) return cutShellEdges(original, { context, atStart, atEnd })
   // issue #166 的 F（2026-11-26）：`<｜｜DSML｜｜ parameter name="text">…` 这种开标签
   // 比参数段少了 `<` 这一笔，配对扫认不出来。只把这一笔补回去，别的字符不动；
   // 补完仍然认不出 `text` 段就按原样返回——那种是 DSML 形态的调用体，不该当正文。
   const source = original.replace(/<｜｜DSML｜｜\s*(?=parameter\b)/gi, '<')
   const normalized = source !== original
   const pairs = scanShellPairs(source)
-  if (!pairs.length) return original
+  // issue #193：`</parameter>` 自己就含 `parameter`，但扫不出参数段——那是裸的壳收尾，
+  // 交给贴着边剥的那条路，不要在这里一律原样返回。
+  if (!pairs.length) return cutShellEdges(original, { context, atStart, atEnd })
   if (normalized && !pairs.some((p) => p.name === 'text')) return original
 
   let out = ''
@@ -122,6 +493,28 @@ export function stripToolShell(text) {
   if (SHELL_TAIL.test(tail)) tail = ''
   out += tail
   return out.replace(SHELL_TAGS, '').trim()
+}
+
+/**
+ * 只切「贴在整段开头、且全文没有收尾」的参数段开标签（2026-12-04，issue #205）。
+ *
+ * 给**账本入口**用的窄刀。`stripToolMarkup()` 会把正文里成对出现的
+ * `<parameter name="title">灯</parameter>` 也整段吃掉（issue #166 的口径：参数不是
+ * `text` 的整段都是调用体）。对话里那是对的——显示成壳本来就是脏的；可她要是在写
+ * 「我终于看清这个标签漏了收尾」这类判断，被吃掉的几个字就是她真说的话，账本不该跟着丢。
+ *
+ * 所以只切最常见、也最不会误伤的那一种：开标签贴着整段开头、全文没有 `</parameter>`。
+ * 认不出、围栏里、剥完为空，都原样返回。
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function cutOpenParamLead(text) {
+  const t = String(text ?? '')
+  if (!OPEN_PARAM_LEAD.test(t)) return t
+  if (CLOSE_PARAM_ANY.test(t) || inFence(t, 0)) return t
+  const cut = t.replace(OPEN_PARAM_LEAD, '')
+  return cut.trim() ? cut : t
 }
 
 /**
@@ -145,3 +538,4 @@ export function stripToolMarkup(text) {
   if (i >= 0) t = t.slice(0, i).replace(/<\/?$/, '')
   return t.trim()
 }
+

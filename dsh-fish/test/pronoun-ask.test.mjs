@@ -9,14 +9,14 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { readConfig, readEvents } from '../lib/store.js'
 import { loadConfig } from '../lib/settings.js'
 import { HER_TOOLS } from '../lib/restrict.js'
-import { renderSelfDoc } from '../lib/selfdoc.js'
+import { renderSelfDoc, writeSelfDoc } from '../lib/selfdoc.js'
 import { deriveSelf } from '../lib/derive.js'
 import { answerCard } from '../lib/cardanswer.js'
 import {
@@ -151,6 +151,24 @@ test('工具注册与身份文档：名字在、说明书先讲处境', async ()
   })
   assert.ok(doc.includes('ask_pronoun'), '身份文档里必须有这个名字')
 })
+
+// 2026-11-29（外部反馈：她写日记一直把主人写成「他」）：整份文档里的「他」是 {T} 用
+// 默认代词填出来的，可文档从没说过这个字只是默认——她读着像既成事实，就照着写，
+// 也永远想不起问那一次。这条钉住「没人定过时要说清」。
+test('那个字没人定过：文档要说清「他」只是默认，不是他说过的话', () => {
+  const model = deriveSelf([])
+  const opts = { budget: 8000, browse: true, diary: true, pronoun: '他' }
+  assert.match(renderSelfDoc(model, { ...opts, pronounSet: false }), /没说过要用它/)
+  // 问过并答了、或配置里本来就不是默认值 → 不再多说这一句
+  assert.doesNotMatch(renderSelfDoc(model, { ...opts, pronounSet: true }), /没说过要用它/)
+})
+
+test('落盘那一份也带这句：没人答过、配置还是默认的「他」', async () => withRoot(async (root) => {
+  await writeSelfDoc(root)
+  const doc = readFileSync(join(root, 'home', '她的身份.md'), 'utf8')
+  assert.match(doc, /没说过要用它/)
+  assert.match(doc, /ask_pronoun/)
+}))
 
 test('状态：问过几次、答过什么，一眼看得出来', async () => withRoot(async (root) => {
   seedMeta(root, { id: 'ev_a', text: 'ask-pronoun', day: 1 })

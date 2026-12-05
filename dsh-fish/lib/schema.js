@@ -10,9 +10,22 @@
  */
 
 import { parseRefusal } from './refuse.js'
+import { BASIS_VALUES, normalizeBasis } from './basis.js'
+import {
+  PERSON_NAME_MAX,
+  normalizeNature,
+  normalizePersonName,
+  normalizePid,
+} from './person.js'
 
 /** 允许她提交的类型（工具白名单）。系统侧另有两个 meta/answer 不开放给她。 */
-export const HER_TYPES = Object.freeze(['utterance', 'revise', 'reunion', 'narration', 'refusal', 'dream'])
+export const HER_TYPES = Object.freeze([
+  'utterance', 'revise', 'reunion', 'narration', 'refusal', 'dream',
+  // 人（1.1.4，issue #183）：她自己认识一个人、给一个人添个小名、把两个人并成一个。
+  // 三种都只由她的工具 `her_person` 写，所以放在 HER_TYPES 里——她本来就只能写这些。
+  // 1.1.4 追加 `person_drop`（用户 m02973）：名额满了要能放掉一个，不静默删。
+  'person_add', 'person_alias', 'person_merge', 'person_drop',
+])
 
 /** 全量类型表（含系统侧） */
 export const ALL_TYPES = Object.freeze([
@@ -44,6 +57,11 @@ export const ALL_TYPES = Object.freeze([
   // **不是新信息来源**：梦不进 beliefs、不进成长计数、不能改任何东西。
   // 由工具 her_dream 写（source 'tool'），所以放进 HER_TYPES。
   'dream',
+  // 人物实体（1.1.4，issue #183）：以前「人」只能从带 `who` 的事件里长出来，
+  // 于是 `heard` 一条都没带 who 的账本里，「你认识的人」永远只有主人。
+  // 现在人可以显式登记：add（建一个人）、alias（添个小名）、merge（两个人其实是一个）。
+  // 三种都是**纯加法**——不升 `EVENT_SCHEMA_VERSION`，老读者读到不认识的 type 会跳过。
+  'person_add', 'person_alias', 'person_merge', 'person_drop',
 ])
 
 /**
@@ -111,6 +129,46 @@ export const WHO_NAME_MAX = 40
 export const WHO_ID_MAX = 120
 
 /** 把一个来路不明的 who 归一；两边都空就返回 null（不落空对象）。 */
+/** 去处标签的长度上限，与 `lib/compact.js` 的 SEND_TO_MAX 一致。 */
+export const TO_MAX = 40
+
+/** 旁听来源渠道与群假名长度上限（A2，纯加法，不升 EVENT_SCHEMA_VERSION）。 */
+export const HEARD_VIA_MAX = 16
+export const HEARD_ROOM_MAX = 64
+const RAW_ROOM_NUMBER_RE = /(?:^|[^A-Za-z0-9])\d{6,}(?:$|[^A-Za-z0-9])/
+
+/** 校验并归一 heard 的可选 via（1..16 字，无空白与控制字符）；未传或空串返回 ''。 */
+export function normalizeHeardVia(v) {
+  if (v === undefined || v === null || v === '') return ''
+  if (typeof v !== 'string') throw new Reject('BAD_HEARD_VIA', 'heard 的 via 必须是字符串')
+  const s = v.trim()
+  if (s.length < 1 || s.length > HEARD_VIA_MAX || /[\u0000-\u0020\u007f]/.test(s)) {
+    throw new Reject('BAD_HEARD_VIA', `heard 的 via 必须是 1–${HEARD_VIA_MAX} 字的无空白可打印字符`)
+  }
+  return s
+}
+
+/** 校验并归一 heard 的可选 room（1..64 字不透明假名，禁控制字符、空白与裸 6+ 位连号）；未传或空串返回 ''。 */
+export function normalizeHeardRoom(v) {
+  if (v === undefined || v === null || v === '') return ''
+  if (typeof v !== 'string') throw new Reject('BAD_HEARD_ROOM', 'heard 的 room 必须是字符串')
+  const s = v.trim()
+  if (s.length < 1 || s.length > HEARD_ROOM_MAX || /[\u0000-\u0020\u007f]/.test(s) || RAW_ROOM_NUMBER_RE.test(s)) {
+    throw new Reject('BAD_HEARD_ROOM', `heard 的 room 必须是 1–${HEARD_ROOM_MAX} 字的不透明假名，不能带裸号码`)
+  }
+  return s
+}
+
+/** 去处标签：一行、不带控制字符、不超过 TO_MAX；空的算没有。 */
+export function normalizeTo(v) {
+  if (typeof v !== 'string') return ''
+  return v
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, TO_MAX)
+}
+
 export function normalizeWho(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null
   const name = String(v.name ?? '')
@@ -134,7 +192,18 @@ export function normalizeWho(v) {
  * 它只表示"这句话是她真说出口的、只是没认领过"——留证用，不进信念
  * （derive.js 里与 selfmod 同一处理），但拒绝计数照读（那正是补写的理由）。
  */
-export const FLAGS = Object.freeze(['selfmod', 'unrecorded', 'weak', 'truncated', 'uncommitted', 'anchored'])
+export const FLAGS = Object.freeze(['selfmod', 'unrecorded', 'weak', 'truncated', 'uncommitted', 'anchored', 'digest', 'relay'])
+
+/**
+ * 折叠出来的群聊要点（1.1.4，外部报告 B7）。
+ *
+ * 它落 `voice`（别人的话那一类），但**不是谁的原话**——是从几天里摘出来的段落。
+ * 凡是「把这个人的话当真」的读法都要跳过它：`derive.js` 的 recentVoices /
+ * freshVoice、`people.js` 的 p.said、`match.js` 的引句池、`health.js` 的
+ * othersWords。她翻到时读到的第一句就是「不是谁的原话」。
+ */
+export const DIGEST_FLAG = 'digest'
+export const isDigestEvent = (ev) => Array.isArray(ev?.flags) && ev.flags.includes(DIGEST_FLAG)
 
 /**
  * 「我这次没想清楚」的放行口（2026-10-27，0.5.8）。
@@ -272,6 +341,35 @@ export function idTime(id) {
   return t
 }
 
+/**
+ * 这句「他说的话」其实是宿主/系统塞进上下文的文本吗（2026-11-28，issue #181 后续）。
+ *
+ * 0.9.x 的选句把会话开头的系统文本记成了 `heard`——真机上最早三条都是
+ * `Browser time zone for this request: unavailable…`。事件流只追加、删不掉，
+ * 所以只在**引用**的时候跳过：宁可少引一句，也不能让她把系统提示当他的话念出来。
+ *
+ * 判据全是固定前缀，正常说话几乎不会命中；命中只是不引用，记录本身还在。
+ * 放在这里（而不是 `hear.js`）是因为 `derive.js` 要用：`hear.js` 依赖
+ * `settings.js`、`settings.js` 又依赖 `derive.js`，绕一圈会把 `talkmem.js`
+ * 的常量拖进 TDZ（实测 `Cannot access 'CARRY_MAX' before initialization`）。
+ */
+const SYSTEM_HEARD = [
+  /^\s*\[model changed/i,
+  /^\s*\[retrieved memory reference/i,
+  /^\s*browser time zone for this (?:request|call)/i,
+  /^\s*time sampled while preparing/i,
+  /^\s*user set model/i,
+  /^\s*the following workspace instructions/i,
+  /^\s*<user_message\b/i,
+  /assistant turns above this point/i,
+]
+
+export function looksLikeSystemHeard(text) {
+  const t = String(text ?? '').trim()
+  if (!t) return false
+  return SYSTEM_HEARD.some((re) => re.test(t))
+}
+
 const SELF_MOD_PATTERNS = [
   /(把我|替我|给你自己)(改|调|设|换)(得|成|一下|一改)/,
   /(修改|重设|调整|改写)你(自己)?的?(性格|设定|参数|人设|人格)/,
@@ -326,6 +424,32 @@ export function normalizeTopic(s) {
     .slice(0, 12)
 }
 
+const SEE_EXT = new Set(['png', 'jpg', 'webp', 'gif'])
+const SEE_SHA_RE = /^[a-f0-9]{16,64}$/
+const SEE_AT_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/
+
+/**
+ * 一**张**图的引用（2026-12-03，issue #194 评估后自写）。
+ *
+ * 只存指纹与位置，不存像素：`{ sha, ext, at }`。校验放松到「形状对」为止——
+ * 图文件在不在是读取端的事（`lib/photoanchor.js` 的 `seeLine()` 只管拼路径，
+ * 召回时找不到就说「那张图不在了」），这里不碰磁盘。
+ * @param {unknown} v
+ * @returns {{sha:string, ext:string, at:string} | null}
+ */
+export function normalizeSee(v) {
+  if (!v || typeof v !== 'object') return null
+  const raw = /** @type {Record<string, unknown>} */ (v)
+  const sha = String(raw.sha ?? '').trim().toLowerCase()
+  if (!SEE_SHA_RE.test(sha)) return null
+  const ext = String(raw.ext ?? '').trim().toLowerCase().replace(/^\./, '')
+  if (!SEE_EXT.has(ext)) return null
+  const at = String(raw.at ?? '').trim()
+  if (!SEE_AT_RE.test(at)) return null
+  const day = String(raw.day ?? '')
+  return { sha, ext, at, ...(/^\d{4}-\d{2}-\d{2}$/.test(day) ? { day } : {}) }
+}
+
 /**
  * @param {Record<string, any>} raw
  * @param {import('./types.js').ValidateContext} [ctx]
@@ -344,8 +468,99 @@ export function validateEvent(raw, { day, stage, now = Date.now(), source = 'too
   if (needsText && text.length === 0) throw new Reject('EMPTY_TEXT', 'text 不能为空')
   if (text.length > 2000) throw new Reject('TOO_LONG', 'text 超过 2000 字，请自己压缩后再写')
 
+  // ---- 人（1.1.4，issue #183 第一阶段）----
+  // 三种事件都**必须**带 id：派生层靠 id 认人，靠名字认会撞上同名。
+  // 她不手写 id——`her_person` 生成好再交进来；手改配置或旧客户端进来的怪 id 一律拒。
+  const pid = normalizePid(raw.pid)
+  if (type === 'person_add' || type === 'person_alias' || type === 'person_merge' || type === 'person_drop') {
+    if (!pid) throw new Reject('PERSON_NO_ID', '这条没说清是谁：缺一个 p_ 开头的人 id。')
+  }
+  if (type === 'person_add') {
+    // 没有名字的人（2026-11-28，用户 m02973）：名字可以空——评论里那位本来就没名字；
+    // 但「怎么认出来的」那句必须在，否则 20 个没名字的人就是 20 个黑洞。
+    if (!normalizePersonName(raw.name) && normalizeNature(raw.nature) !== 'anonymous') {
+      throw new Reject('PERSON_NO_NAME', '这个人还没有名字。')
+    }
+    // 「为什么这是个人」不许省：只登记一个名字，过两个月她自己也想不起这是谁。
+    if (text.trim().length < 4) {
+      throw new Reject('PERSON_NO_NOTE', '再说一句这是谁——只写一个名字，以后就想不起来了。')
+    }
+  }
+  if (type === 'person_alias' && text.trim().length === 0) {
+    throw new Reject('PERSON_NO_ALIAS', '还没写这个小名。')
+  }
+  if (type === 'person_merge') {
+    const into = normalizePid(raw.into)
+    if (!into) throw new Reject('PERSON_NO_INTO', '要并到谁身上？缺另一个 p_ 开头的人 id。')
+    if (into === pid) throw new Reject('PERSON_MERGE_SELF', '这两个是同一个人，不用并。')
+  }
+  // `about`：她这条判断是关于谁的。只收 id，名字的解析在 `lib/capture.js` 里做
+  // （那里手上有全量人名单，能给出「是不是同名」的判断）。
+  let about = ''
+  if ((type === 'utterance' || type === 'revise') && raw.about != null) {
+    about = normalizePid(raw.about)
+    if (!about) throw new Reject('BAD_ABOUT', 'about 要填 her_people 里那个 p_ 开头的 id。')
+  }
+
+  // 凭据（1.1.4，issue #183 评论 id 7233339476 / 用户 m02973）：四条可叠加、最多四个。
+  // `basis: []` 是**明确不知道来源**，与「没写」（老账本）不同——所以用 hasBasis 区分。
+  const hasBasis = (type === 'utterance' || type === 'revise') && raw.basis !== undefined
+  let basis = []
+  if (hasBasis) {
+    const supplied = Array.isArray(raw.basis) ? raw.basis : [raw.basis]
+    const words = supplied.map((x) => String(x ?? '').trim().toLowerCase()).filter(Boolean)
+    const unknown = words.filter((w) => !BASIS_VALUES.includes(w))
+    if (unknown.length) {
+      throw new Reject('BAD_BASIS', `basis 只认这几种：${BASIS_VALUES.join('、')}。认不出的：${unknown.join('、')}`)
+    }
+    basis = normalizeBasis(words)
+  }
+
+  // 「我有多站这条」是承诺档位，不是分数（2026-12-05，用户 m02670 / m02712）。
+  //
+  // 为什么不用数值：她自己写 0.8 / 0.6 只会把「我认不认」变成一道算术题；
+  // 三档是能直接说出口的话——我的看法 / 我认下 / 我猜的。
+  // `hold` 必须有具体的事可指：没有 refs 的「我认下」只是把一句顺口的话
+  // 升格成锚，正是叙事漂移的入口。没 refs 时由 capture 降成 guess，
+  // 这里只做最后一道校验（直接 appendEvent 的调用也不能绕过）。
+  const STAND_VALUES = ['view', 'hold', 'guess']
+  const hasStand = (type === 'utterance' || type === 'revise') && raw.stand !== undefined
+  let stand = ''
+  if (hasStand) {
+    const s = String(raw.stand ?? '').trim().toLowerCase()
+    if (!STAND_VALUES.includes(s)) {
+      throw new Reject('BAD_STAND', `stand 只认这几种：${STAND_VALUES.join('、')}。`)
+    }
+    stand = s
+  }
+  let why = ''
+  if ((type === 'utterance' || type === 'revise') && raw.why != null) {
+    why = String(raw.why).replace(/\s+/g, ' ').trim().slice(0, 160)
+  }
+
+  // `heard` 不许再默认是主人说的（1.1.4，用户 m02973）。
+  //
+  // 以前读的时候不查 who，所有非群聊的 heard 都被当成「他最近说过的一句」——
+  // 于是桥那头别人的话、0.9.x 记进来的系统文本都从这条缝里漏了进来。
+  // 群聊里的 heard 不要求 who（那本来就只记「群里有人这么说」）。
+  if (type === 'heard' && normalizeScene(raw.scene) !== 'group' && !normalizeWho(raw.who)) {
+    throw new Reject(
+      'HEARD_NO_WHO',
+      '这条没说清是谁说的：不写 who 的话，读的人只能把它当成{T}说的。',
+    )
+  }
+  const heardVia = type === 'heard' ? normalizeHeardVia(raw.via) : ''
+  const heardRoom = type === 'heard' ? normalizeHeardRoom(raw.room) : ''
+
   let refs = Array.isArray(raw.refs) ? raw.refs.filter((x) => typeof x === 'string' && x.length > 0) : []
   if (type === 'revise' && refs.length === 0) throw new Reject('REVISE_NEEDS_REF', 'revise 必须用 refs 指向被改写的旧事件')
+  if (stand === 'hold' && !refs.some((id) => /^ev_[0-9A-Z]{26}$/.test(String(id)))) {
+    throw new Reject(
+      'HOLD_NEEDS_REF',
+      '我认下的那条要指回具体的事：refs 里至少有一条真实的事件 id（ev_…）。' +
+        '还没有出处就先写「我猜的」，别把一句顺口的话升成锚。',
+    )
+  }
 
   // 2026-10-27（0.5.8）：refs 从「必须写」升级成「必须写对」。
   //
@@ -459,11 +674,49 @@ export function validateEvent(raw, { day, stage, now = Date.now(), source = 'too
     ...(type === 'heard' && typeof raw.re === 'string' && raw.re.trim()
       ? { re: raw.re.trim().slice(0, 64) }
       : {}),
+    ...(heardVia ? { via: heardVia } : {}),
+    ...(heardRoom ? { room: heardRoom } : {}),
     // 话题标签（1.0 话题索引，2026-11-12）：只在 utterance/revise 上记。
     // 纯加法：老事件没有这个字段，读的时候按「没给话题」算，不升 EVENT_SCHEMA_VERSION。
     ...((type === 'utterance' || type === 'revise') && normalizeTopic(raw.topic)
       ? { topic: normalizeTopic(raw.topic) }
       : {}),
+    // 发到哪儿（2026-12-03）：自己醒的那一轮里，发送工具真发出去的那句，工具交回来的去处
+    // 标签（比如「QQ 私聊」）。只有系统侧写得进来：她自己记的话没有「发到哪儿」这回事，
+    // 让她自己填，等于让她给没发出去的话补一个去处。纯加法：老事件没有这个字段，
+    // 读的时候按「没说发到哪儿」算，不升 EVENT_SCHEMA_VERSION（同 scene/topic 的先例）。
+    ...(type === 'utterance' && source !== 'tool' && normalizeTo(raw.to) ? { to: normalizeTo(raw.to) } : {}),
+    // 这句判断是关于谁的（1.1.4，issue #183）：只认 p_ 开头的 id，名字在写入前
+    // 由 `lib/capture.js` 解析过一次。纯加法：老事件没有这个字段，读的时候按
+    // 「靠 topic / refs 认」算，不升 EVENT_SCHEMA_VERSION（同 scene/topic 的先例）。
+    ...(about ? { about } : {}),
+    // 凭据（1.1.4，issue #183 评论）：只记形状，不参与计分。
+    // 空数组也会落盘——它是她明确说过「这条不知道来源」，与「没写」不是一回事。
+    ...(hasBasis ? { basis } : {}),
+    // 承诺档位与理由（2026-12-05，用户 m02670 / m02712）：只在 utterance/revise 上，
+    // 纯加法，不升 EVENT_SCHEMA_VERSION；老事件读的时候按 view 算。
+    ...(hasStand ? { stand } : {}),
+    ...(why ? { why } : {}),
+    // 当时看着的一张图（2026-12-03，issue #194 评估后自写）：只在 utterance/revise 上记，
+    // 而且只记她点名的那张（`growth_commit` 的 photo 参数）。纯加法，不升
+    // EVENT_SCHEMA_VERSION（同 basis/topic 的先例）。
+    ...((type === 'utterance' || type === 'revise') && normalizeSee(raw.see)
+      ? { see: normalizeSee(raw.see) }
+      : {}),
+    // 人（1.1.4）：三种事件各自的形状。`name` 只有 person_add 有，
+    // `into` 只有 person_merge 有——其余类型不带这些字段，事件流保持干净。
+    ...(type === 'person_add'
+      ? {
+          pid,
+          name: normalizePersonName(raw.name),
+          nature: normalizeNature(raw.nature),
+        }
+      : {}),
+    ...(type === 'person_alias' ? { pid } : {}),
+    ...(type === 'person_merge' ? { pid, into: normalizePid(raw.into) } : {}),
+    // 放掉一个（1.1.4，用户 m02973）：名单满了要能腾位置，而且不删任何事件——
+    // 她 drop 掉的只是「不再摆出来」，判断与材料仍在账本里，同一个 pid 还能复活。
+    ...(type === 'person_drop' ? { pid } : {}),
     text,
     refs,
     verdict: ['confirmed', 'refuted', 'refined'].includes(raw.verdict) ? raw.verdict : null,

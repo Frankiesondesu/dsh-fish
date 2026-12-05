@@ -184,6 +184,21 @@
                 ? formatPressure(sample.tokens) + ' / ' + formatPressure(sample.contextWindow) + ' Token（估算）'
                 : '模型窗口未知') : null,
             sample ? pressureMetric('本会话压缩', data?.compactionCount ? `${data.compactionCount} 次` : '0 次', '宿主只在事件流里给压缩记录；如果还装了别的压缩插件，它们的数据不对外暴露') : null,
+            // 上一次压缩到底压掉了多少、压完还剩多少（2026-11-29，外部报告 B8）。
+            // 事件里只有「被换掉」的规模，没有「保留」字段：配对量到才说量到，
+            // 没有配对就明说没测到，不拿估算冒充。手动 /compact 与自动是同一套后端，
+            // 这里顺手把「手动更狠」这个说法纠正掉。
+            data?.lastCompaction ? pressureMetric('上一次压缩' + (data.lastCompaction.manual ? '（手动 /compact）' : ''),
+              [data.lastCompaction.count != null ? data.lastCompaction.count + ' 条历史' : null,
+                data.lastCompaction.shadowed != null ? formatPressure(data.lastCompaction.shadowed) + ' Token' : null,
+              ].filter(Boolean).join(' · ') || '数字没留下',
+              (data.lastCompaction.retained != null
+                ? '压完量到 ' + formatPressure(data.lastCompaction.after) + ' Token（压缩前 '
+                  + formatPressure(data.lastCompaction.before) + '，剩 ' + Math.round(data.lastCompaction.retained * 100) + '%）'
+                : data.lastCompaction.nextInput?.tokens != null
+                  ? '压完下一轮开头请求 ' + formatPressure(data.lastCompaction.nextInput.tokens) + ' Token（含那一轮新说的话，不是净剩下）'
+                  : '压完剩多少宿主没留这个数，没测到')
+                + '；手动 /compact 与自动压缩走同一后端、同一档留尾，不是手动就更狠') : null,
             sessionLoad?.usage.total != null ? pressureMetric('会话实报 Token',
               formatPressure(sessionLoad.usage.total) + ' Token',
               '完整用量覆盖 ' + sessionLoad.usage.complete + ' / ' + sessionLoad.usage.turns + ' 轮') : null,
@@ -576,7 +591,7 @@
         const ticks = signed ? [-limit, -limit / 2, 0, limit / 2, limit] : [0, limit / 2, limit]
         return h('section', { className: 'pressure-section' },
           h('h4', null, label + '（压力分）'),
-          h('svg', { viewBox: '0 0 680 250', role: 'group', 'aria-label': label, style: { width: '100%' } },
+          chartBox(h('svg', { viewBox: '0 0 680 250', role: 'group', 'aria-label': label, style: { width: '100%' } },
             ...ticks.map(tick => h('g', { key: tick },
               h('line', { x1: 58, x2: 660, y1: y(tick), y2: y(tick), stroke: 'currentColor',
                 opacity: tick === 0 ? .85 : .2, strokeWidth: tick === 0 ? 2 : 1 }),
@@ -600,7 +615,7 @@
                   width: 30, height: barHeight, fill: barColors[row.horizon] }),
                 h('text', { x, y: value < 0 ? Math.min(220, y(value) + 12) : y(value) - 5, textAnchor: 'middle',
                   fill: 'currentColor', fontSize: 11 }, result.count + ' 次'))
-            })),
+            }))),
           h('p', null, ...backtestHorizons.map(horizon => h('span', { key: horizon, style: { marginInlineEnd: 14 } },
             h('span', { style: { color: barColors[horizon] }, 'aria-hidden': true }, '■ '), '提前 ' + horizon + ' 轮'))))
       }
@@ -632,7 +647,7 @@
           h('label', null, '预测起点 ', h('select', { value: detailOrigin,
             onChange: event => changeTrend({ backtestOrigin: Number(event.currentTarget.value) }) },
             ...detailOrigins.map(round => h('option', { key: round, value: round }, '第 ' + round + ' 轮'))))),
-        h('svg', { viewBox: '0 0 680 255', role: 'group', 'aria-label': '真实压力与预测压力', style: { width: '100%' } },
+        chartBox(h('svg', { viewBox: '0 0 680 255', role: 'group', 'aria-label': '真实压力与预测压力', style: { width: '100%' } },
           ...[0, 25, 50, 75, 100].map(value => h('g', { key: value },
             h('line', { x1: 48, x2: 660, y1: detailY(value), y2: detailY(value), stroke: 'currentColor', opacity: .2 }),
             h('text', { x: 40, y: detailY(value) + 4, textAnchor: 'end', fill: 'currentColor', fontSize: 12 }, value))),
@@ -655,7 +670,7 @@
               row ? h('circle', { cx: detailX(point.round), cy: detailY(row.estimate), r: 5, fill: '#c96a11' }) : null)
           }),
           ...[...new Set([1, detailOrigin, ...detailRecords.map(row => row.target)])].map(round =>
-            h('text', { key: round, x: detailX(round), y: 239, fill: 'currentColor', fontSize: 12, textAnchor: 'middle' }, round))),
+            h('text', { key: round, x: detailX(round), y: 239, fill: 'currentColor', fontSize: 12, textAnchor: 'middle' }, round)))),
         h('p', null, '蓝实线为真实压力，橙虚线通向各有效预测目标。竖线标出预测起点及已记录事件。'),
         pressureTable(['目标轮', '实际', '预测', '误差', '归因'], detailRecords.map(row =>
           [row.target, row.target, scoreOf(row.actual), scoreOf(row.estimate), signedScore(row.estimate - row.actual),
@@ -777,7 +792,7 @@
           !trendLoading && (loadedIds.some(id => trendData[id]?.status !== 'analyzed'))
             ? h('p', { className: 'hint' }, '部分会话的日志不可用或超出本地分析范围。') : null,
           !shownSeries.some(line => line.points.some(point => Number.isFinite(point.score))) ? h('p', null, '该范围暂无可绘制的完整轮末读数。') : null,
-          shownSeries.length ? h('svg', { viewBox: '0 0 750 282', role: 'group', 'aria-label': '用户已完成轮次与压力分',
+          shownSeries.length ? chartBox(h('svg', { viewBox: '0 0 750 282', role: 'group', 'aria-label': '用户已完成轮次与压力分',
             style: { width: '100%', height: 'auto', minHeight: '160px' } },
             ...[0, 25, 50, 75, 100].map(score => h('g', { key: score },
               h('line', { x1: 46, x2: 726, y1: trendY(score), y2: trendY(score), stroke: 'currentColor', opacity: .14 }),
@@ -808,7 +823,7 @@
             h('rect', { x: 46, y: 32, width: 680, height: 204, fill: 'transparent',
               onPointerMove: event => setTrendFocus(pointerRound(event)),
               onPointerLeave: () => setTrendFocus(null),
-              onClick: event => chooseRound(pointerRound(event)) })) : null,
+              onClick: event => chooseRound(pointerRound(event)) }))) : null,
           shownSeries.length ? h('div', null,
             h('label', null, '查看第 ' + focusRound + ' 轮 ', h('input', { type: 'range', min: firstRound, max: maxRound,
               value: focusRound, onChange: event => chooseRound(event.currentTarget.valueAsNumber) })),

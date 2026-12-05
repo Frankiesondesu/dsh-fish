@@ -24,7 +24,7 @@
  */
 
 import { join } from 'node:path'
-import { paths, readJson, writeAtomic } from './store.js'
+import { paths, readJson, writeAtomic, mutateJson } from './store.js'
 import { normalizeScene } from './schema.js'
 
 /** 映射文件放在数据目录根上，与 home.json / config.json 并列。 */
@@ -48,15 +48,6 @@ const DAY_MS = 86_400_000
 
 /** 一条渠道记录闲置超过这么久就可以回收（房间在宿主里还在，只是不再记得它）。 */
 const IDLE_KEEP_MS = 30 * DAY_MS
-
-/** 读-改-写串行化：两条渠道同时投递时别互相覆盖。 */
-let channelQueue = Promise.resolve()
-
-function mutate(fn) {
-  const next = channelQueue.then(fn, fn)
-  channelQueue = next.then(() => undefined, () => undefined)
-  return next
-}
 
 export function channelsPath(root) {
   return join(paths(root).root, CHANNELS_FILE)
@@ -146,7 +137,8 @@ export async function saveChannel(root, { channel, scene = 'group', sessionId, t
   if (!key) return { ok: false, why: 'channel 是空的' }
   const sid = String(sessionId ?? '').trim()
   if (!sid) return { ok: false, why: '没有会话 id' }
-  return mutate(async () => {
+  // 同一台账串行写入，避免并发投递互相覆盖；不同数据目录独立排队。
+  return mutateJson(channelsPath(root), async () => {
     const list = await readChannels(root)
     const now = new Date().toISOString()
     const prev = list.find((r) => r.key === key)
@@ -201,7 +193,7 @@ export function channelExpired(entry, days, now = Date.now()) {
 export async function dropChannel(root, channel) {
   const key = channelKey(channel)
   if (!key) return { ok: false, why: 'channel 是空的' }
-  return mutate(async () => {
+  return mutateJson(channelsPath(root), async () => {
     const list = await readChannels(root)
     const rest = list.filter((r) => r.key !== key)
     if (rest.length === list.length) return { ok: true, dropped: false }

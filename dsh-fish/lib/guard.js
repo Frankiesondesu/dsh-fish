@@ -140,8 +140,9 @@ export function looksMojibake(text) {
  * @returns {{hit:boolean, why:string}}
  */
 const LEAK_PATTERNS = [
-  // Windows 盘符路径 / UNC / 用户目录
-  /[A-Za-z]:[\\/][^\s]*/,
+  // Windows 盘符路径 / UNC / 用户目录。
+  // 前面不能是字母：`https://` 里的 `s:/` 也长成盘符，但它是网址，不是门牌。
+  /(?<![A-Za-z])[A-Za-z]:[\\/][^\s]*/,
   /\\\\[^\s]+\\[^\s]*/,
   /(?:^|[\s(（])\/(?:Users|home|root|tmp|var)\/[^\s]*/,
   // 状态库与家用目录名：命中即说明她在念家里的东西
@@ -169,16 +170,81 @@ export function looksLikeLeak(text) {
 }
 
 /**
+ * 只抹掉那一段，不动整句。
+ *
+ * 为什么不是整条丢（2026-11-29，用户 m00311）：一句「这个我回头问一下，
+ *  Cookie 是 SESSDATA=abc」里真正不能出门的只有后半段。整条丢掉，她明明
+ *  说了一句正常的话，却只收到「这句先不说了」——她不知道哪一段出了问题，
+ *  下一次还会照原样说。所以先按片段换掉，换完再复查。
+ *
+ * 占位词用〔凭据〕/〔地址〕/〔本机〕这类**事实**，不用「敏感信息」——
+ * 后者等于告诉她「这里有审查」，而且会教她下次换个写法绕。
+ */
+const REDACTIONS = [
+  // 登录凭据：连键带值一起换，避免留下 `SESSDATA=` 又命中一次。
+  [/\b(?:SESSDATA|bili_jct|DedeUserID(?:__ckMd5)?|buvid3)\s*=\s*[^\s;，。；、）)]*/gi, '〔凭据〕'],
+  [/\bsk-[A-Za-z0-9_-]{16,}\b/g, '〔凭据〕'],
+  [/\bBearer\s+[A-Za-z0-9._-]{20,}/gi, '〔凭据〕'],
+  [/\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|passwd|cookie)\b\s*[:=]\s*[^\s;，。；、）)]*/gi, '〔凭据〕'],
+  [/\b[A-Za-z0-9_-]{32,}\b/g, '〔凭据〕'],
+  // 门牌：盘符 / UNC / Unix 家目录。和 LEAK_PATTERNS 的判据保持同一条边界。
+  [/(?<![A-Za-z])[A-Za-z]:[\\/][^\s，。；、）)]*/g, '〔地址〕'],
+  [/\\\\[^\s]+\\[^\s，。；、）)]*/g, '〔地址〕'],
+  [/(?<![\w])\/(?:Users|home|root|tmp|var)\/[^\s，。；、）)]*/g, '〔地址〕'],
+  // 家里的文件名与目录名。
+  [/(?:AGENTS|IDENTITY)\.md/gi, '〔本机〕'],
+  [/(?:events\.jsonl|config\.json|owner\.json|state\.json|inbox\.md)/gi, '〔本机〕'],
+  [/\.dsh-fish/gi, '〔本机〕'],
+  [/\.dsh(?![a-z-])/gi, '〔本机〕'],
+  // 账号数字 / 私聊字样 / 邮箱 / 手机号。
+  [/\b(?:uid|mid)\s*[:：=]?\s*\d{3,}/gi, '〔账号〕'],
+  [/(?:私聊|聊天记录|我们(?:的)?对话|我跟(?:你|他)说)/g, '〔私事〕'],
+  [/[\w.+-]+@[\w-]+\.[\w.]+/g, '〔邮箱〕'],
+  [/(?<!\d)1[3-9]\d{9}(?!\d)/g, '〔电话〕'],
+]
+
+/** 把一句话里像凭据/门牌的片段换成占位词，其余原样。 */
+function redactSensitive(text) {
+  let out = String(text ?? '')
+  for (const [re, to] of REDACTIONS) out = out.replace(re, to)
+  return out
+}
+
+/**
+ * 抹完之后还剩不剩一句真话。
+ *
+ * 只有占位词和标点（`SESSDATA=abc` 这种整句就是凭据的），不该把
+ * 「〔凭据〕」当评论发出去——那不是改写，是发了一句谁也看不懂的空话。
+ */
+function hasContentAfterRedaction(text) {
+  const rest = String(text ?? '')
+    .replace(/〔(?:凭据|地址|本机|账号|私事|邮箱|电话)〕/g, '')
+    .replace(/[\s，。；、！？…—,.!?;:()（）"'“”‘’\-]/g, '')
+  return rest.length > 0
+}
+
+/**
  * 她要说出去的话，出门前过一遍。
- * @returns {{ok:boolean, text:string, why:string}}
+ *
+ * 两段式（2026-11-29，用户 m00311）：
+ *   1. 先按片段抹掉凭据/门牌，整句保留；
+ *   2. 抹完再复查一遍，仍命中才整条拦下。
+ * 拦下时 why 仍是 'secret' / 'leak'，调用方据此决定怎么跟她说。
+ *
+ * @returns {{ok:boolean, text:string, why:string, redacted?:boolean}}
  */
 export function screenOutgoing(text) {
   const s = String(text ?? '')
-  if (looksLikeSecret(s).hit) {
-    return { ok: false, text: '', why: 'secret' }
+  if (!s) return { ok: true, text: s, why: '' }
+  const secret = looksLikeSecret(s)
+  const leak = secret.hit ? { hit: false, why: '' } : looksLikeLeak(s)
+  if (!secret.hit && !leak.hit) return { ok: true, text: s, why: '' }
+
+  const clean = redactSensitive(s).trim()
+  // 抹完复查：占位词自己不能触发规则；仍命中说明有规则没覆盖到的写法，
+  // 这时宁可整条不发，也不把半截凭据送出去。
+  if (!clean || !hasContentAfterRedaction(clean) || looksLikeSecret(clean).hit || looksLikeLeak(clean).hit) {
+    return { ok: false, text: '', why: secret.hit ? 'secret' : 'leak' }
   }
-  if (looksLikeLeak(s).hit) {
-    return { ok: false, text: '', why: 'leak' }
-  }
-  return { ok: true, text: s, why: '' }
+  return { ok: true, text: clean, why: '', redacted: true }
 }

@@ -53,7 +53,7 @@ function spawnBg(exe, args, cwd, tag = '') {
   return spawnLogged(exe, args, cwd, tag)
 }
 
-const ACTION_LABEL = { start: '启动', stop: '停止', restart: '重启' }
+const ACTION_LABEL = { start: '启动', stop: '停止', restart: '重启', minimal: '最小启动' }
 
 /** 单项动作。返回给界面一句人话。 */
 async function doOne(key, action) {
@@ -82,6 +82,13 @@ function doAll(action) {
   if (action === 'start') {
     spawnBg(process.execPath, [join(ROOT, 'launch.mjs')], ROOT, '全部 · 启动')
     return '正在启动全部…（DSH 和三路加载要一会儿）'
+  }
+  if (action === 'minimal') {
+    // 最小运行（2026-11-30）：只拉 DSH / LuckyLillia / 桥，跳过话轮、全双工、查看器。
+    // 仍走 launch.mjs 的 --minimal，不在管理器里另拼一遍启动顺序——
+    // 那会把 launch.mjs 里的钩子、补丁检查、进程清理全绕过去（services.mjs 的硬规矩）。
+    spawnBg(process.execPath, [join(ROOT, 'launch.mjs'), '--minimal'], ROOT, '最小运行 · 启动')
+    return '正在最小启动（DSH / LuckyLillia / QQ 桥）…'
   }
   if (action === 'stop') {
     // ⚠️ `--yes` 不能省：不带它时 shutdown.mjs 会停下来问 [y/N]，而这里没有终端可答
@@ -228,7 +235,7 @@ createServer(async (req, res) => {
   console.log('  关掉这个窗口 = 关掉管理器（不会动她那些服务）')
   console.log('')
 
-  // 自己开浏览器：这样启动脚本只留一个窗口，关窗口就等于关管理器。
+  // 自己开浏览器：这样 管理器.cmd 只留一个窗口，关窗口就等于关管理器。
   // --no-open 给测试用（起了服务但不想每次弹一个标签页）。
   if (!process.argv.includes('--no-open')) openBrowser(url)
 })

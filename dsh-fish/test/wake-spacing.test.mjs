@@ -31,8 +31,10 @@ test('nextWakeAt：今天还没醒过不拦；醒过之后把剩下的摊到时�
   assert.equal(nextWakeAt([wakeEv(at(21, 39))], cfgA, '2026-10-29'), at(21, 39) + (at(24, 0) - at(21, 39)) / 2)
   // 不跨零点：摊到时段结束前
   assert.equal(nextWakeAt([wakeEv(at(14, 0))], { ...cfgA, window: ['08:00', '23:00'] }, '2026-10-29'), at(18, 30))
-  // 跨零点而这次是零点后醒的：时段在今天之内结束
-  assert.equal(nextWakeAt([wakeEv(at(1, 0))], cfgA, '2026-10-29'), at(2, 0))
+  // 跨零点而这次是零点后醒的：时段在今天之内结束。
+  // 2026-11-30（多段醒来时段）：这条要传**真实的醒来日**——凌晨 01:00 属于前一晚，
+  // 传成 10-29 的话，wakeDayEnd 会以为这是当天傍晚那一段之前醒的，配额也对不上。
+  assert.equal(nextWakeAt([wakeEv(at(1, 0), '2026-10-28')], cfgA, '2026-10-28'), at(2, 0))
   // 太晚了也至少隔 45 分钟
   assert.equal(nextWakeAt([wakeEv(at(23, 40))], cfgA, '2026-10-29'), at(23, 40) + 45 * 60_000)
   // 配额满了交给 plan()；昨天的叫醒不算
@@ -169,7 +171,7 @@ test('落点之后不再一分钟一个地连着叫；第二次等时间到、�
     try {
       await s.tick()
       assert.equal(h.prompts.length, 1, '落点到了醒第一次')
-      assert.match(h.prompts[0].section, /叫醒你的信号/)
+      assert.match(h.prompts[0].section, /这一轮是你自己的/, '递进去时处境还在（叫醒说明常驻 system 段，不再随处境走）')
       h.emit('turn/start'); h.emit('turn/end')
       assert.equal(getWakeSection(), '', '这一轮结束处境撤掉')
 
@@ -221,7 +223,7 @@ test('叫醒准备的几秒里她刚好开始了别的一轮：等那一轮说�
     try {
       await s.tick()
       assert.equal(h.prompts.length, 1)
-      assert.match(h.prompts[0].section, /叫醒你的信号/, '叫的时候处境还在，没被那一轮的 turn/end 收走')
+      assert.match(h.prompts[0].section, /这一轮是你自己的/, '叫的时候处境还在，没被那一轮的 turn/end 收走')
       // 那一轮的 turn/end 是 60ms 后才来的：等它落地再收摊。
       // 以前这里一断言完就 dispose，监听被摘掉、busy 表里这条会话永远算「在忙」，
       // 兜底定时器就一直重排，进程级的叫醒窗口跟着泄漏到下一个用例。
@@ -338,7 +340,7 @@ test('排队叫醒：前一轮的 turn/end 不许把处境收走，要等我们�
       await s.tick()
       assert.equal(h.prompts.length, 1, '落点到了醒第一次')
       const before = getWakeSection()
-      assert.match(before, /叫醒你的信号/, '投递时处境在')
+      assert.match(before, /这一轮是你自己的/, '投递时处境在')
 
       // 上一轮（不是我们叫醒的这一轮）结束：没有 turn/start，不该算数
       h.emit('turn/end')

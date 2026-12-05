@@ -24,27 +24,25 @@
 
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
-import { rootDir, paths, readJson, writeAtomic } from './store.js'
+import { rootDir, paths, readJson, writeAtomic, mutateJson } from './store.js'
 import { withFileLock } from './tenant.js'
 import { TALK_KEEP } from './talkmem.js'
-import { armHandoff, buildHandoff } from './handoff.js'
+import { armHandoff, buildHandoff, carryExpired, CARRY_DAYS, CARRY_TURNS } from './handoff.js'
 import { freshWakeText } from './wakeconst.js'
 import { dateKey, loadConfig } from './settings.js'
 import { asHerSession, rememberHerSession } from './restrict.js'
+import { isRetiredSession } from './claim.js'
 
 const TITLE_WORKSPACE = '大肥鱼的家'
 const TITLE_SESSION = '跟大肥鱼说话'
 
-// home.json 的读-改-写必须串行（issue #14 第二报排查所得，2026-10-31）。
-// 轮换、结账、旁听记账、唤醒记账都会「读整份 → 改一项 → 写回去」，
-// 两处并发时后写的那份带着自己读到的旧快照，会把对方刚写进去的字段抹掉——
-// 表现就是字段莫名消失（turns 停住、wokeFor 不见），且完全是时序相关、偶发。
-// 这里用一条模块级 promise 链把临界区排队：跨进程另有 withFileLock 管，这里是进程内。
-let homeQueue = Promise.resolve()
-function mutateHome(fn) {
-  const run = homeQueue.then(fn, fn)
-  homeQueue = run.then(() => {}, () => {})
-  return run
+// 同一份 home.json 的读-改-写必须串行，避免覆盖 turns / wokeFor（issue #14，2026-10-31）：
+// 轮换、结账、旁听记账、唤醒记账都会「读整份 → 改一项 → 写回去」，两处并发时后写的那份
+// 带着自己读到的旧快照，会把对方刚写进去的字段抹掉——表现是字段莫名消失（turns 停住、
+// wokeFor 不见），且完全是时序相关、偶发。按文件排队以隔离不同数据目录；跨进程互斥仍由
+// withFileLock 负责。
+function mutateHome(root, fn) {
+  return mutateJson(homeFile(root), fn)
 }
 
 function homeFile(root) {
@@ -296,22 +294,29 @@ async function adoptLiveSession(root, saved, { wsId, sessionId, title }) {
  * 根本没传 preset，新房间就照宿主的默认走；那位用户的默认是「PTC 极简」，
  * 换完房她只剩几件工具。两条路必须同一个口径。
  *
+ * 2026-12-04（外部报告：session-f3c25388…，换房后落在 PTC、13 次 run_code 全失败）：
+ * 配置留空时，过去是「不带 preset，跟宿主当前选中的走」。宿主选的是 PTC 时，
+ * 她那间房所有工具都得从 run_code 里过，而 run_code 一进去就被挡回来——
+ * 发图、普通工具、连打印两个字都做不到。留空现在等于 `standard`（宿主注册表里的
+ * 兜底组合，也是宿主自己回落的那一套）：**留空 = 按标准打开**。要别的组合就写明
+ * `tools.preset`；「跟着宿主当前选中走」这种口径不再提供，它正是这次要修掉的行为。
+ *
  * 2026-11-22：这里也是**认领「她是她」的窗口**。宿主的 create 在返回前就同步发出
  * `agent/created`，那一刻新 id 还拿不到；`asHerSession` 把这几毫秒圈起来，
  * 让身份守卫在窗口里按 cwd 认领，拿到返回值后再按 id 补一笔（`rememberHerSession`）。
  */
+const STANDARD_PRESET = 'standard'
+
 async function createTalkSession(sc, { workspaceId, preset = '', log, herDir = '' } = {}) {
-  const want = String(preset ?? '').trim()
-  if (want) {
-    try {
-      const created = await asHerSession(herDir, () => sc.create({ workspaceId, agentPreset: want }))
-      const sessionId = String(created?.sessionId ?? created?.id ?? '')
-      rememberHerSession(sessionId, herDir)
-      return { sessionId, preset: want }
-    } catch (err) {
-      const why = String(err?.message ?? err).slice(0, 160)
-      log?.(`受限 preset「${want}」没被接受（${why}），这次用默认组合建会话`)
-    }
+  const want = String(preset ?? '').trim() || STANDARD_PRESET
+  try {
+    const created = await asHerSession(herDir, () => sc.create({ workspaceId, agentPreset: want }))
+    const sessionId = String(created?.sessionId ?? created?.id ?? '')
+    rememberHerSession(sessionId, herDir)
+    return { sessionId, preset: want }
+  } catch (err) {
+    const why = String(err?.message ?? err).slice(0, 160)
+    log?.(`preset「${want}」没被接受（${why}），这次用默认组合建会话`)
   }
   const created = await asHerSession(herDir, () => sc.create({ workspaceId }))
   const sessionId = String(created?.sessionId ?? created?.id ?? '')
@@ -569,7 +574,7 @@ export async function wakeIfBlank(ctx, { sessionId, root = '', log, freshOnly = 
 async function markWoke(root, sessionId) {
   if (!root) return
   try {
-    await mutateHome(async () => {
+    await mutateHome(root, async () => {
       const saved = (await readJson(homeFile(root), null)) ?? {}
       await writeAtomic(homeFile(root), JSON.stringify({ ...saved, wokeFor: String(sessionId) }, null, 2))
     })
@@ -634,7 +639,7 @@ export async function bootstrapHome(ctx, { root = rootDir(), log, preset = '', f
 async function backfillRotatedTo(root = rootDir(), { log } = {}) {
   if (!root) return false
   try {
-    return await mutateHome(async () => {
+    return await mutateHome(root, async () => {
       const saved = await readJson(homeFile(root), null)
       if (!saved) return false
       const home = String(saved.sessionId ?? '')
@@ -651,8 +656,8 @@ async function backfillRotatedTo(root = rootDir(), { log } = {}) {
 }
 
 /** 供观测台显示「她住在哪」 */
-export async function homeStatus(root = rootDir()) {
-  const saved = await readJson(homeFile(root), null)
+export async function homeStatus(root = rootDir(), { readOnly = false } = {}) {
+  const saved = await readJson(homeFile(root), null, { repair: !readOnly })
   return {
     dir: join(paths(root).root, 'home'),
     wsId: saved?.wsId ?? '',
@@ -749,7 +754,7 @@ export async function hearMark(root = rootDir(), { turns = null } = {}) {
 /** 记下旁听落在第几轮。失败不抛，最多让下一轮再记一次。 */
 export async function setHearMark(root = rootDir(), turns = 0) {
   try {
-    return await mutateHome(async () => {
+    return await mutateHome(root, async () => {
       const saved = await readJson(homeFile(root), null)
       // 屋子还没建起来（home.json 不存在）就先不写：别为了记个轮次抢先建出一份空档子。
       if (!saved || typeof saved !== 'object') return false
@@ -764,7 +769,7 @@ export async function setHearMark(root = rootDir(), turns = 0) {
 /** 记一轮对话。任何失败都不影响对话本身，所以永不抛。 */
 export async function bumpTurns(root = rootDir(), delta = 1, now = Date.now()) {
   try {
-    return await mutateHome(async () => {
+    return await mutateHome(root, async () => {
       const saved = (await readJson(homeFile(root), null)) ?? {}
       const turns = Math.max(0, Number(saved.turns ?? 0) + Number(delta || 0))
       // 记下这一轮的说话时间，以及**上一轮**的时间（2026-11-15，用户 m00648）。
@@ -907,7 +912,7 @@ export const ROTATE_RETRY_MS = 5 * 60_000
 async function noteRotateFail(root, why) {
   const at = new Date().toISOString()
   try {
-    await mutateHome(async () => {
+    await mutateHome(root, async () => {
       const fresh = (await readJson(homeFile(root), null)) ?? {}
       await writeAtomic(
         homeFile(root),
@@ -1015,6 +1020,8 @@ async function rotateTalkSessionOnce(ctx, { root = rootDir(), wsId, title = TITL
   // 几件工具，连读文件都做不到——而启动/补建那条路（ensureTalkSessionOnce）
   // 一直按配置里的 preset 建。同一个插件不能两套口径：这里也按 `tools.preset`
   // 建，宿主不认就回落默认，并把「这次放宽了」写进日志。
+  // 2026-12-04：配置留空时不再跟宿主当前选中走——createTalkSession 统一按
+  // `standard` 建，两条路共用同一处口径（外部报告：宿主默认是 PTC 时整片工具面被吃空）。
   let preset = ''
   try {
     preset = String((await loadConfig(root))?.config?.tools?.preset ?? '')
@@ -1057,7 +1064,7 @@ async function rotateTalkSessionOnce(ctx, { root = rootDir(), wsId, title = TITL
   // 写之前**重读一次**：函数开头那份 saved 可能已经被结账 / 旁听记账改过了，
   // 拿旧快照整体覆盖会把它们刚写进去的字段抹掉（同样是上面那个读-改-写问题）。
   try {
-    await mutateHome(async () => {
+    await mutateHome(root, async () => {
       const fresh = (await readJson(homeFile(root), null)) ?? saved
       const next = {
         ...fresh,
@@ -1217,11 +1224,14 @@ export async function verifyWoke(ctx, { root = '', sessionId = '', log, delayMs 
 export async function adoptTalkSession(root = rootDir(), sessionId = '') {
   const sid = String(sessionId ?? '')
   if (!sid) return false
+  // 2026-12-01（外部反馈）：重开一局之前的会话不许再当她的家——它里面住着上一局的话。
+  // 调用方（/say、桥、恢复）手里那个 id 可能很旧；宁可让她另建一间。
+  if (isRetiredSession(sid)) return false
   // 认回来的这条从此就是她的家：先记进身份台账，宿主晚一步发 agent/created
   // 也能按 id 认出来（2026-11-22，与 createTalkSession 的认领同一套判据）。
   rememberHerSession(sid, paths(root).herDir)
   try {
-    return await mutateHome(async () => {
+    return await mutateHome(root, async () => {
       const saved = (await readJson(homeFile(root), null)) ?? {}
       if (String(saved.sessionId ?? '') === sid) return true
       const next = { ...saved, sessionId: sid, adoptedAt: new Date().toISOString() }
@@ -1243,9 +1253,11 @@ export async function adoptTalkSession(root = rootDir(), sessionId = '') {
  * 换会话后还要贴多久的「上次说到这」。
  * 太短：她还没来得及接上就没了；太长：那段话变成新的固定人设。
  * 三天或 8 轮，谁先到算谁。
+ *
+ * 定义搬到 `handoff.js` 了（1.1.3）：那边要拿它判过期，反向 import 会成环。
+ * 这里重新导出，`activeCarry` 与老调用方一个字不用改。
  */
-export const CARRY_DAYS = 3
-export const CARRY_TURNS = 8
+export { CARRY_DAYS, CARRY_TURNS }
 
 /**
  * 「换新会话带几轮原话」这一项读盘上的设置（2026-11-11）。
@@ -1299,6 +1311,9 @@ export async function armHandoffFor(root = rootDir(), sessionId = '') {
     const rotatedTo = String(saved.rotatedTo ?? '')
     if (rotatedTo && rotatedTo !== sid) return false
     if (!String(saved.carry ?? '').trim()) return false
+    // 过期了就不再认领（2026-11-28，外部反馈）：开关现在会跨轮留着，
+    // 没有这道判断，十天后的一次重拼还会把半月前那页翻出来。
+    if (carryExpired(saved)) return false
     armHandoff(sid)
     return true
   } catch {
@@ -1312,7 +1327,7 @@ export async function armHandoffFor(root = rootDir(), sessionId = '') {
  */
 export async function clearHandoffCarry(root = rootDir()) {
   try {
-    await mutateHome(async () => {
+    await mutateHome(root, async () => {
       const saved = (await readJson(homeFile(root), null)) ?? {}
       if (!('carry' in saved)) return
       const next = { ...saved }

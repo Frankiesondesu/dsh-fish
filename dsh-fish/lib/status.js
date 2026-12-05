@@ -201,7 +201,7 @@ export function deriveStatus({ events = [], config = {}, now = new Date() } = {}
   const lastAct = today.length ? today[today.length - 1] : null
   const lastActMs = lastAct ? lastAct.t : NaN
   const activeBlock = blocks.length ? blocks[blocks.length - 1] : null
-  const withinWindow = inWindow({ window: config?.window }, now)
+  const withinWindow = inWindow(config, now)
   const wokeToday = counts.wakes > 0
 
   let phase = 'asleep'

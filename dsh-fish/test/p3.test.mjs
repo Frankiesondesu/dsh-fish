@@ -248,9 +248,11 @@ test('issue #51：她在会话里回了、但没写事件流，said 与 herReply
     assert.equal(r.said.length, 1, '同一条消息重放两次也只算一句')
     assert.equal(r.said[0].text, '听得见，两条都收到了。')
     assert.equal(r.said[0].type, 'utterance')
-    assert.equal(r.said[0].uncommitted, true, '没认领的话只活在这条返回值里，不落盘')
+    assert.equal(r.said[0].uncommitted, true, '没认领的话不算她认下的判断（1.1.5 起会补写一条留证）')
     assert.equal(r.herReply, '听得见，两条都收到了。')
-    assert.match(r.note, /没写进事件流|growth_commit/)
+    // 1.1.5 起书房 /say 会替她补写一条 uncommitted：note 不再说「没写进事件流」，
+    // 但也不假装她认领了——返回值里的这条仍是 uncommitted。
+    assert.equal(r.note, '')
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
 })
 
@@ -397,12 +399,17 @@ test('她只在会话里回话（没调 growth_commit）时，herReply 也要带
     assert.equal(r.said.length, 1)
     assert.equal(r.said[0].text, '在。')
     assert.equal(r.said[0].uncommitted, true, 'uncommitted 标记要带上：它不是她自己认下的判断')
-    // 真正的底线不变：她没调 growth_commit，事件流文件里不该有她写的话。
+    // 1.1.5 改了口径（上游：桥投递时她的回话也进账本）：书房这一轮会补写**一条**
+    // uncommitted utterance——只留证，不进信念、不算成长、不算她认下的判断。
+    // 这条测试守的底线因此从「一条都不写」改成「只写一条、只留证」。
     const { events } = await readEvents(root)
-    assert.equal(events.some((e) => e.text === '在。'), false, '她没调 growth_commit，事件流里不该有她写的话')
+    const mine = events.filter((e) => e.text === '在。')
+    assert.equal(mine.length, 1, '书房 /say 她这一轮的话要落一条（只留证）')
+    assert.deepEqual(mine[0].flags, ['uncommitted'], '只留证：不是她认下的判断，不算成长')
+    assert.equal(mine[0].who?.id, 'owner')
     assert.equal(r.herReply, '在。', 'herReply 必须带回她会话里说出口的那句')
     assert.equal(r.spoken, '在。')
-    assert.equal(r.note, '她回了，但这句没写进事件流（没调 growth_commit）。', '上游 #51：回了话但没落盘要说清，不能报「她这次没说话」也不能装没事')
+    assert.equal(r.note, '', '已经落了一条 uncommitted，note 不能说成「没写进事件流」')
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
 })
 

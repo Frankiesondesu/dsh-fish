@@ -18,7 +18,7 @@ import { selfPronounOf, fillSelf } from './selfpronoun.js'
 import { deriveSelf, deriveSelfCached, consistency, novelty, gateNeed } from './derive.js'
 import { examine } from './health.js'
 import { countEvents, isNoiseMeta } from './meta.js'
-import { stability, stabilityBand } from './quality.js'
+import { stabilityLazy, stabilityBand } from './quality.js'
 import { firedLog, CATALOG } from './events.js'
 import { listReports, buildReport } from './report.js'
 import { listWorks, worksSummary, readWorkText, worksDir, WORK_LIST_MAX } from './works.js'
@@ -27,8 +27,11 @@ import { awayNow, awayLine, tripDays } from './outing.js'
 import { homeStatus } from './home.js'
 import { selfDocStatus } from './selfdoc.js'
 import { personaBudget, BELIEF_SHOWN, shownCount, keepCount } from './persona.js'
+import { isSharedSession } from './shared.js'
 import { buildStances, gatesDone, stanceSummary } from './stance.js'
 import { ruleById } from './rules.js'
+import { listUnclaimed } from './unclaimed.js'
+import { dismissNotice, listNotices } from './notice.js'
 import { ruleStatus, pendingOffer, offerLimits, activeGrants } from './unlock.js'
 import { deriveStatus } from './status.js'
 import { normalizeVersion } from './update.js'
@@ -54,6 +57,21 @@ export function buildStateRoutes(env) {
   const { root, deps, pressure, openFolder } = env
 
   return [
+    // 1.1.4（用户 m04091）：没被认领的会话，设置页拿来做提醒。
+    ['/unclaimed', async (req, res) => {
+      if (req.method !== 'GET') return send(res, 405, { ok: false })
+      return send(res, 200, { ok: true, list: listUnclaimed(root) })
+    }],
+    // 1.1.4（用户 m04349）：升级后第一次打开插件页看一次，点「知道了」不再出现。
+    ['/notices', async (req, res) => {
+      if (req.method === 'POST') {
+        let body
+        try { body = JSON.parse(await readBody(req)) } catch { return send(res, 400, { ok: false }) }
+        return send(res, 200, { ok: true, list: dismissNotice(root, body?.id) })
+      }
+      if (req.method !== 'GET') return send(res, 405, { ok: false })
+      return send(res, 200, { ok: true, list: listNotices(root) })
+    }],
     ['/session-pressure', async (req, res) => {
       if (req.method === 'POST') {
         let body
@@ -91,7 +109,7 @@ export function buildStateRoutes(env) {
     ['/state', async (_req, res) => {
       const { events, skipped } = await readEvents(root)
       const { config, fresh, broken } = await loadConfig(root)
-      const m = deriveSelfCached(events, { growthDays: config.growthDays })
+      const m = deriveSelfCached(events, { growthDays: config.growthDays, owner: config.owner })
       const need = gateNeed(m.growthDays)
       /** @type {import('./types.js').ObserveStatePayload} */
       const payload = {
@@ -119,28 +137,22 @@ export function buildStateRoutes(env) {
         stanceReady: gatesDone(m),
         counts: (() => {
           const c = countEvents(events)
+          const kinds = { utterance: 0, chat: 0, revise: 0, refusal: 0, reunion: 0 }
+          for (const e of events) {
+            if (e.type === 'utterance') {
+              kinds.utterance += 1
+              if (Array.isArray(e.flags) && e.flags.includes('uncommitted')) kinds.chat += 1
+            } else if (e.type === 'revise') kinds.revise += 1
+            else if (e.type === 'refusal') kinds.refusal += 1
+            else if (e.type === 'reunion') kinds.reunion += 1
+          }
           return {
-            utterance: events.filter((e) => e.type === 'utterance').length,
-            chat: events.filter(
-              (e) => e.type === 'utterance' && Array.isArray(e.flags) && e.flags.includes('uncommitted'),
-            ).length,
-            revise: events.filter((e) => e.type === 'revise').length,
-            refusal: events.filter((e) => e.type === 'refusal').length,
-            reunion: events.filter((e) => e.type === 'reunion').length,
+            ...kinds,
             total: c.real,
             all: c.all,
             meta: c.meta,
             noise: c.noise,
           }
-        })(),
-        quality: (() => {
-          const st = stability(events, { growthDays: config.growthDays }, {
-            shown: config?.memory?.beliefsShown,
-            budget: config?.memory?.docBudget,
-            withBans: m?.persona?.imported !== true,
-            sleepKeep: config?.memory?.sleepKeep,
-          })
-          return { stability: { ...st, band: stabilityBand(st) }, consistency: consistency(events), novelty: novelty(events) }
         })(),
         rules: ruleStatus(events, m, Date.now(), offerLimits(config)),
         pending: (() => {
@@ -150,12 +162,16 @@ export function buildStateRoutes(env) {
           return { id: p.id, rule: p.grant?.rule, title: r?.title ?? '', text: p.text ?? '', day: p.day ?? null }
         })(),
         grants: activeGrants(events, Date.now()),
+        // 观测站开着没有（2026-12-04）：客户端据此决定侧栏那条入口出不出现。
+        // 不靠「请求一下 404 再藏」——那会在控制台留一条假错误，也会让人以为坏了。
+        webui: { enabled: config.webui?.enabled === true },
         // 2026-11-26（外部反馈「一天最多几版」填 10、重开又回 2）：这一份是设置页的
         // 回填白名单。客户端 `s.config?.X` 读到的每个键都必须在这儿出现——缺一个，
         // 界面就落回硬编码默认值（`?? 2`），用户看到的是「没生效」，下一次整表保存
         // 还可能把默认值写回盘上。加设置项时两边一起加；下面有 guard 测试盯着。
         config: {
           window: config.window,
+          windows: config.windows,
           wakesPerDay: config.wakesPerDay,
           daily: config.daily,
           diary: { enabled: config.diary.enabled, visible: config.diary.visible },
@@ -223,16 +239,38 @@ export function buildStateRoutes(env) {
       send(res, 200, payload)
     }],
 
+    // 2026-12-04（issue #184，外部报告把 /state 逐项拆开量过）：这三个值只有「状态」页签
+    // 里那一块看得见，却一直跟着首屏一起算——页面为它们多等的那部分占了大头，稳定那一项
+    // 还是唯一进后台线程的。搬到这儿由页签懒取之后，首屏塌回只算 /state 本身。
+    // 客户端另存一份（不并进 state），渲染那侧 `quality ?? s.quality` 两种都认。
+    ['/quality', async (_req, res) => {
+      const { events } = await readEvents(root)
+      const { config } = await loadConfig(root)
+      const m = deriveSelf(events, { growthDays: config.growthDays, owner: config.owner })
+      const st = stabilityLazy(events, { growthDays: config.growthDays }, {
+        shown: config?.memory?.beliefsShown,
+        budget: config?.memory?.docBudget,
+        withBans: m?.persona?.imported !== true,
+        sleepKeep: config?.memory?.sleepKeep,
+      })
+      /** @type {import('./types.js').ObserveQualityPayload} */
+      const payload = { stability: { ...st, band: stabilityBand(st) }, consistency: consistency(events), novelty: novelty(events) }
+      send(res, 200, payload)
+    }],
+
     ['/events', async (req, res) => {
       const { events } = await readEvents(root)
       const url = new URL(req.url ?? '/', 'http://x')
-      const limit = Math.min(500, Number(url.searchParams.get('limit') ?? 80) || 80)
+      const want = Number(url.searchParams.get('limit') ?? 80)
+      const limit = Number.isFinite(want) && want >= 1 ? Math.min(500, Math.floor(want)) : 80
       const type = url.searchParams.get('type')
       const withNoise = url.searchParams.get('noise') === '1'
-      const rows = events
-        .filter((e) => (!type || e.type === type) && (withNoise || !isNoiseMeta(e)))
-        .slice(-limit)
-        .reverse()
+      const rows = []
+      // 只收集所需的最新记录，避免为一页结果分配整份账本的筛选副本。
+      for (let i = events.length - 1; i >= 0 && rows.length < limit; i--) {
+        const e = events[i]
+        if ((!type || e.type === type) && (withNoise || !isNoiseMeta(e))) rows.push(e)
+      }
       const c = countEvents(events)
       send(res, 200, { total: c.real, all: c.all, meta: c.meta, noise: c.noise, rows })
     }],
@@ -240,7 +278,7 @@ export function buildStateRoutes(env) {
     ['/beliefs', async (_req, res) => {
       const { events } = await readEvents(root)
       const { config } = await loadConfig(root)
-      const m = deriveSelfCached(events, { growthDays: config.growthDays })
+      const m = deriveSelfCached(events, { growthDays: config.growthDays, owner: config.owner })
       send(res, 200, {
         active: m.beliefs.map((b) => ({ id: b.id, text: b.text, since: b.since, confidence: b.confidence })),
         refuted: m.refuted,
@@ -320,7 +358,12 @@ export function buildStateRoutes(env) {
     ['/memory', async (_req, res) => {
       const { config } = await loadConfig(root)
       const { events } = await readEvents(root)
-      const model = deriveSelfCached(events, { growthDays: config.growthDays })
+      // fork 缓存版保住；sharedSession 透传（已进缓存键，不会串档）。
+      const model = deriveSelfCached(events, {
+        growthDays: config.growthDays,
+        owner: config.owner,
+        sharedSession: isSharedSession(config, events),
+      })
       const doc = await selfDocStatus(root)
       const h = await homeStatus(root)
       const budget = Number(config?.memory?.docBudget ?? 3600)
@@ -335,8 +378,8 @@ export function buildStateRoutes(env) {
       const laid = pb.beliefs ?? null
       const shown = laid ? laid.lines : 0
       const folded = Math.max(0, model.beliefs.length - shown)
-      const lastSleep = [...events].reverse()
-        .find((e) => e?.type === 'meta' && String(e.text ?? '').startsWith('sleep:'))
+      const lastSleep = events.findLast((e) => e?.type === 'meta' && String(e.text ?? '').startsWith('sleep:'))
+      const eventCounts = countEvents(events)
       send(res, 200, {
         selfDoc: { bytes: doc.bytes, chars: pb.used, budget, usedRatio: pb.usedRatio, dropped: pb.dropped, mtime: doc.mtime },
         sections: {
@@ -379,8 +422,8 @@ export function buildStateRoutes(env) {
             : null,
           ...stanceSummary(buildStances(model)),
         },
-        events: countEvents(events).real,
-        eventsAll: countEvents(events).all,
+        events: eventCounts.real,
+        eventsAll: eventCounts.all,
         diaries: diary.length,
         diariesWritten: diaryDatesWritten(diary, events).length,
         // 会话轮换状态（fork 2026-11-09 加大小触发器）：两个阈值 + 当前内容大小一起给出去，
@@ -450,3 +493,5 @@ export function buildStateRoutes(env) {
     }],
   ]
 }
+
+

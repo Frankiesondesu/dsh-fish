@@ -27,7 +27,7 @@ import { itemsFromEvents } from './browse.js'
 import { sanitizeForeign } from './guard.js'
 import { recordGuard } from './guardlog.js'
 import { deriveSelf } from './derive.js'
-import { redactOwner } from './redact.js'
+import { redactOwnerAll } from './redact.js'
 import { fillOwner } from './pronoun.js'
 import { clipText } from './clip.js'
 
@@ -46,13 +46,22 @@ async function readOnlyClient(root) {
   return createClient({ cookie })
 }
 
-/** 出口脱敏用的名字：派生失败就当没有名字，绝不让一次发布因为派生失败而中断。 */
-function safeOwnerName(events, override) {
-  if (override != null) return String(override)
+/**
+ * 出口脱敏用的名字：派生失败就当没有名字，绝不让一次发布因为派生失败而中断。
+ *
+ * 2026-12-02：返回的是**她叫过{T}的每一个称呼**（`model.ownerNames`，最近在前），
+ * 不只是现在这个——改口之后旧名字（往往正是写错的那个）还留在她要发的文字里，
+ * 只换新名字会把它漏到公开评论区。overrides 仍是单个名字（老调用）。
+ */
+function safeOwnerNames(events, override, config) {
+  if (override != null) return [String(override)]
   try {
-    return String(deriveSelf(events).name ?? '')
+    // 带上主人的代称：认称呼时哪个「她 / TA」算指主人，跟着它走（lib/derive.js 的 nameRules）
+    const model = deriveSelf(events, { owner: config?.owner })
+    const names = Array.isArray(model?.ownerNames) ? model.ownerNames : []
+    return names.length ? names : [String(model?.name ?? '')].filter(Boolean)
   } catch {
-    return ''
+    return []
   }
 }
 
@@ -561,9 +570,9 @@ export async function postComment(o = {}) {
   if (!inWindow({ window: c.window ?? config.window }, new Date())) return { ok: false, why: '现在不是说话的时候' }
 
   const events = (await readEvents(root)).events
-  const ownerName = safeOwnerName(events, o.ownerName)
+  const ownerNames = safeOwnerNames(events, o.ownerName, config)
   // 出口脱敏：只改真正发出去的文字，事件流与提示词都不动。
-  const safeText = prefix + redactOwner(text, ownerName)
+  const safeText = prefix + redactOwnerAll(text, ownerNames)
   if (safeText.length > 1000) return { ok: false, why: '太长了' }
   const dk = o.dateKey ?? dateKey()
   const used = commentCountToday(events, dk)
@@ -626,8 +635,8 @@ export async function postReply(o = {}) {
   if (!inWindow({ window: c.window ?? config.window }, new Date())) return { ok: false, why: '现在不是说话的时候' }
 
   const events = (await readEvents(root)).events
-  const ownerName = safeOwnerName(events, o.ownerName)
-  const safeText = prefix + redactOwner(text, ownerName)
+  const ownerNames = safeOwnerNames(events, o.ownerName, config)
+  const safeText = prefix + redactOwnerAll(text, ownerNames)
   const dk = o.dateKey ?? dateKey()
 
   const bvid = String(o.bvid ?? '').trim()

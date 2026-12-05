@@ -186,3 +186,110 @@ test('skipped 里认出 preset 那几件时：日志说「preset 没挂上」，
   const wrong = logs.find((m) => m.includes('这台机器上没有') && m.includes('read'))
   assert.equal(wrong, undefined, `不能把 preset 缺的说成这台机器上没有：${wrong ?? ''}`)
 })
+
+// ---------------------------------------------------------------------------
+// issue #191 第十节（2026-12-02）：这条日志要能直接拿去查、拿去修
+//
+// 报告人拿着「这条会话的 agent 缺了 preset 才会有的那几件」这句话，
+// 既不知道这条会话是哪套组合，也不知道该怎么补回来——日志只说了一半。
+// 现在三件事一起写：哪套组合（问不出来就明说）、补回来的具体动作。
+// ---------------------------------------------------------------------------
+
+/** 造一个带会话投影的 agent：`session.projections.faceOf('agentPreset')` 是宿主给的那份。 */
+function projectionAgent(cwd, visibleNames, preset) {
+  const visible = new Map((visibleNames ?? []).map((n) => [n, {}]))
+  return {
+    session: {
+      header: { cwd },
+      projections: { faceOf: (k) => (k === 'agentPreset' ? { getSnapshot: () => preset } : null) },
+    },
+    ctx: {
+      effect: () => {},
+      tools: {
+        view: () => ({ visible, restrictableNames: new Set(visibleNames ?? []) }),
+        restrict: () => () => {},
+        guard: () => () => {},
+      },
+    },
+  }
+}
+
+test('第十节：日志要写出这条会话是哪套 agent 组合（读会话投影，不只看 header）', async () => {
+  const ctx = fakeCtx()
+  const logs = []
+  const herDir = join(os.tmpdir(), 'fish-preset-projection')
+  registerToolRestrict(ctx, {
+    herDir,
+    extra: [...PRESET_TOOLS],
+    log: (m) => logs.push(m),
+    onResult: () => {},
+    retryMs: 5,
+    retryMax: 3,
+  })
+
+  const onlyFish = HER_TOOLS.filter((n) => !PRESET_TOOLS.includes(n))
+  // 宿主把这句话的答案放在会话投影里：header 里是空的，组合名只有投影知道。
+  ctx.emit('agent/created', { agent: projectionAgent(herDir, onlyFish, 'fish-home') })
+  await new Promise((r) => setTimeout(r, 200))
+
+  const line = logs.find((m) => m.includes('preset'))
+  assert.ok(line, `要有那条日志：${JSON.stringify(logs)}`)
+  assert.ok(line.includes('fish-home'), `要说出是哪套组合：${line}`)
+})
+
+test('第十节：组合名问不出来时明说问不出来，不编一个名字', async () => {
+  const ctx = fakeCtx()
+  const logs = []
+  const herDir = join(os.tmpdir(), 'fish-preset-unknown')
+  registerToolRestrict(ctx, {
+    herDir,
+    extra: [...PRESET_TOOLS],
+    log: (m) => logs.push(m),
+    onResult: () => {},
+    retryMs: 5,
+    retryMax: 3,
+  })
+
+  const onlyFish = HER_TOOLS.filter((n) => !PRESET_TOOLS.includes(n))
+  const visible = new Map(onlyFish.map((n) => [n, {}]))
+  ctx.emit('agent/created', {
+    agent: {
+      session: { header: { cwd: herDir } },
+      ctx: {
+        effect: () => {},
+        tools: { view: () => ({ visible, restrictableNames: new Set(onlyFish) }), restrict: () => () => {}, guard: () => () => {} },
+      },
+    },
+  })
+  await new Promise((r) => setTimeout(r, 200))
+
+  const line = logs.find((m) => m.includes('preset'))
+  assert.ok(line, `要有那条日志：${JSON.stringify(logs)}`)
+  assert.match(line, /问不出来|没给 agentPreset/, `拿不到就别编：${line}`)
+  assert.ok(!/preset）是「standard」/.test(line), `不许猜成 standard：${line}`)
+})
+
+test('第十节：日志要给出补回来的动作，不能只说「缺了那几件」', async () => {
+  const ctx = fakeCtx()
+  const logs = []
+  const herDir = join(os.tmpdir(), 'fish-preset-fix')
+  registerToolRestrict(ctx, {
+    herDir,
+    extra: [...PRESET_TOOLS],
+    log: (m) => logs.push(m),
+    onResult: () => {},
+    retryMs: 5,
+    retryMax: 3,
+  })
+
+  const onlyFish = HER_TOOLS.filter((n) => !PRESET_TOOLS.includes(n))
+  ctx.emit('agent/created', { agent: projectionAgent(herDir, onlyFish, 'fish-home') })
+  await new Promise((r) => setTimeout(r, 200))
+
+  const line = logs.find((m) => m.includes('preset'))
+  assert.ok(line, `要有那条日志：${JSON.stringify(logs)}`)
+  assert.match(line, /补回来的办法/, `要写怎么补：${line}`)
+  assert.match(line, /重建这条会话/, `第一条补法是重建会话：${line}`)
+  assert.match(line, /agentPreset|HTTP 投递/, `桥那条路也要点到：${line}`)
+  assert.match(line, /read/, `缺了哪几个还得照样列出来：${line}`)
+})

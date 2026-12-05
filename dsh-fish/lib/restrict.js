@@ -63,9 +63,11 @@ import { homeFishTools, liveFishTools, sceneFishTools } from './toolreg.js'
 export const FISH_TOOLS = Object.freeze([
   'growth_commit', // 记下自己的想法（唯一的写入口）
   'her_recall', // 翻自己的旧事
+  'her_soul', // 看一眼这一阵接得上什么（1.1.9，只读；2026-12-05 用户 m02670）
   'her_stance', // 翻自己站住过的地方，看每条是哪几次长出来的（2026-11-18，只读）
   'her_diary', // 翻自己的日记（只读，issue #7）
   'her_people', // 翻她认识的人：她怎么看这个人（1.1.0，只读）
+  'her_person', // 把一个人显式记下来，判断才挂得到具体的人身上（1.1.4，issue #183）
   'her_leave', // 留一句话给他
   'her_note', // 把没做的事记到桌上（issue #22 乙档，2026-11-04）
   'her_appoint', // 跟他约一件几天后的事（通用预约簿，2026-11-08）
@@ -89,12 +91,12 @@ export const FISH_TOOLS = Object.freeze([
   'her_screen', // 操作备用手机的屏幕：双名单硬闸收着，root 不在她的路径里（2026-11-20，用户「执行」）
   'bili_sub', // 查一条视频的字幕片段（1.0，她想知道"里面说了哪几句"）
   'ask_pronoun', // 问一次该怎么称呼主人（issue #127 C 案，2026-11-12）
-  'her_dream', // 醒来记一句梦（本机实验 A 案，2026-10-30 m02837）
+  'her_dream', // 醒来记一句梦
   'her_say', // 自己想说一句的时候用（0.9.0 起无条件注册，不看主动搭话开关）
 ])
 
 /**
- * 宿主定时任务工具（2026-10-30，用户 m04335 / m04504）。
+ * 宿主定时任务工具。
  *
  * 她可以自己给自己定提醒：主人说「明天中午 12:10 去看邮箱」这种话，
  * 剩下的由她自己 `schedule_create` 建任务；宿主到点把提醒投回她这条会话。
@@ -273,6 +275,33 @@ function agentSessionId(agent) {
   } catch {
     return ''
   }
+}
+
+/**
+ * 这条会话这一局是按哪套 agent 组合（preset）建起来的（issue #191 第十节，2026-12-02）。
+ *
+ * 宿主的真源是会话投影 `agentPreset`（init 读 header 的 `agentPreset`，之后由
+ * `agent-preset/selected` 事件推进）——**只读 header 是不够的**：桥用 resume 恢复的
+ * 会话 header 里写着 preset，可实际没挂上；反过来宿主在首轮把 preset 改回 standard 时，
+ * header 也不一定跟着改。投影是宿主自己的结论，跟它看到的一致。
+ *
+ * 三个口径都试一遍，全拿不到就返回空串——调用方只能按「说不清」处理，别猜。
+ */
+function agentPresetOf(agent) {
+  try {
+    const snap = agent?.session?.getSnapshot?.()
+    const fromSnap = snap?.agentPreset ?? snap?.projections?.agentPreset
+    if (typeof fromSnap === 'string' && fromSnap.trim()) return fromSnap.trim()
+  } catch { /* 老宿主没有 getSnapshot */ }
+  try {
+    const p = agent?.session?.projections?.faceOf?.('agentPreset')?.getSnapshot?.()
+    if (typeof p === 'string' && p.trim()) return p.trim()
+  } catch { /* 没有投影服务 */ }
+  try {
+    const h = agent?.session?.header?.agentPreset
+    if (typeof h === 'string' && h.trim()) return h.trim()
+  } catch { /* ignore */ }
+  return ''
 }
 
 /** 记下一个新建的她（会话轮换、重启、群房）。同一条会话再建一次就换成新的。 */
@@ -981,8 +1010,19 @@ export function registerToolRestrict(ctx, { root = '', herDir, extra = [], enabl
         // 老宿主不给 visible 时（`skippedSure` 为假）同样分不清，照旧按原来那句讲。
         const presetish = skippedSure ? names.filter((n) => PRESET_TOOLS_SET.has(n)) : []
         if (presetish.length >= 2) {
-          say(`[dsh-fish] 工具面收窄：这条会话的 agent 缺了 preset 才会有的那几件（${presetish.join('、')}）——`
-            + '它多半不是按预设组合出来的（桥用 agents.resume() 恢复会话时没挂 preset），不是插件没注册、也不是名字拼错。'
+          // issue #191 第十节（2026-12-02）：这条日志过去只说「这是 preset 缺的」，
+          // 报告人要拿它去查白名单时才发现导不过去——他真正想问的是「那么怎么补回来」。
+          // 现在把三件事一起写清楚：这条会话是哪套组合、缺了哪几件、怎么补。
+          // 预设名取不到时明说「问不出来」，不写一个猜的名字（写错了比不写更坏）。
+          const preset = agentPresetOf(agent)
+          const which = preset
+            ? `这条会话的 agent 组合（preset）是「${preset}」`
+            : '这条会话的 agent 组合（preset）问不出来（宿主这次没给 agentPreset，或它不是按组合建出来的）'
+          say(`[dsh-fish] 工具面收窄：${which}，可它缺了这套组合本该挂上的那几件（${presetish.join('、')}）——`
+            + '多半是它没按预设组合起来（桥用 agents.resume() 恢复会话时不挂 preset），不是插件没注册、也不是名字拼错。'
+            + `补回来的办法：在 DSH 里重建这条会话（换房 / 新开一条），它会按预设重新组合；`
+            + '桥接用户把桥的 agentPreset 填上、或直接让它 POST /dsh-fish/say 走 HTTP 投递，不要用 resume + prompt。'
+            + (preset ? '' : '（想确认宿主认不认这套组合，看 DSH 设置里的 agent 预设列表。）')
             + (names.length > presetish.length ? `另外这几个这台机器上确实没有：${names.filter((n) => !PRESET_TOOLS_SET.has(n)).join('、')}。` : '')
             + '提示词已经按她此刻真看得见的工具说，不会念不存在的名字。')
           return

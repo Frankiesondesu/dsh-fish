@@ -48,6 +48,21 @@ test('体检：空账本说还太早，不报错', () => {
   assert.deepEqual(r.nearSolid, [])
 })
 
+test('体检：十五万条事件仍能统计跨天数，忽略无效时间戳', () => {
+  const now = Date.parse('2026-12-04T00:00:00Z')
+  const events = Array.from({ length: 150_000 }, (_, i) => ({
+    id: `m${i}`, type: 'meta', text: 'seen:2026-12-02', ts: '2026-12-02T00:00:00Z',
+  }))
+  events[0].ts = 'invalid'
+  events[1].ts = new Date(now - 40 * DAY).toISOString()
+  events.at(-1).ts = new Date(now + DAY).toISOString()
+  const r = examine(Object.freeze(events), { now })
+  assert.equal(r.ok, true)
+  assert.equal(r.events, 150_000)
+  assert.equal(r.days, 40)
+  assert.deepEqual(r.byType, [], '系统 meta 不进入类型构成展示')
+})
+
 test('体检：两句话对不上会被列出来', () => {
   const events = [
     said('我喜欢安静的地方', 3),
@@ -304,4 +319,27 @@ test('体检：一条判断都没有时，不给「判断分给谁」这几个�
     { id: 'm1', v: 1, ts: at(1), day: 1, stage: 1, type: 'meta', source: 'system', text: 'seen:2026-10-01T00:00:00.000Z' },
   ])
   assert.equal(r.beliefView, undefined)
+})
+
+// 2026-12-01（用户 m01484）：体检多一段只读的「归属看着别扭」。
+// 它只列、不改：事件流一个字不动，挂法也不动。
+test('体检：归属看着别扭的条只列出来，不改账本（2026-12-01）', () => {
+  const events = [
+    { id: 'p1', v: 1, ts: at(3), day: 1, stage: 1, type: 'person_add', source: 'tool', text: '楼下开店的老王', pid: 'p_wang01', name: '老王', nature: 'real' },
+    { id: 'p2', v: 1, ts: at(3), day: 1, stage: 1, type: 'person_add', source: 'tool', text: '隔壁工位的小李', pid: 'p_li0001', name: '小李', nature: 'real' },
+    said('他昨天没睡好。', 1, { about: 'p_wang01', topic: '小李' }),
+  ]
+  const before = JSON.stringify(events)
+  const r = examine(events)
+  assert.equal(r.ok, true)
+  assert.equal(r.attribution.length, 1)
+  assert.match(r.attribution[0].id, /^e\d+$/)
+  assert.match(r.attribution[0].text, /昨天没睡好/)
+  assert.match(r.attribution[0].why, /topic/)
+  assert.equal(JSON.stringify(events), before, '体检是只读的')
+})
+
+test('体检：没有别扭的条时，那段整个不出现（2026-12-01）', () => {
+  const r = examine([])
+  assert.equal(r.attribution, undefined)
 })

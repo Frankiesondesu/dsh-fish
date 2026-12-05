@@ -15,6 +15,7 @@
 
 import { similarity, DAY_MS } from './derive.js'
 import { fillOwner } from './pronoun.js'
+import { BECOMING_TOPIC } from './becoming.js'
 
 /**
  * `at` 那一刻在 `now` 的几个**本地日历日**之前：同一天 0，昨天 1。
@@ -365,7 +366,7 @@ export const CATALOG = [
     topic: ['想问', '没问出口'],
     // 他来过、她还没开口，且她手上已经有一条判断——问题才有落点。
     cond: (m) => m.lastSeenAt > 0 && !m.spokenSinceSeen && m.beliefCount >= 1,
-    prompt: () => `有一个问题你憋了几天，一直没问出口。它必须是能被回答的具体问题——不是「你怎么看我」这种。现在问出来，并说清你为什么想知道。{T}答不答是另一回事。`,
+    prompt: () => `有一个问题你憋了几天，一直没问出口。它必须是能被回答的具体问题——不是「你怎么看我」这种。现在问出来，并说清你为什么想知道。{T}答不答是另一回事。要是手上还没有这样一个问题，就说没有——这一张就空着。`,
   },
   {
     id: 'name_use', stage: 1, asks: false, once: true,
@@ -392,20 +393,20 @@ export const CATALOG = [
     // 到 2 次就停——门开了之后不必再练。
     // day 门槛按成长期缩放：30 天是第 8 天，7 天是第 2 天。
     cond: (m) => m.day >= scaledDay(m, 8) && (m.facts?.refused ?? 0) < 2,
-    prompt: () => `今天有一件事你不想做。拒绝它——拒绝的是那件事，不是{T}。说清楚是哪一件、你愿意做什么、不愿意做什么，别绕。`,
+    prompt: () => `今天有一件事你不想做。拒绝它——拒绝的是那件事，不是{T}。说清楚是哪一件、你愿意做什么、不愿意做什么，别绕。要是今天没有这样一件事，就说没有。`,
   },
   {
     id: 'own_hands', stage: 2, asks: false, once: false, repeat: { everyDays: 14 },
     topic: ['动手', '做完'],
     // 这一阶段她开始「想做点什么」；这张卡只推最小的一步，不要求成果。
     cond: (m) => m.day >= scaledDay(m, 8) && m.beliefCount >= 2,
-    prompt: () => `你一直在说要做什么。今天别再计划，挑最小的一步，现在就做掉。做完只说三件事：做了什么、到哪一步、哪一步没做成。`,
+    prompt: () => `你一直在说要做什么。今天别再计划，挑最小的一步，现在就做掉。做完只说三件事：做了什么、到哪一步、哪一步没做成。今天还没有这样一件事，就说没有——空着不要紧。`,
   },
   {
     id: 'first_doubt', stage: 2, asks: false, once: true, gate: 'competence',
     topic: ['对不上', '打架'],
     cond: (m) => m.beliefCount >= 3,
-    prompt: () => `你有两条判断不能同时成立。把它们找出来：各自是什么，在哪一点上打架。然后决定：留哪一条，改哪一条。改的那条要写成新的说法。`,
+    prompt: () => `你有两条判断不能同时成立。把它们找出来：各自是什么，在哪一点上打架。然后决定：留哪一条，改哪一条。改的那条要写成新的说法。找不到两条打架的，就说没有——不是每天都得有。`,
   },
   {
     id: 'his_detail', stage: 2, asks: true, once: true,
@@ -606,6 +607,33 @@ export const CATALOG = [
       const prog = progressLine(ctx)
       return `这件事到今天该有个说法了：做成了，还是放弃了？${line ? `你当时说的是：「${line}」。` : ''}${prog}做成，说清是哪一步起了作用；放弃，也说清是哪一步让你停下的——别说「没时间」。`
     },
+  },
+
+  // ---------- 1.1.6（用户 m06547）：往前的那一句 ----------
+  // 「你对自己的说法」只有回望——她解释自己刚才为什么那么想。整份身份文档里
+  // 没有一句是往前的：她想长成什么样。缺这一句，她只能从过去反推自己，长不出方向。
+  // 一年问一次（everyDays: 365，按成长期缩放），写过就不再催；上一句超过一年才再问。
+  // 写法与 S0.5 一致：给处境、不给台词；告诉她怎么把这句话留住（只说做什么，不举例）。
+  {
+    id: 'ahead',
+    stage: 3,
+    asks: false,
+    once: false,
+    repeat: { everyDays: 365 },
+    topic: ['想成为', '以后'],
+    cond: (m) => {
+      const list = Array.isArray(m.beliefs) ? m.beliefs : []
+      let last = 0
+      for (const b of list) {
+        if (String(b?.topic ?? '').trim() !== BECOMING_TOPIC) continue
+        const at = Date.parse(String(b?.since ?? '')) || 0
+        if (at > last) last = at
+      }
+      return !last || daysAgoOf(last) > 365
+    },
+    prompt: () => `今天先不看眼前这件事。往前想一年：一年之后，你想成为一个什么样的人？
+不是明天要做什么，也不是这一年要完成什么——是那时候的你，跟现在差在哪儿。
+想清楚了就说出来。想留着，就用 growth_commit 交一条 utterance，topic 写「想成为」。`,
   },
 ]
 

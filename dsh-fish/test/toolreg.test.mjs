@@ -30,11 +30,13 @@ import { FISH_TOOLS, HER_TOOLS, fishToolsNow, herToolsNow, herSceneToolsNow, reg
 import { withUseDuringRegistration } from '../lib/use.js'
 import { defineTool } from '../lib/tool.js'
 
-/** 本 fork 实际注册的那 31 个（`grep "name: '" lib/*.js` 对着数的；上游 + fork 的件；
+/** 本 fork 实际注册的那 32 个（`grep "name: '" lib/*.js` 对着数的；上游 + fork 的件；
  *  1.0.4 上游加 her_make / her_work；1.0.7 上游加 her_stance；1.1.0 上游加 her_people；
- *  2026-11-20 fork 加 her_screen；fork 其余各件见 lib/forktools.js）。 */
+ *  1.1.3 上游加 her_person（issue #183，她自己记人）；2026-11-20 fork 加 her_screen；
+ *  fork 其余各件见 lib/forktools.js）。 */
 const ALL_TOOLS = [
-  'growth_commit', 'her_recall', 'her_stance', 'her_people', 'her_diary', 'her_leave', 'her_note', 'her_appoint',
+  // fork 全集 + 上游 1.1.9 新增的 her_soul；bring_back 是场景工具，测试另行处理。
+  'growth_commit', 'her_recall', 'her_soul', 'her_stance', 'her_people', 'her_person', 'her_diary', 'her_leave', 'her_note', 'her_appoint',
   'her_make', 'her_work',
   'bili_look', 'bili_watch', 'bili_zoom', 'her_open', 'her_watch_local', 'bili_speak',
   'ask_owner', 'her_alarm', 'her_help', 'her_voice', 'her_meme', 'her_world',

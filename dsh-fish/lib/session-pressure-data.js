@@ -89,6 +89,9 @@ export function pressureDataDictionary(rounds, samples, request, details = {}, c
       row('压缩占用减少量', 'DSH tokenMeter 压缩边界采样', compactionPair,
         compactionPair ? compactionPair.before - compactionPair.after : null, 'Token',
         '最近一次有效配对', '压缩前占用 − 压缩后占用', '估算'),
+      row('压缩后 / 压缩前', 'DSH tokenMeter 压缩边界采样', compactionPair,
+        ratio(compactionPair?.after, compactionPair?.before), '%',
+        '最近一次有效配对', '压缩后占用 ÷ 压缩前占用', '估算'),
     ] },
     { id: 'G', title: '增长负担', rows: [
       row('逐轮净变化', '相邻轮末 tokenMeter 采样', { previous: previousSample?.tokens, current: lastSample?.tokens,
@@ -126,6 +129,8 @@ export function pressureDataDictionary(rounds, samples, request, details = {}, c
         details.compaction?.reported ? details.compaction.tokens : null, 'Token', '会话 · 已报告的压缩调用', 'Σ 已报告的压缩输入与输出 Token'),
       row('最近一次压缩替换的原文规模', 'DSH compaction/summary.shadowedTokenCount', details.compaction?.shadowed,
         details.compaction?.shadowed, 'Token', '最近一次压缩摘要', '原值', '估算'),
+      row('最近一次压缩收起的历史', 'DSH compaction/summary.shadowedSeqs', details.compaction?.shadowedCount,
+        details.compaction?.shadowedCount, '条', '最近一次压缩摘要', '原值'),
     ] },
     { id: 'A', title: '请求放大', rows: [
       row('模型请求数（含尝试）', 'assistant/message 与 assistant/attempt', { requests: last?.requests, attempts: last?.attempts }, total([last?.requests, last?.attempts]), '次', '最新完成轮', '成功请求数 + 失败尝试数'),

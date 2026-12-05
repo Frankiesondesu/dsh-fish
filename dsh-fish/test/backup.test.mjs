@@ -12,7 +12,8 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, stat, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, stat, rm, readdir } from 'node:fs/promises'
+import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 
@@ -28,6 +29,7 @@ import {
 } from '../lib/backup.js'
 import { readEvents, appendEvent } from '../lib/store.js'
 import { validateEvent, EVENT_SCHEMA_VERSION } from '../lib/schema.js'
+import { startAtOf, growthDay } from '../lib/derive.js'
 
 async function makeRoot() {
   const root = await mkdtemp(join(tmpdir(), 'fish-backup-'))
@@ -47,6 +49,50 @@ async function makeRoot() {
   await writeFile(join(root, 'backups', 'old.json'), '{}')
   return root
 }
+
+test('恢复拒绝重复、大小写冲突、文件目录冲突和平台特殊路径，原库不动', async () => {
+  const root = await makeRoot()
+  try {
+    const before = await readFile(join(root, 'events.jsonl'), 'utf8')
+    const file = (path) => ({ path, enc: 'utf8', data: 'incoming' })
+    for (const extra of [
+      ['events.jsonl'], ['Events.jsonl'], ['home', 'home/identity.md'],
+      ['home/identity.md', 'home'], ['Home/a', 'home/b'], ['C:/outside'], ['home/CON'],
+    ]) {
+      const bundle = { format: BACKUP_FORMAT, files: [file('events.jsonl'), ...extra.map(file)] }
+      assert.equal(checkBundle(bundle).ok, false, extra.join(', '))
+      assert.equal((await restoreBackup(bundle, root)).ok, false)
+      assert.equal(await readFile(join(root, 'events.jsonl'), 'utf8'), before)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('恢复暂存写盘失败：正式库完整，暂存文件清掉，旧事件不封存也不覆盖', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'fish-restore-stage-'))
+  const root = join(parent, 'live')
+  await mkdir(root)
+  await writeFile(join(root, 'events.jsonl'), 'original-history\n')
+  const write = fs.writeFile.bind(fs)
+  t.mock.method(fs, 'writeFile', async (path, ...args) => {
+    if (String(path).endsWith(join('home', 'identity.md'))) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    return write(path, ...args)
+  })
+  try {
+    const r = await restoreBackup({ format: BACKUP_FORMAT, files: [
+      { path: 'events.jsonl', enc: 'utf8', data: 'incoming-history\n' },
+      { path: 'home/identity.md', enc: 'utf8', data: 'incoming' },
+    ] }, root)
+    assert.equal(r.ok, false)
+    assert.match(r.why, /disk full/)
+    assert.equal(await readFile(join(root, 'events.jsonl'), 'utf8'), 'original-history\n')
+    assert.match(await readFile(join(root, 'logs', 'dsh-fish.log'), 'utf8'), /恢复失败.*disk full/)
+    assert.deepEqual(await readdir(parent), ['live'])
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+})
 
 test('备份：该拿的都拿到，日志与旧备份不进包', async () => {
   const root = await makeRoot()
@@ -185,6 +231,40 @@ test('恢复：先封存旧档，再放回备份；旧档一个字节都不删',
     await rm(oldRoot, { recursive: true, force: true })
     // 封存目录在 root 的同级：按文件名前缀清掉，避免污染 tmp
     const parent = dirname(oldRoot)
+    const { readdir } = await import('node:fs/promises')
+    for (const n of await readdir(parent)) {
+      if (n.startsWith('dsh-fish-backups')) await rm(join(parent, n), { recursive: true, force: true })
+    }
+  }
+})
+
+test('恢复：账本里活过的天数比按 seed 算的多时，起点往前挪，天数不回退（用户 m03875）', async () => {
+  const root = await makeRoot()
+  try {
+    const now = new Date('2026-11-29T00:00:00Z')
+    const seedTs = '2026-10-28T11:48:00.000Z' // 按 now 算是第 32 天
+    const lines = [
+      { id: 'ev_01J000000000000000000SEED', v: 1, type: 'seed', text: '种', ts: seedTs, day: 1, stage: 1, source: 'system' },
+      // 这份备份是从另一台机器来的：已经活到第 45 天。
+      { id: 'ev_01J0000000000000000000LAST', v: 1, type: 'utterance', text: '我回来了。', ts: '2026-11-28T00:00:00.000Z', day: 45, stage: 4 },
+    ]
+    const bundle = {
+      format: BACKUP_FORMAT,
+      schema: 1,
+      files: [{ path: 'events.jsonl', enc: 'utf8', data: lines.map((x) => JSON.stringify(x)).join('\n') + '\n' }],
+    }
+    const r = await restoreBackup(bundle, root, { now })
+    assert.equal(r.ok, true, r.why)
+    assert.equal(r.startPinned, now.getTime() - 44 * 86_400_000, '起点要挪到「第 1 天 = 44 天前」')
+    const { events } = await readEvents(root)
+    assert.equal(events.length, 3, '只追加一条 meta start:')
+    assert.equal(events[2].type, 'meta')
+    assert.equal(startAtOf(events), r.startPinned)
+    // 日期与天数从此同一个来源：第 45 天。
+    assert.equal(growthDay(events, now.getTime()), 45)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+    const parent = dirname(root)
     const { readdir } = await import('node:fs/promises')
     for (const n of await readdir(parent)) {
       if (n.startsWith('dsh-fish-backups')) await rm(join(parent, n), { recursive: true, force: true })

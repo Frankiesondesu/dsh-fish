@@ -32,7 +32,7 @@ import { defineTool } from './tool.js'
 import { toJsonSchema } from './toolschema.js'
 import { appendEvent, readEvents, rootDir } from './store.js'
 import { loadConfig, updateConfig } from './settings.js'
-import { PRONOUN_VALUES, normalizePronoun } from './pronoun.js'
+import { PRONOUN_VALUES, normalizePronoun, slotNameOf } from './pronoun.js'
 import { askInChat, picked } from './askinchat.js'
 import { deriveSelf } from './derive.js'
 import { callerOf } from './tenant.js'
@@ -104,7 +104,7 @@ export async function applyPronounAnswer(root, ref, label) {
   try {
     const { config } = await loadConfig(root).catch(() => ({ config: null }))
     const { events } = await readEvents(root)
-    const model = deriveSelf(events, { growthDays: config?.growthDays })
+    const model = deriveSelf(events, { growthDays: config?.growthDays, owner: config?.owner })
     await appendEvent(
       { type: 'meta', text: `${META_ANSWER}${value} ${String(ref ?? '')}`.trim() },
       { day: model.day, stage: model.stage, source: 'system' },
@@ -178,7 +178,7 @@ export function registerPronounAsk(ctx, deps = {}) {
         if (!gate.ok) return { ok: false, note: gate.why }
 
         const { config } = await loadConfig(root).catch(() => ({ config: null }))
-        const model = deriveSelf(events, { growthDays: config?.growthDays })
+        const model = deriveSelf(events, { growthDays: config?.growthDays, owner: config?.owner })
         const ev = await appendEvent(
           { type: 'meta', text: META_ASK },
           { day: model.day, stage: model.stage, source: 'system' },
@@ -215,9 +215,13 @@ export function registerPronounAsk(ctx, deps = {}) {
           return { ok: true, note: '问了，但没听清，先不改。' }
         }
         const w = await applyPronounAnswer(root, ev.id, label)
-        return w.ok
-          ? { ok: true, note: `好，以后就按「${w.value}」来叫。`, value: w.value }
-          : { ok: false, note: w.why }
+        if (!w.ok) return { ok: false, note: w.why }
+        // 配置里明写了称呼（owner.slotName）时，写给她的字里 {T} 填的是称呼、不是代称，
+        // 「以后就按『她』来叫」就不是真的了：照实说代称记下了、字里照旧是那个称呼。
+        const slot = slotNameOf((await loadConfig(root).catch(() => ({ config: null }))).config)
+        return slot
+          ? { ok: true, note: `好，代称记成「${w.value}」了；写给你的字里照旧叫「${slot}」（这是配置里明写的称呼）。`, value: w.value }
+          : { ok: true, note: `好，以后就按「${w.value}」来叫。`, value: w.value }
       },
     }),
   )

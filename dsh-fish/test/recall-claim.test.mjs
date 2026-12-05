@@ -1,0 +1,107 @@
+/**
+ * recall-claim.test.mjs —— 「说做完了，可那一轮没动手」这本账她能不能翻到（2026-12-05，阿留 m01089）
+ *
+ * 覆盖：
+ *   1. 不传 kind 的时候一个字都不掺进来（她要的是开口前对一遍，不是每次都摆一道）
+ *   2. 传 kind:"claim" 才放行，而且翻出来是人话，不是 `claim:` 原文
+ *   3. 只放 unchecked 这一种——borrowed / unbacked 是取证分级，带评判味，不放
+ *
+ * 界线：这本账能被她检索，不等于「成长变成了自我审计」。她要的是当轮核对
+ * （回执说「画完一笔」，纸上没墨点），不是有人拿它打分。
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { registerRecall } from '../lib/recall.js'
+import { appendEvent } from '../lib/store.js'
+
+async function withRoot(fn) {
+  const root = await mkdtemp(join(tmpdir(), 'fish-claim-recall-'))
+  try {
+    return await fn(root)
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
+function recallTool(root) {
+  const box = {}
+  const ctx = { tools: { register: (t) => { box.tool = t; return t } } }
+  registerRecall(ctx, { root })
+  return box.tool
+}
+
+test('回忆：不传 kind 时，那本「没动手」的账一个字都不掺进来', async () => {
+  await withRoot(async (root) => {
+    await appendEvent({ type: 'meta', text: 'claim:2026-12-04 unchecked 查过了' }, { source: 'system' }, root)
+    const tool = recallTool(root)
+    const hit = await tool.execute({ query: '查过了' })
+    assert.equal(hit.found, false)
+    assert.ok(!hit.text.includes('一次工具都没调'))
+  })
+})
+
+test('回忆：kind=claim 翻得到，而且读得成人话', async () => {
+  await withRoot(async (root) => {
+    await appendEvent({ type: 'meta', text: 'claim:2026-12-04 unchecked 查过了' }, { source: 'system' }, root)
+    const tool = recallTool(root)
+    const hit = await tool.execute({ kind: 'claim', query: '查过了' })
+    assert.equal(hit.found, true)
+    // 机器写法不能原样摆给她看
+    assert.ok(!hit.text.includes('claim:2026-12-04'))
+    assert.match(hit.text, /你在 12 月 4 日说过「查过了」/)
+    assert.match(hit.text, /一次工具都没调/)
+    // 回执要说清这次只看了哪一档（KIND_LABELS）
+    assert.match(hit.text, /这次只看/)
+  })
+})
+
+test('回忆：borrowed / unbacked 那两级即使传了 kind=claim 也不放行', async () => {
+  await withRoot(async (root) => {
+    await appendEvent({ type: 'meta', text: 'claim:2026-12-04 borrowed 画完了 那盏灯' }, { source: 'system' }, root)
+    await appendEvent({ type: 'meta', text: 'claim:2026-12-04 unbacked 改好了 那份稿' }, { source: 'system' }, root)
+    await appendEvent({ type: 'meta', text: 'claim:2026-12-04 unchecked 擦掉了' }, { source: 'system' }, root)
+    const tool = recallTool(root)
+    const hit = await tool.execute({ kind: 'claim', query: '画完' })
+    // 只剩 unchecked 那条能出来；两个取证分级的一条都不摆
+    assert.ok(!hit.text.includes('那盏灯'))
+    assert.ok(!hit.text.includes('那份稿'))
+    const all = await tool.execute({ kind: 'claim' })
+    assert.match(all.text, /擦掉了/)
+    assert.ok(!all.text.includes('那盏灯'))
+    assert.ok(!all.text.includes('那份稿'))
+  })
+})
+
+test('回忆：不认识的 kind 当场报错，不回「没翻到」', async () => {
+  await withRoot(async (root) => {
+    await appendEvent({ type: 'meta', text: 'claim:2026-12-04 unchecked 查过了' }, { source: 'system' }, root)
+    const tool = recallTool(root)
+    // 2026-12-05，外部报告 @t2972746：在还没发版的机器上传 kind:"claim"，
+    // 拿到的却是「你翻了，没翻到」——「没这个功能」和「那天没记」不能同一句。
+    await assert.rejects(
+      () => tool.execute({ kind: 'claimx', query: '查过了' }),
+      (err) => {
+        assert.match(err.message, /claimx/)
+        assert.match(err.message, /utterance/)
+        assert.match(err.message, /claim/)
+        assert.ok(!err.message.includes('没翻到'))
+        return true
+      },
+    )
+  })
+})
+
+test('回忆：认识的那几类照旧不报错', async () => {
+  await withRoot(async (root) => {
+    const tool = recallTool(root)
+    for (const kind of ['utterance', 'revise', 'heard', 'diary', 'claim']) {
+      const hit = await tool.execute({ kind, query: '随便什么' })
+      assert.equal(typeof hit.found, 'boolean', kind)
+    }
+  })
+})

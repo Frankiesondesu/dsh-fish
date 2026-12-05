@@ -1,3 +1,20 @@
+      // 在线状态每 30 秒刷一次；页面在后台就不轮询（省电，也不制造无谓请求）。
+      // 2026-10-23 加：他要能看见「醒了但没做什么」这种状态，而不是只有结果。
+      // 2026-12-01 合并注：这段原来在 01-state-load.js 末尾，1.1.6 并进来之后那边超了
+      // 1000 行的分片上限（1009），整段挪到这里——位置和声明顺序都不变（都在同一层
+      // FishSection 里，effect 之间互不依赖），只是换了个文件。
+      useEffect(() => {
+        let stop = false
+        const peek = async () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          try { const r = await jget('/status'); if (!stop) setSt(r) }
+          catch { if (!stop) setSt({ phase: 'offline', label: '离线', detail: '服务没开，或者插件没加载' }) }
+        }
+        peek()
+        const t = setInterval(peek, 30_000)
+        return () => { stop = true; clearInterval(t) }
+      }, [])
+
       // ---- 说话提醒（P3-3 重写，2026-10-23）----
       // 服务端只回答"该不该提醒、提醒什么"（GET /notify 的 due/text），
       // **弹是这里的事**。原实现调隐藏 PowerShell 弹 WinRT Toast，被火绒当
@@ -60,18 +77,39 @@
           minDuration: Number(avoidMinDur),
           upMids: avoidMids.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean),
         },
-        window: [wakeFrom, wakeTo],
+        // 醒来时段：`window` 是第一段（老字段），`windows` 是全量（2026-11-30）。
+        window: wakeSegs[0] ? wakeSegs[0].slice() : ['20:00', '23:00'],
+        windows: wakeSegs.map((s) => s.slice()),
         // 2026-11-07（用户反馈）：能上网这颗开关要写到两个地方——
         // bili.enabled 是 0.9.x 下 bili_look / bili_watch 真正认的闸门；
         // browse.enabled 留着给老参数（以及以后要不要恢复自动刷的那个决定）。
-        browse: { enabled: browseOn, perDay: Number(browsePerDay), topN: Number(browseTopN), deepRead: Number(browseDeepRead), danmaku: Number(browseDanmaku), voices: Boolean(browseVoices), window: [browseFrom, browseTo] },
+        // fork 的 world.city / rotateWhenKB / offPeakPerDay 与上游 1.1.9 的 pendingDays / tools.hints 取并集。
+        // frames 不取：fork.22 删了「取几帧」控件（client-setters 守卫钉着 setVideoFrames 不许出现），
+        // 控件不在却提交 frames 会读到未定义的变量，整张设置页都救不回来。
+        browse: { enabled: browseOn, perDay: Number(browsePerDay), pendingDays: Number(browsePendingDays), topN: Number(browseTopN), deepRead: Number(browseDeepRead), danmaku: Number(browseDanmaku), voices: Boolean(browseVoices), window: [browseFrom, browseTo] },
         // 外面：一个坐标，不是身份。空着只是查不了天气，date 不受影响。
         world: { city: worldCity.trim() },
         video: { enabled: videoOn, perDay: Number(videoPerDay), offPeakPerDay: Number(videoOffPeak) },
         bili: { enabled: biliOn, sub: Boolean(subOn), read: String(subRead || 'page'), minIntervalMs: Number(biliMinGap), jitterMs: Number(biliJitter) },
         notify: { enabled: notifyOn },
         chat: { rotateAfter: Number(rotateAfter), rotateWhenKB: Number(rotateWhenKB), replyChars: Number(replyChars), carry: Number(carryTurns), anchor: Boolean(anchorOn) },
-        tools: { restrict: Boolean(toolsRestrict), allow: toolsAllowSaved },
+        // 「什么时候想起它」（2026-12-05，issue #208）：一行一条 `名字=一句话`。
+        // 只写处境——参数仍旧由工具自己的说明讲，这里复述一遍她会在两份说法之间挑错。
+        tools: {
+          restrict: Boolean(toolsRestrict),
+          allow: toolsAllowSaved,
+          hints: (() => {
+            const out = {}
+            for (const line of String(toolsHintsText ?? '').split(/\r?\n/)) {
+              const i = line.indexOf('=')
+              if (i < 0) continue
+              const k = line.slice(0, i).trim()
+              const v = line.slice(i + 1).trim()
+              if (k && v) out[k] = v
+            }
+            return out
+          })(),
+        },
         memory: { docBudget: Number(docBudget), sleepEveryDays: Number(sleepEvery), sleepKeep: Number(sleepKeep), beliefsShown: Number(beliefsShown), hearEvery: Number(hearEvery), echo: Boolean(echoOn) },
         comment: {
           enabled: commentOn,
@@ -149,8 +187,13 @@
           if (from === to) return `${label}：开始和结束不能是同一时刻。要全天，请设 00:00–23:59。`
           return ''
         }
-        return one(S('她醒着的时间段'), wakeFrom, wakeTo)
-          || one('上网时段', browseFrom, browseTo)
+        const segs = Array.isArray(wakeSegs) && wakeSegs.length ? wakeSegs : [['20:00', '23:00']]
+        for (let i = 0; i < segs.length; i += 1) {
+          const label = segs.length > 1 ? `${S('她醒着的时间段')}（第 ${i + 1} 段）` : S('她醒着的时间段')
+          const why = one(label, segs[i][0], segs[i][1])
+          if (why) return why
+        }
+        return one('上网时段', browseFrom, browseTo)
           || one('评论时段', commentFrom, commentTo)
       }
 
@@ -307,7 +350,12 @@
           // strictTools：这是用户刚在输入框里敲完点的「保存」，坏名字要当场拦下来。
           // 页面自动保存走的是另一条（不带这个标记）：那边丢掉坏名字、其余照存，
           // 因为回传的是盘上已有的旧名单，用户没在编辑它（2026-10-31 issue #14）。
-          const saved = await jpost('/config', { tools: { restrict: Boolean(toolsRestrict), allow: check.names }, strictTools: true })
+          //
+          // allowShrink：服务端对「白名单变少」一律 409（issue #191 第九节）——
+          // 那条判据挡的是「拿一份小列表试形状就把生产名单换掉」这类误操作。
+          // 这里是他亲手在框里删掉的名字、又亲手按了保存，所以由界面确认这一下：
+          // **自动保存那条不带它**，那条每次整表回传，不该有资格删名字。
+          const saved = await jpost('/config', { tools: { restrict: Boolean(toolsRestrict), allow: check.names }, strictTools: true, allowShrink: 'confirm' })
           // 服务端存盘后会当场换刀（0.9.8 起）：返回 toolsLive 就是换成了，没返回就是没动名单。
           const live = saved?.toolsLive?.ok === true
           const deferredTools = saved?.toolsLive?.deferred ?? 0
@@ -559,10 +607,11 @@
       // 不做 undo —— 但旧数据是**改名封存**，不是删，所以真后悔了还能从
       // 同级目录的 dsh-fish-backups/reset-* 里整包搬回来。
       const askReset = async () => {
-        setBusy('reset-ask'); setNote('')
+        setBusy('reset-ask'); setNote(''); setResetMsg(null)
         try {
           const info = await jget('/reset')
           setResetInfo(info)
+          setResetPending(info?.pending ?? null)
           setResetAsk(true)
         } catch (e) { setErr(e.message) } finally { setBusy('') }
       }
@@ -630,17 +679,26 @@
       }
 
       const doReset = async () => {
-        setBusy('reset'); setNote('')
+        setBusy('reset'); setNote(''); setResetMsg(null)
         try {
           const r = await jpost('/reset', { confirm: 'reset' })
           setResetAsk(false)
           // issue #65：重开一局之后「能不能接别人养过的」要重新问服务器，
           // 不然界面还挂着重置前的 canImport:false。
           setImportInfo(null)
+          // 2026-11-28（外部报告）：运行中搬不动是常态（日志/心跳/备份正开着文件），
+          // 服务端这时回 200 + ok:false + pending:true——意向已经排好，下次启动先搬。
+          // 这不是错误，别用红字吓人；把「已排好」说清楚，并说明怎么会现在就生效。
+          if (r.ok === false) {
+            setResetPending(r.pendingInfo ?? { phase: 'armed', armedAt: new Date().toISOString() })
+            setResetMsg({ tone: 'warn', text: r.note || `没搬成${r.code ? `（${r.code}）` : ''}。已经排好：下次启动 DSH 时会先搬。` })
+            return
+          }
+          setResetPending(null)
           // 没搬东西（movedTo 为空）只有一种情况：本来就没有档。不拿服务端的 note 当开头——
           // 它自己也说了一遍去哪叫醒，和下面那句叠在一起，按钮名字还是旧的。
           const head = r.movedTo ? `已重开。旧的都在：${r.movedTo}` : '已重开。本来就没有旧档，没有东西要搬。'
-          // 单行：这个 note 用 <pre class="ok"> 渲染，换行会撑出一块绿色告示，不如一句话说清。
+          // 单行：这个回执用 <pre class="ok"> 渲染，换行会撑出一块绿色告示，不如一句话说清。
           // 2026-10-26（m01426 真机反馈）：重置会把新会话建出来，也会顺手叫一声，但**侧栏仍然看不见**——
           // 宿主的 sessionVisible 规则是「空白会话只有成为当前会话才显示」，而插件用 API 建的会话永远
           // 不会成为 current。实测只有用户自己点一次「叫醒大肥鱼」才会出现。所以提示以这一步为准，
@@ -650,9 +708,40 @@
             : (r.retiredError
               ? ` 旧会话没收干净：${r.retiredError}。到「状态」页点一下「现在叫醒大肥鱼」，${SELF_SHE}开一次口，侧栏里才看得见新会话。`
               : S(' 侧栏这会儿还看不到她——到「状态」页点一下「现在叫醒大肥鱼」，她开一次口，「跟大肥鱼说话」才会出现在侧栏里。'))
-          setNote(`${head}${tail}`)
+          // 2026-12-02（外部反馈：重置之后看过的视频还是老的）：旧档已经被整目录搬去
+          // dsh-fish-backups/reset-*，事件流里那些 watched:/look:/browse: 一条都不剩，
+          // 服务端 /history 早就回空了——可界面上这张卡还停在重置前那一份，因为它是
+          // load() 灌的，而 load() 只在打开设置页时跑一次。不重读就等于让人以为
+          // 「重置没生效」。所以重置成功之后立刻重新读一遍盘，账本行数、日记、报告、
+          // 看过的视频、她的东西这些会自己回到 0。
+          // 筛选状态一并清干净：换了一局，之前挑的那一天 / 那个搜索词都已经不属于这局了，
+          // 留着会停在「对上的 0 条」上，看起来像搜坏了（跟 pickHistDays 里同一个理由）。
+          setHistPage(0)
+          setHistPick('')
+          setHistQ('')
+          setHistOpen(false)
+          setHistHint('')
+          setHistMonth('')
+          histQRef.current = ''
+          if (histQTimer.current) { clearTimeout(histQTimer.current); histQTimer.current = null }
+          setResetMsg({ tone: 'ok', text: `${head}${tail}` })
+          // 换局清理缓存；其它页签下次进入时再取，旧请求不得把上一局灌回来。
+          // 重读失败不该把「已重开」这条回执换成红字——数据其实没问题，只是这一屏没刷新。
+          await load(true).catch(() => {})
         } catch (e) {
-          setErr(e.message)
+          setResetMsg({ tone: 'err', text: e.message })
+        } finally { setBusy('') }
+      }
+
+      // 撤销一次排着的重开（2026-11-28）：意向书在数据目录之外，取消就是删掉它。
+      const doResetCancel = async () => {
+        setBusy('reset-cancel'); setResetMsg(null)
+        try {
+          const r = await jpost('/reset/cancel', { confirm: 'reset' })
+          setResetPending(r.pending ?? null)
+          setResetMsg({ tone: 'ok', text: r.note || '已取消。' })
+        } catch (e) {
+          setResetMsg({ tone: 'err', text: e.message })
         } finally { setBusy('') }
       }
 

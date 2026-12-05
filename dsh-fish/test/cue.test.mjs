@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { cueLineFrom, rememberHuman, clearHuman, cueFor, flashFor, materialFlash, CUE_TTL_MS } from '../lib/cue.js'
+import { cueLineFrom, cueBullet, cuePick, rememberHuman, clearHuman, cueFor, flashFor, materialFlash, CUE_TTL_MS } from '../lib/cue.js'
 import { resetMatchState } from '../lib/match.js'
 import { primeLoops, resetLoopsCache } from '../lib/loops.js'
 import { updateConfig } from '../lib/settings.js'
@@ -184,4 +184,23 @@ test('工具返回那一刻：命中的旧事附在材料后面，同一对不�
     resetLoopsCache()
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('规矩也进比对：碰上就按「你现在就认的那条线」摆（1.1.6，用户 m06547）', () => {
+  const rule = belief({ topic: '规矩', text: '答应人家的事一定要做到，做不到就别应。' })
+  const line = cueBullet({ beliefs: [rule] }, '这次是答应人家的事，但真的做不到')
+  assert.match(line, /这是你自己定下的规矩/)
+  assert.doesNotMatch(line, /不代表现在也这么想/)
+})
+
+test('同分时规矩排在判断前头：硬约束先于「当时说过」', () => {
+  const rule = belief({ topic: '规矩', text: '答应人家的事一定要做到，做不到就别应。' })
+  const said = belief({ topic: '答应的事', text: '答应人家的事，我一般会做到。', since: '2026-10-01T04:00:00.000Z' })
+  const pick = cuePick({ beliefs: [rule, said] }, '这次是答应人家的事，但真的做不到')
+  assert.equal(pick.kind, 'rule')
+})
+
+test('碰不上就不摆：规矩不因为它是规矩就每轮念一遍', () => {
+  const rule = belief({ topic: '规矩', text: '十一点以后不接活，先睡。' })
+  assert.equal(cueBullet({ beliefs: [rule] }, '今天天气不错'), '')
 })

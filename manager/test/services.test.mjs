@@ -124,6 +124,29 @@ test('一键重启待重启：路由与编排都在（源码形状守卫）', as
   assert.match(srv, /没有需要重启的服务/, '没目标时要给人话，不是 500')
 })
 
+// ---------------------------------------------------------------- 最小启动（2026-11-30）
+
+test('最小启动：后端转发到 launch.mjs --minimal，不在管理器里另拼启动顺序', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const srv = await readFile(new URL('../server.mjs', import.meta.url), 'utf8')
+  assert.match(srv, /minimal: '最小启动'/, '动作表里要有 minimal')
+  assert.match(srv, /if \(action === 'minimal'\)/, 'doAll 要认 minimal')
+  assert.match(srv, /\[join\(ROOT, 'launch\.mjs'\), '--minimal'\]/, '必须原样转发给启动器的 --minimal')
+  // 硬规矩：启动逻辑只在 launch.mjs 里，manager 不重写一遍
+  assert.doesNotMatch(srv, /spawnBg\(process\.execPath, \[join\(ROOT, 'bridge\/bridge\.mjs'\)/,
+    '不许在管理器里直接拉桥，那会绕开 launch.mjs 的钩子与补丁检查')
+})
+
+test('最小启动：前端按钮在、文案在、不弹确认弹窗', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const ui = await readFile(new URL('../ui.html', import.meta.url), 'utf8')
+  assert.match(ui, /data-all="minimal"/, '顶部要有「最小启动」按钮')
+  assert.match(ui, /最小启动/, '按钮文案要在')
+  assert.match(ui, /minimal: '最小启动'/, 'actAll 的标签表要认它')
+  assert.match(ui, /action !== 'start' && action !== 'minimal' && !confirm/,
+    '启动类动作不该弹确认（最小启动不动在跑的服务）')
+})
+
 test('一键重启待重启：目标清单里不该有 ASR 和 LuckyLillia（它们没有我们改得动的代码）', async () => {
   const { SERVICES } = await import('../services.mjs')
   // WATCH 为空的项永远 stale 不了——一键重启永远不会替用户重启 QQ 客户端

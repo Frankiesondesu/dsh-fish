@@ -320,6 +320,22 @@ test('回忆：翻不到就说翻不到，不编', () => {
   assert.equal(rows.length, 0)
 })
 
+// 2026-11-29（外部报告 P1-5）：筛过和没筛过在回执里长得一样时，「只翻到这几条」
+// 会被读成「只有这几条」。这里把「这次筛了什么」固定下来。
+test('回忆：给了 kind 就说清这次只看哪一类', () => {
+  assert.equal(renderRecall([]), '你翻了，没翻到。', '没给 kind 的老样子不能变')
+  assert.equal(renderRecall([], { kind: 'diary' }), '你翻了，日记里没翻到。', '筛了就说筛的是什么')
+
+  const rows = [{ id: 'd1', type: 'diary', date: '2026-11-20', text: '今天写了一段' }]
+  const text = renderRecall(rows, { kind: 'dream' })
+  assert.match(text, /（这次只看记下的梦。）/, '筛过要写在回执里')
+  assert.match(text, /你翻到的：/)
+
+  // 不认识的 kind 就当没说：宁可少一句，也别报一个错的名字。
+  assert.doesNotMatch(renderRecall(rows), /这次只看/)
+  assert.doesNotMatch(renderRecall(rows, { kind: 'whatever' }), /这次只看/)
+})
+
 test('回忆：超长原文被截断，不给她整段历史', () => {
   const now = Date.now()
   const events = [{ id: '1', type: 'utterance', ts: new Date(now).toISOString(), text: '评论' + '很'.repeat(500) }]
@@ -616,7 +632,7 @@ test('换房时宿主不认这个 preset：回落默认建、日志说清楚、h
   assert.equal((await homeStatus(root)).preset, '', '继承旧值会把上次的组合当成这次的')
 }))
 
-test('没配 preset 就照宿主的默认建：老行为一个字不变', () => withRoot(async (root) => {
+test('没配 preset 就按 standard 建（2026-12-04 外部报告：宿主默认是 PTC 时，换房后整片工具面被吃空）', () => withRoot(async (root) => {
   const { writeAtomic, paths } = await import('../lib/store.js')
   const homeFile = join(paths(root).root, 'home.json')
   await writeAtomic(homeFile, JSON.stringify({ wsId: 'ws-1', sessionId: 'sess-old', turns: 120 }))
@@ -625,8 +641,24 @@ test('没配 preset 就照宿主的默认建：老行为一个字不变', () => 
   const r = await rotateTalkSession(ctx, { root })
   assert.equal(r.ok, true)
   assert.equal(ctx.calls.create.length, 1)
-  assert.equal(ctx.calls.create[0].agentPreset, undefined)
-  assert.equal((await homeStatus(root)).preset, '')
+  assert.equal(ctx.calls.create[0].agentPreset, 'standard', '留空 = 按标准打开，不跟宿主当前选中走')
+  assert.equal((await homeStatus(root)).preset, 'standard')
+}))
+
+test('没配 preset 而宿主不认 standard：回落不带 preset 建、日志说清楚，不静默', () => withRoot(async (root) => {
+  const { writeAtomic, paths } = await import('../lib/store.js')
+  const homeFile = join(paths(root).root, 'home.json')
+  await writeAtomic(homeFile, JSON.stringify({ wsId: 'ws-1', sessionId: 'sess-old', turns: 120 }))
+
+  const notes = []
+  const ctx = fakeCtx({ presetReject: true })
+  const r = await rotateTalkSession(ctx, { root, log: (m) => notes.push(String(m)) })
+  assert.equal(r.ok, true, '换房不能因为这个失败')
+  assert.equal(ctx.calls.create.length, 2)
+  assert.equal(ctx.calls.create[0].agentPreset, 'standard')
+  assert.equal(ctx.calls.create[1].agentPreset, undefined)
+  assert.ok(notes.some((n) => /standard/.test(n) && /没被接受/.test(n)), '要说清是 standard 没被接受')
+  assert.equal((await homeStatus(root)).preset, '', '实际没用上就得如实记空')
 }))
 
 // 病历（2026-11-06，用户反馈的截图）：换会话失败时，那条「要不要给下一个房间
@@ -672,7 +704,7 @@ test('换会话失败之后冷却一会儿，别每轮都重试', async () => {
     }
     const first = await rotateTalkSession(ctx, { root })
     assert.equal(first.ok, false)
-    assert.equal(created, 1)
+    assert.equal(created, 2, '留空时先试 standard，被拒再回落不带 preset：两次都失败才算这次没换成')
     const saved = JSON.parse(await readFile(homeFile, 'utf8'))
     assert.ok(saved.rotateFailAt, '失败要记一笔时间')
     assert.match(String(saved.rotateFailWhy), /建会话失败/)
@@ -681,7 +713,7 @@ test('换会话失败之后冷却一会儿，别每轮都重试', async () => {
     const second = await rotateTalkSession(ctx, { root })
     assert.equal(second.ok, false)
     assert.equal(second.cooled, true)
-    assert.equal(created, 1, '冷却期内不该再建一次')
+    assert.equal(created, 2, '冷却期内不该再建一次')
   })
 })
 
@@ -887,7 +919,8 @@ test('回忆 brief 档：长的聊天原话也留着标记，别人的话仍不�
   const render = (ev) => renderRecall(searchEvents([ev], '评论', { now, snippet: RECALL_BRIEF_SNIPPET }).rows, { brief: true })
   assert.ok(render(row('chat', 'utterance', ['uncommitted'])).includes('…｜聊天里说的（chat）'))
   for (const [type, label] of [['voice', '读到别人说：'], ['heard', '他说：'], ['answer', '回复：']]) {
-    const line = render(row('x', type)).split('\n')[1]
+    // 第一行下面是来源计数（2026-11-29，用户 m02038），结果行从 `- ` 开始。
+    const line = render(row('x', type)).split('\n').find((l) => l.startsWith('- '))
     const body = line.slice(line.indexOf('｜') + 1, line.lastIndexOf('（'))
     assert.ok(body.startsWith(label), type)
     assert.ok(body.length <= RECALL_BRIEF_SNIPPET, type)
@@ -1078,7 +1111,10 @@ test('回忆：不给关键词就按时间摆最近的（用户 m00497）', () =
   assert.equal(out.timeline, true, '空 query 走时间线')
   assert.deepEqual(out.rows.map((r) => r.id), ['b', 'c', 'a'], '从近到远，不打分')
   // 给了词还是原来的路：相关度优先，不许被时间线串了味。
-  assert.equal(searchEvents(events, '前天', { now }).timeline, false)
+  // 2026-12-01（m01680）：单说「前天」现在是时间词，走当天的时间线，不再当正文关键词。
+  const old = searchEvents(events, '前天', { now })
+  assert.equal(old.timeline, true)
+  assert.deepEqual(old.rows.map((r) => r.id), ['c'])
 })
 
 test('回忆：时间线也认 days 与 kind', () => {

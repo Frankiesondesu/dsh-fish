@@ -30,6 +30,7 @@ import { LOG_KEEP, LOG_MAX_BYTES, buildBundle, clearLog, logLine, logsDir, redac
 import { checkUpdate, REPO_URL, normalizeVersion } from './update.js'
 import { tailUpdateLog } from './selfupdate.js'
 import { send, sentTooLarge, readBody, readBodyBuffer } from './observe-http.js'
+import { readDecisions, summarizeDecisions } from './decisions.js'
 
 /**
  * @param {import('./types.js').ObserveEnv} env
@@ -146,6 +147,21 @@ export function buildDataRoutes(env) {
       })
     }],
 
+    // 判决账（2026-11-29，用户 m00311）：只读。看「这一轮为什么醒 / 为什么没醒、
+    // 回没回」，按原因聚合；不参与任何判定，也不进她的提示词。
+    ['/decisions', async (req, res) => {
+      if (req.method !== 'GET') return send(res, 405, { error: '只支持 GET' })
+      const url = new URL(req.url ?? '/', 'http://x')
+      const days = Math.max(1, Math.min(90, Number(url.searchParams.get('days') ?? 7) || 7))
+      const { decisions: all, total, days: d } = await readDecisions(root, { days, limit: 500 })
+      return send(res, 200, {
+        days: d,
+        total,
+        groups: summarizeDecisions(all),
+        recent: all.slice(0, 100),
+      })
+    }],
+
     ['/log/export', async (req, res) => {
       if (req.method !== 'GET') return send(res, 405, { error: '只支持 GET' })
       const url = new URL(req.url ?? '/', 'http://x')
@@ -224,7 +240,9 @@ export function buildDataRoutes(env) {
 
     ['/move', async (req, res) => {
       if (req.method === 'GET') {
-        const st = await moveStatus(root)
+        // 默认只数文件（快）；?full=1 才连大小一起量（issue #184）
+        const full = /[?&]full=1(?:&|$)/.test(String(req.url ?? ''))
+        const st = await moveStatus(root, { full })
         return send(res, 200, { ...st, canPick: true })
       }
       if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })

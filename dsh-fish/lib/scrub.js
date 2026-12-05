@@ -29,7 +29,7 @@
 
 import { FISH_TOOLS, SCHEDULE_TOOLS } from './restrict.js'
 import { liveFishTools, registeredToolNames } from './toolreg.js'
-import { stripToolMarkup, stripToolShell } from './markup.js'
+import { isOnlyShell, shellResidueStart, stripToolMarkup, stripToolShell } from './markup.js'
 import {
   hasTranscriptTail,
   partialMarkTail,
@@ -48,7 +48,7 @@ const HOLD_LIMIT = 80
  * 它既不是 DSML、也不是任何工具名，不压住就会直接在界面上逐字显示。
  * 压住只是「晚一点再放」，到 `>` 就放行，不会删正文。
  */
-const SHELL_WORDS = ['parameter', 'invoke', 'calls']
+const SHELL_WORDS = ['parameter', 'invoke', 'calls', 'function_calls']
 
 /**
  * 此刻该防哪几个工具名。
@@ -102,6 +102,85 @@ function patternsFor(names) {
 }
 
 /**
+ * 把正文切成「围栏里」和「围栏外」两半，只对围栏外那半调用 `fn`。
+ *
+ * 围栏 = ```` ``` ```` / `~~~` 代码块，以及行内反引号 `` ` `` 包住的一小段。
+ * 她在教别人写 `<her_note action="list"/>` 时那是她要原样给人看的内容，
+ * 删掉等于替她改代码（2026-12-03 复查）。
+ *
+ * @param {string} text
+ * @param {(piece: string) => string} fn
+ */
+function cutOutsideFence(text, fn) {
+  const src = String(text ?? '')
+  if (!src) return src
+  const lines = src.split('\n')
+  // pieces: { fenced: boolean, text: string }
+  const pieces = []
+  let fenced = false
+  let run = []
+  const flush = () => {
+    if (!run.length) return
+    pieces.push({ fenced: false, text: run.join('\n') })
+    run = []
+  }
+  for (const line of lines) {
+    if (/^\s{0,3}(?:```|~~~)/.test(line)) {
+      flush()
+      fenced = !fenced
+      pieces.push({ fenced: true, text: line })
+      continue
+    }
+    if (fenced) pieces.push({ fenced: true, text: line })
+    else run.push(line)
+  }
+  flush()
+  // 围栏里的原样留着；围栏外的再过一道行内反引号（`…` 包住的同样是她要给人看的代码）。
+  return pieces.map(({ fenced: isFenced, text: piece }) => {
+    if (isFenced || !piece) return piece
+    return piece.split(/(`[^`\n]*`)/).map((part) => {
+      if (part.length >= 2 && part.startsWith('`') && part.endsWith('`')) return part
+      return fn(part)
+    }).join('')
+  }).join('\n')
+}
+
+/** 上下文层的压缩确认标记，从 `📦 [ACP]` 到第一个 `folded at` 那一行的行尾（issue #205）。 */
+const SYSTEM_NOTE = /^[ \t]*📦[ \t]*\[ACP\][\s\S]*?folded at[^\n]*(?:\n|$)/
+
+/**
+ * 上下文层的压缩完成标记（2026-12-04，issue #205）：
+ *
+ * ```
+ * 📦 [ACP] Compressed m00001–m00060, … → 8 block(s), ~280395 tokens saved. …
+ * folded at 2026-12-03 19:16:20
+ * ```
+ *
+ * 折叠是**上下文层自己**做的，她这一步一次工具都没调；那份带时间戳的确认随后被
+ * 当成上下文递到模型面前，模型把它当正文抄了出来——开头一字不差，后面才是她的话，
+ * 中间还把她没看懂的从句重复了三遍。
+ *
+ * 认法写死到「开头 + 📦 [ACP] 到第一个 `folded at` 那一行」，不给中间留活口：
+ * 正常正文不会以这个开头，它是系统层自报进度用的，不是她写的。连叠几层标记
+ * （连续压缩两次）一次切干净。
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripSystemNote(text) {
+  let t = String(text ?? '')
+  if (!t) return t
+  for (let i = 0; i < 4; i += 1) {
+    const m = t.match(SYSTEM_NOTE)
+    if (!m) break
+    const rest = t.slice(m[0].length)
+    if (!rest.trim()) return ''
+    t = rest
+  }
+  return t.replace(/^[ \t]*\n/, '')
+}
+
+/**
  * 这段正文里有没有认得出的工具标记（给「要不要打一行日志」用）。
  * @param {string} text
  */
@@ -127,25 +206,58 @@ export function hasLeakedToolSyntax(text) {
  * @param {{trim?: boolean}} [options] 流式增量里要关掉 trim：一段一段各自 trim 会把
  *   词与词之间的空格吃掉，拼起来就粘成一片。
  */
-export function stripLeakedToolSyntax(text, { trim = true } = {}) {
+export function stripLeakedToolSyntax(text, { trim = true, context = '', atStart = true, atEnd = true } = {}) {
   let t = String(text ?? '')
   if (!t) return t
 
   const before = t
   // 先剥参数段（issue #166 / 2026-11-22 跟进）：`<parameter name="text">…</parameter></invoke>`
   // 不管是包住整段、在末尾还是在中间，剥完里面的字就是她真说的话，后面照常过一遍老清洗。
-  t = stripToolShell(t)
+  //
+  // `context` 是这段文字**前面**已经放出去的字（流式才需要，2026-12-03）：一块往往只是
+  // 整段话中间的一小截，光看它自己的开头分不清「残骸」和「她正在讲这个标签」。
+  t = stripToolShell(t, { context, atStart, atEnd })
   if (t.includes('｜｜')) t = stripToolMarkup(t)
   const { ownLine, paired, open, close, names } = patternsFor(scrubbedToolNames())
-  t = t.replace(ownLine, '$1').replace(paired, '').replace(open, '').replace(close, '')
+  // 围栏（代码块 / 行内反引号）里的是她要原样给人看的内容，不许删（2026-12-03 复查）。
+  // 她在教别人写 `<her_note action="list"/>` 时那就是代码，删掉等于替她改代码——
+  // 与 markup.js 那一侧给 `</invoke>` 加的围栏保护是同一条规矩。
+  t = cutOutsideFence(t, (piece) => piece
+    .replace(ownLine, '$1').replace(paired, '').replace(open, '').replace(close, ''))
 
-  // 没闭合的残标（流被截断、或者模型写到一半停住）：从它开始切到行尾。
-  // 和 markup.js 处理残 DSML 是同一个道理——后面跟着的是参数，不是她的话。
+  // 没闭合的残标（流被截断、或者模型写到一半停住）：从它开始切到**这一行的行尾**。
+  // 和 markup.js 处理残 DSML 是同一个道理——这一行后面跟着的是参数，不是她的话。
+  //
+  // 2026-12-03 复查修正：这里过去写的是 `t = t.slice(0, at)`，切的是**整段末尾**，
+  // 与上面这行注释说的「行尾」不符。于是
+  //   `我先说一句。<her_note action="list"\n第二段真话。`
+  // 把第二段整段真话一起吞了（`fish-e2e-chain2.mjs` 的 R 组实测）。残标只可能污染
+  // 它自己那一行，行后面的内容是另一段话——留着。
   for (const name of names) {
     const at = t.indexOf(`<${name}`)
     if (at < 0) continue
     if (t.slice(at).includes('>')) continue
-    t = t.slice(0, at)
+    // 2026-12-03 复查：半个标记后面跟着的是中文，说明她在**讲**这个名字，不是在调它。
+    //   `那个标签是 <her_note 这样的。`  ← 她的句子（旧版被切成 `那个标签是`，后半句没了）
+    //   `我先看看。<her_note action="li`  ← 真被截断的调用（后面是属性，照切）
+    // 判据：名字后面第一个非空白字符是「属性名或自闭合斜杠」才算真被截断——属性名
+    // 一定从字母开始，自闭合是 `/`。别的 ASCII 都不算（`正则里写 <her_note\b 就能认。`
+    // 是她在写正则，那个 `\` 不是属性）。宁可漏切一次脏字，不替她删掉半句真话。
+    const after = t.slice(at + 1 + name.length).replace(/^[ \t]+/, '')
+    if (after && !/^[A-Za-z/]/.test(after)) continue
+    const nl = t.indexOf('\n', at)
+    const lineStart = t.lastIndexOf('\n', at) + 1
+    const alone = t.slice(lineStart, at).trim() === ''
+    if (nl < 0) {
+      // 残标在最后一行：它自己那一行从头切掉。
+      t = alone ? t.slice(0, lineStart) : t.slice(0, at)
+    } else if (alone) {
+      // 整行只有这半个标记：连这一行一起丢，不留空行。
+      t = t.slice(0, lineStart) + t.slice(nl + 1)
+    } else {
+      // 前面还有她的话：只切到行尾，后面的行一个字不动。
+      t = t.slice(0, at) + t.slice(nl)
+    }
   }
 
   if (t !== before) {
@@ -167,7 +279,10 @@ function looksPartialMarker(tail) {
   if (!tail.startsWith('<')) return false
   if (tail.length > HOLD_LIMIT) return false
   if (tail.includes('>')) return false // 已经闭合，不是半个了
-  const body = (tail.startsWith('</') ? tail.slice(2) : tail.slice(1)).toLowerCase()
+  // `<` 或 `</` 后面可能还带着空格（`</ invoke>` 这类，模型吐标记时不带空格不由我们决定）。
+  // 不省掉这几格，`</ inv` 会被当成正常正文当场放出去，下一块再拼 `oke>` 时
+  // 界面上已经多出半截壳了。
+  const body = (tail.startsWith('</') ? tail.slice(2) : tail.slice(1)).trimStart().toLowerCase()
   if (!body) return true // 只有一个 '<'，先压着看下一块
   if (DSML_LOWER.startsWith(body)) return true
   if (body.startsWith(DSML_LOWER)) return true
@@ -205,6 +320,9 @@ function createWasher() {
   let queueAtStart = true // 那截压着的字，本身是不是从行首开始的
   let stopped = false // 已经撞上对话记录：后面整段都不要
   let atLineStart = true // 下一段要喂进来的字，起点在不在行首
+  let emitted = ''    // 已经放出去的字（末尾几个就够），给半截壳判「前面说完了没有」用
+  let tailShell = ''  // 贴在句末后面的一串完整壳（`今天风挺大。</invoke>`），等下一块判是残骸还是她在讲
+  let tailShellAtStart = true // 压着的那串壳，本身是不是从行首开始的（并回 queue 时要还原）
 
   /** 在这段文字里找对话记录标记；不在行首时补个哨兵，免得把 chunk 开头误当成行首。 */
   function scan(out, atStart) {
@@ -238,32 +356,80 @@ function createWasher() {
     /** 喂一段 text-delta，返回这一刻可以放出去的干净文本（可能是空串）。 */
     delta(text) {
       if (stopped) return ''
-      const buf0 = held + queue + String(text ?? '')
+      let incoming = String(text ?? '')
+      // 空块不算「下一块」：压着的那串壳继续等真正的内容。
+      if (!incoming && tailShell) return ''
+      // 上一块末尾压着的那串壳（`今天风挺大。</invoke>`）：要看这一块**接着写的是什么**。
+      // 换行/标点收尾 = 那是壳残骸，丢掉；接着她的字 = 她在讲这个标签，原样并回去。
+      if (tailShell) {
+        const shell = tailShell
+        tailShell = ''
+        // 下一块开头是「空白 / 标点 / 换行」= 那是壳的尾巴（`话。</invoke>。`、`话。</invoke>\n`），
+        // 连她那串没写完的标点一起丢——整段末尾的 `SHELL_TAIL` 也是这么收的；
+        // 换行保留，那是段落结构，不是壳。接着她的字才认定「她在讲这个标签」。
+        const dropped = incoming.match(/^[ \t]*[。，、！？；：…—,.;:!?~)\]】」』”’>]*([ \t]*\r?\n|$)/)
+        if (dropped) {
+          const nl = dropped[1].includes('\n') ? '\n' : ''
+          incoming = nl + incoming.slice(dropped[0].length)
+        } else {
+          // 并回去时要还原它自己的起点：贴在句末后面的那串壳不是行首开头，
+          // 整块就是一个壳的（`</invoke>`）才是——差这一格，后面的半截壳判据会整条错判。
+          queue = shell + queue
+          queueAtStart = tailShellAtStart
+        }
+      }
+      const buf0 = held + queue + incoming
       const atStart = queue ? queueAtStart : atLineStart
       held = ''
       queue = ''
       const cut = riskyStart(buf0)
       // cut === 0 是「整段都像没写完的标记」：全部压着，一个字都不放。
-      const out = cut < 0 ? buf0 : buf0.slice(0, cut)
+      let out = cut < 0 ? buf0 : buf0.slice(0, cut)
       if (cut >= 0) held = buf0.slice(cut)
+      // 末尾那串完整壳先压着（2026-12-03）：一块 delta 的末尾不是整段话的末尾，
+      // `今天风挺大。</invoke>` 后面可能是换行（残骸）、也可能是「这个标签」（她在讲）。
+      if (cut < 0) {
+        const residue = shellResidueStart(out)
+        if (residue >= 0) {
+          tailShell = out.slice(residue)
+          tailShellAtStart = false
+          out = out.slice(0, residue)
+        } else if (isOnlyShell(out)) {
+          // 这一块**整个**就是一个壳（`</invoke>`）。它可能是一整轮只有这个（issue #193），
+          // 也可能是她把标签切在了两块中间、下一块接着写字（`话。` + `</invoke>` + `然后…`）。
+          // 同样压到下一块再判：接着写字就是她在讲，收尾/换行就是残骸。
+          tailShell = out
+          tailShellAtStart = atStart
+          out = ''
+        }
+      }
       if (!out) return ''
 
-      const clean = stripLeakedToolSyntax(out, { trim: false })
+      // `context` 是已经放出去的字（2026-12-03）：这一段往往只是整段话中间的一小截，
+      // 它自己开头的那两个字说明不了「上句说完了没有」。不给它，半截壳会被
+      // 按「在开头」当成残骸切掉——`` `</invoke` `` 会只剩一个反引号。
+      // `atEnd: false`：一块 delta 的末尾不是整段话的末尾，`你可以写 </invoke>` 后面
+      // 还跟着「这个标签」，按末尾去剥就把她正在讲的那个标签删了。
+      const clean = stripLeakedToolSyntax(out, { trim: false, context: emitted, atStart, atEnd: false })
       const at = scan(clean, atStart)
       if (at >= 0) {
         stopped = true
         return clean.slice(0, at).replace(/[ \t]+$/, '')
       }
-      return release(clean, atStart)
+      const kept = release(clean, atStart)
+      if (kept) emitted = (emitted + kept).slice(-8)
+      return kept
     },
     /** 收尾：把压着的那点字洗一遍放出去。 */
     flush() {
-      const t = held + queue
+      const t = tailShell + held + queue
       const atStart = queue ? queueAtStart : atLineStart
+      tailShell = ''
       held = ''
       queue = ''
       if (stopped || !t) return ''
-      const clean = stripLeakedToolSyntax(t, { trim: false })
+      // flush 发生在块收尾：这段的末尾**就是**这一块的末尾，`atEnd` 用默认的 true。
+      const clean = stripLeakedToolSyntax(t, { trim: false, context: emitted, atStart })
       const at = scan(clean, atStart)
       if (at >= 0) {
         stopped = true

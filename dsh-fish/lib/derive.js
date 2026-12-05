@@ -8,13 +8,15 @@
  *   - 这里是 schema 之外唯一会提到"阶段/需要"的地方，且都只用于选事件。
  */
 
-import { idTime, detectSelfMod, tsMs, isContactEvent } from './schema.js'
+import { idTime, detectSelfMod, tsMs, isContactEvent, looksLikeSystemHeard, isDigestEvent } from './schema.js'
+import { basisConflictNote } from './basis.js'
 import { parseRefusal, REACTIONS, REACTION_HURTS, CONCEDE_WINDOW_MS, isConcede } from './refuse.js'
 // 评论区里别人的话（2026-10-24）：只借两个纯函数，derive 不反过来被 voices 依赖。
 import { findEcho, VOICE_FRESH_DAYS } from './voices.js'
 // S3-a（1.1.0）：她认识的人。people.js 只依赖 schema/guess，不回头 import derive，
 // 所以这条是单向的（isGuess 也因此被挪进 lib/guess.js，避免 people ↔ derive 成环）。
 import { peopleOf, PEOPLE_MAX } from './people.js'
+import { HEARD_REJECT_PREFIX } from './shared.js'
 
 export const DAY_MS = 86_400_000
 export const STAGE_NAMES = ['信任', '自主', '主动', '整合']
@@ -201,7 +203,8 @@ const NAME_GIVE_RE = nameGiveRe('他')
 // 「哥哥让我把插件里那条人设的名字改成「鱼丸」」「那条规矩的名字改成「换路记录」」
 // 「给这条便条的名字改成「A」」全被认成「称呼定下来了」，而且是高置信——
 // 一覆盖就把对的称呼焊死在错的上面。名字/称呼前面必须站的是指人的那个字
-// （你 / 他 / 她 / TA），「装置的名字」「规矩的名字」这类不再收。
+// （你 / 他，以及主人的代称设成「她 / TA」时的那一个，见 nameRules()），
+// 「装置的名字」「规矩的名字」这类不再收。
 //
 // 2026-11-21（用户转来第五份改名报告 m02000）：原来还有一条 `(?:就)?改成\s*[：:]`，
 // 只看「改成：」两个词就收，于是「所以这句改成：先问结果」把自己的措辞批注
@@ -210,7 +213,7 @@ const NAME_GIVE_RE = nameGiveRe('他')
 // 起名的场景另有四条路兜着：带时间壳的「以后/从今/往后 + 改成」、指人的
 // 「你的名字改成 X」、「就叫：」、以及带引号的「叫你『X』」。
 // 无主语、无时间壳、只有一个冒号的裸「改成：」不再收。
-const NAME_DECLARE_SUBJECT = `(?:你|他|她|(?<![A-Za-z])(?:TA|Ta|ta)(?![A-Za-z0-9_-]))`
+// 主语（下面 nameDeclareRe 的 subject）认哪几个字，跟着主人的代称走，见 nameRules()。
 // 时间壳（「以后」「从今起」「往后」）。2026-11-21 起它不再单独立得起来：
 // 要么前面站一个指人词（「你以后就叫阿辰」），要么它自己后面紧跟指人词/「叫」，
 // 而且不许是「这条规矩以后就改成周报」那种物主语。
@@ -225,24 +228,41 @@ const NAME_RENAME_SOFT = `(?:改叫|改称(?![呼谓]))`
 // 但盖不掉已经定下的。
 const NAME_DECLARE_SHELL = `(?:${NAME_TIME_SHELL}(?:就)?(?:改成|${NAME_RENAME_SOFT})|${NAME_RENAME_SOFT})`
 const NAME_DECLARE_SHELL_ONLY = new RegExp(`^(?:${NAME_DECLARE_SHELL})\\s*$`)
-const NAME_DECLARE_RE = new RegExp(
+// 2026-12-01（用户转来的真机截图）：她改口**回到**原来的称呼——「以后还是叫主人」——
+// 老壳一条都收不进来（「以后 + 还是 + 叫」中间隔了「还是」），于是前一句认出来的新名字
+// 留着，而 `topic` 写「主人」的那几条判断全脱挂。
+//
+// 回切说法本身歧义很大（「以后还是叫外卖吧」），不能一律当高置信。这里只把名字截出来，
+// 认不认由 `pickNameHit` 看它是不是她用过的旧称呼（第三个参数 `known`）——是才作数。
+const nameRevertRe = (subject) => new RegExp(
   `(?:` +
-    `${NAME_DECLARE_SUBJECT}${NAME_TIME_SHELL}(?:就)?(?:改成|${NAME_RENAME_SOFT})` +
-    `|${NAME_TIME_SHELL}(?:${NAME_DECLARE_SUBJECT})?(?:就)?(?:改成|${NAME_RENAME_SOFT})` +
+    `(?:${NAME_TIME_SHELL})?\\s*(?:${subject})?\\s*(?:还是|仍然|仍旧|照旧)\\s*(?:${subject})?\\s*(?:就)?(?:叫回|叫|喊|称呼)` +
+    `|(?:${subject})?\\s*(?:改回|换回|恢复(?:成|为)?)\\s*(?:叫|为|成|做)?` +
+  `)\\s*[：:]?\\s*[「“"']?([^${NAME_STOP_CHARS}]{1,8})`,
+)
+const nameDeclareRe = (subject) => new RegExp(
+  `(?:` +
+    `${subject}${NAME_TIME_SHELL}(?:就)?(?:改成|${NAME_RENAME_SOFT})` +
+    `|${NAME_TIME_SHELL}(?:${subject})?(?:就)?(?:改成|${NAME_RENAME_SOFT})` +
     `|${NAME_RENAME_SOFT}` +
-    `|${NAME_DECLARE_SUBJECT}(?:的)?(?:名字|称呼)\\s*(?:改成|${NAME_RENAME_SOFT}|定为)` +
+    `|${subject}(?:的)?(?:名字|称呼)\\s*(?:改成|${NAME_RENAME_SOFT}|定为)` +
     // 2026-11-21（第五份改名报告，D 补漏）：「你以后就叫阿辰」这种自然说法
     // 老壳一条都收不进来（老壳只认「叫你 / 叫他」），正确改名接不住，
     // 旧的错值就一直挂着。要求时间壳在场，不收裸的「就叫外卖」。
-    // 「以后叫我阿辰」——「叫我」的主语是第一人称，含义就是给他自己起名。
-    // 这条必须排在通用「叫」壳前面：通用壳会先截出「我阿辰」，过不了 looksLikeName，
-    // 然后整条就被丢掉了（2026-11-21 第二轮审计实测）。
-    `|${NAME_TIME_SHELL}(?:就)?叫我` +
-    `|(?:${NAME_TIME_SHELL}(?:${NAME_DECLARE_SUBJECT})?|${NAME_DECLARE_SUBJECT}${NAME_TIME_SHELL})(?:就)?叫` +
+    //
+    // 2026-11-23：这里原来还有一条「时间壳 + 叫我」（「以后叫我阿辰」，当成他给自己起名）。
+    // 可认称呼只读她自己的话（deriveSelf 里只有 utterance / revise 调 pickNameHit，
+    // 他的原话 heard 不走这一路），她写「以后叫我小鱼吧」，「我」是她自己——那是她想
+    // 被怎么叫，不是她怎么叫他。留着它，这一句就带着高置信把定好的称呼换成她自己的小名。
+    // 拿掉以后通用「叫」壳截出「我小鱼」，过不了 looksLikeName，整条不认。
+    // 代价：她不加引号转述他的话（「他说以后叫我阿辰」）也一起认不出了。这种句子本来就有两种
+    // 读法（更顺的一种是他以后要这样叫她）；加了引号的转述（「他说「以后叫我阿辰」」）原来就被
+    // B 闸丢掉。她直接写「以后叫他阿辰」「他给自己的名字是阿辰」照认。
+    `|(?:${NAME_TIME_SHELL}(?:${subject})?|${subject}${NAME_TIME_SHELL})(?:就)?叫` +
     // 2026-11-21（第二轮句式审计，用户 m02227）：「以后就喊你阿辰」「以后我喊你阿辰」
     // 「以后管你叫阿辰」——「喊 / 管…叫」和「叫」是同一件事，老壳只认「叫」，这几种全漏。
     // 同样要求时间壳在场：光说「喊你吃饭」没有时间壳，不能当起名。
-    `|(?:${NAME_TIME_SHELL}(?:${NAME_DECLARE_SUBJECT}|我)?|${NAME_DECLARE_SUBJECT}${NAME_TIME_SHELL})(?:就)?(?:喊|管)${NAME_DECLARE_SUBJECT}?(?:叫)?` +
+    `|(?:${NAME_TIME_SHELL}(?:${subject}|我)?|${subject}${NAME_TIME_SHELL})(?:就)?(?:喊|管)${subject}?(?:叫)?` +
     `|(?:(?:就)?叫)\\s*[：:]` +
   `)\\s*[：:]?\\s*[「“"']?([^${NAME_STOP_CHARS}]{1,8})`,
 )
@@ -257,6 +277,13 @@ const NAME_TELL_QUOTE_RE = /(?:我)?叫的是\s*[「“"']([^，。！？；\s�
 // 上面的壳把代词写死成「他」，「以后我叫她「阿岸」」整句认不出来，
 // 称呼一直空着，「还没想好怎么称呼」的卡照出。
 //
+// 2026-11-23：可她嘴里的「她 / TA」也常常是别人。认称呼只读她自己的话（utterance / revise），
+// 她在那里提到别的女生、宠物、不知道性别的人，用的也是「她 / TA」。主人的代称是默认的
+// 「他」时，「她以后就叫小月」「她的名字改成「小月」了」「以后就叫她小月」「TA以后就叫小黑」
+// 原来全被认成主人的称呼，还是高置信，一句就把定好的盖掉。所以这两条（连同定名壳的主语、
+// A 闸的指人词）只认主人的代称（config.owner.pronoun，见 lib/pronoun.js）：设成「她」
+// 才认「她」，设成「TA」才认「TA」，见下面的 nameRules()。
+//
 // 「她 / TA」单独成两条，壳和上面一样，排在所有老正则后面，不并进上面两条：
 // 每条正则只看最左边那一处，并进去的话，一段话里前面有一句「我叫她起床」
 // 「大家都叫她王姐」，后面的「以后叫他阿岸」就被盖住了（认成空，或者认成「王姐」）。
@@ -269,13 +296,49 @@ const NAME_TELL_QUOTE_RE = /(?:我)?叫的是\s*[「“"']([^，。！？；\s�
 const NAME_TA = '(?<![A-Za-z])(?:TA|Ta|ta)(?![A-Za-z0-9_-])'
 // TA 两边常各带一个空格（「以后叫 TA 阿岸」），各允许一个，半角全角都行，不跨行。
 // 「她们」「她俩」「ta们」说的是几个人，不是对方（「以后叫她们姐妹」会截出「们姐妹」），不算。
-const NAME_HER = `(?:她(?!们|俩)|[ \\u3000]?${NAME_TA}(?!们|俩)[ \\u3000]?)`
-const NAME_SAY_HER_RE = nameSayRe(`称呼${NAME_HER}|叫${NAME_HER}|称${NAME_HER}`)
-const NAME_GIVE_HER_RE = nameGiveRe(NAME_HER)
+const NAME_HER = {
+  她: '(?:她(?!们|俩))',
+  TA: `(?:[ \\u3000]?${NAME_TA}(?!们|俩)[ \\u3000]?)`,
+}
 // 这两条截出来的东西里又有一个单独的 TA：要么就是代词本身（「以后叫她TA吧」），
 // 要么截过了头、带进了后半句的 TA（「以后叫ta阿岸；ta同意」），都不是名字。
 // 「他 / 她」夹在里面本来就被 looksLikeName 挡着，TA 是英文字母，那边挡不到。
 const NAME_TA_RE = new RegExp(NAME_TA)
+
+// 认称呼的整套正则，按主人的代称（他 / 她 / TA）各备一份（2026-11-23）。
+//   - 「你」「他」一直认：「他」是默认代称，改代称以前她写下的也都是「他」——
+//     不认的话，一换代称，原来定好的称呼就没了；
+//   - 「她 / TA」只在主人的代称就是它时才认：定名壳的主语、A 闸的指人词、上面那两条都一样。
+// 顺序照旧：老的几条在前，「她 / TA」那两条排在最后。
+function nameRules(pronoun) {
+  const extra = pronoun === '她' ? '|她' : pronoun === 'TA' ? `|${NAME_TA}` : ''
+  const declare = nameDeclareRe(`(?:你|他${extra})`)
+  const revert = nameRevertRe(`(?:你|他${extra})`)
+  const list = [NAME_SAY_RE, NAME_GIVE_RE, declare, NAME_TELL_RE, NAME_TELL_QUOTE_RE]
+  const her = pronoun === '她' || pronoun === 'TA' ? NAME_HER[pronoun] : ''
+  const sayHer = her ? nameSayRe(`称呼${her}|叫${her}|称${her}`) : null
+  const giveHer = her ? nameGiveRe(her) : null
+  if (sayHer && giveHer) list.push(sayHer, giveHer)
+  // 回切壳排最后：老的那几条认出来了就先用老的，结果一个字不变。
+  list.push(revert)
+  // 定名壳里有几支不带主语（「以后就叫…」「以后改叫…」），会从「她 / TA」后面接着匹配：
+  // 「她以后就叫「小月」」里主语认不认「她」都拦不住，名字带了引号还能自己过 A 闸。
+  // 所以匹配点紧跟在不是主人代称的「她 / TA」后面时，当成她在说别人，见 pickNameHit。
+  const otherWords = [pronoun === '她' ? '' : '她', pronoun === 'TA' ? '' : NAME_TA].filter(Boolean)
+  const otherBefore = new RegExp(`(?:${otherWords.join('|')})[ \\u3000]?$`)
+  return { list, declare, revert, sayHer, giveHer, otherBefore, anchor: new RegExp(`(?:你|他${extra}|称呼|名字)`) }
+}
+const NAME_RULES = { 他: nameRules('他'), 她: nameRules('她'), TA: nameRules('TA') }
+
+// 主人的代称，和 lib/pronoun.js 的 normalizePronoun 同一个口径：只认 他 / 她 / TA，
+// 认不出就是默认的「他」。不直接 import 那边：它为了按 root 现读配置连着 store.js，
+// 而 derive.js 不依赖 store.js。
+/** @returns {'他'|'她'|'TA'} */
+function ownerPronoun(value) {
+  const s = String(value ?? '').trim()
+  if (s.toUpperCase() === 'TA') return 'TA'
+  return s === '她' ? '她' : '他'
+}
 // 截出来的常常带尾巴：「我叫你老张好了」会截到「老张好了」。
 // 只剥语气词和「了/好」这类收尾——**不剥「的」**，「开灯的」剥掉就成了「开灯」。
 const NAME_TAIL = /[了吧呢啊嘛哦诶欸呀哈哇哦嘞好]+$/
@@ -603,6 +666,28 @@ export function orderEvents(events = []) {
 export const IMPORT_NAME_PREFIX = 'import-name:'
 
 /**
+ * 他本人在会话里定的称呼，写在 meta 事件里（2026-11-30，用户 m01825 拍的 A+B）。
+ *
+ * 为什么要有这条路：称呼唯一真相是 `model.name`，而她的话之外没有第二条能改它的路。
+ * 导入时带来的名字（`import-name:`）一旦写错——比如把她的名字当成他的称呼——
+ * 之后就只能靠她自己哪天说出「改口句」才能翻回来，而他本人说什么都不算数。
+ * 外部那台机器就是这样：身份文档通篇写着「你管他叫林汐」，她照着把对方喊成自己。
+ *
+ * 这条通道只在「她第一次正式给他起过名」之后才生效（见 `namedByHer`）：
+ * 起名这件事本身留给她，他只能在她叫出一个名字之后**改口**，不能绕过这一步。
+ *
+ * 2026-12-02（外部反馈：群里别人自我介绍「喊我汐就好」，被当成他在改称呼）：
+ * 标记从 `name-set:` 换成 `owner-name:`。旧标记只住了两天，但那两天里写下的都是
+ * 「这句话到底是谁说的」分不清时落下的——群里任何一个人说「喊我 X」都可能中招。
+ * 留着它们等于让新一版继续按错的名字叫她，所以本文件**显式不认** `name-set:`；
+ * 事件流不改（只追加），只是那几条从此不参与派生。
+ */
+export const NAME_SET_PREFIX = 'owner-name:'
+
+/** 上一版误把群聊里的人当成他写下的标记。只用于「显式忽略」，不要拿来认。 */
+export const LEGACY_NAME_SET_PREFIX = 'name-set:'
+
+/**
  * 「这一局的人设是别人给的」这条标记，同样写在 meta 事件里（2026-10-27，用户 m03769）。
  *
  * 它和 bansMuted 配置项的关系是：**事件是唯一的真相**，配置只是个能看见的镜像。
@@ -611,16 +696,60 @@ export const IMPORT_NAME_PREFIX = 'import-name:'
  */
 export const IMPORT_MARK_PREFIX = 'import-mark:'
 
-/** 成长第几天 = 距 seed 的自然日 + 1（不因没互动而暂停，也不回退） */
-export function growthDay(events, now = Date.now()) {
+/**
+ * 这一局的起点：seed 事件的时间（毫秒）。
+ *
+ * 「成长第几天」与「第一次说话是哪天」必须是**同一个来源**——issue #182 报的就是
+ * 两处各算一套：天数按 seed，日期却按第一条 heard，于是写成「11 月 4 日，第 32 天」。
+ * 没有 seed、或它的时间读不出来时返回 0，调用方自己退回别的口径。
+ */
+export function seedStartAt(events = []) {
   // issue #65：重开一局后导入的人设排在自动补的默认 seed 后面，要用它。
   const seed = events.find((e) => e.type === 'seed' && e.source === 'import') ?? events.find((e) => e.type === 'seed')
-  const snap = events.reduce((m, e) => Math.max(m, Number(e.day) || 0), 0)
-  if (!seed) return Math.max(1, snap)
-  const t0 = Date.parse(seed.ts)
-  if (!Number.isFinite(t0)) return Math.max(1, snap)
+  const t0 = Date.parse(String(seed?.ts ?? ''))
+  return Number.isFinite(t0) ? t0 : 0
+}
+
+/**
+ * 起点校准：`meta start:<毫秒>`（2026-11-29，用户 m03875）。
+ *
+ * 为什么起点要能写进事件流：天数与日期只能有一个来源，而这个来源必须是**能改的**——
+ * 恢复旧备份、时钟被校回、把别处的账本并进来之后，「按 seed 算的第 N 天」可能比账本里
+ * 已经活过的天数小。让快照里的 `day` 去抬天数（旧做法）会让日期和天数各说一套；
+ * 正确的做法是把起点往前挪，然后**只按起点算**。事件流只追加，所以校准就是再写一条
+ * `meta start:<ms>`，最后一条生效。
+ */
+export const START_PREFIX = 'start:'
+
+/** 这一局的起点（毫秒）：最后一条 `meta start:` 优先，没有才退回 seed。0 = 两头都没有。 */
+export function startAtOf(events = []) {
+  let t0 = 0
+  for (const e of events) {
+    if (e?.type !== 'meta') continue
+    const text = String(e?.text ?? '')
+    if (!text.startsWith(START_PREFIX)) continue
+    const n = Number(text.slice(START_PREFIX.length))
+    if (Number.isFinite(n) && n > 0) t0 = n
+  }
+  return t0 || seedStartAt(events)
+}
+
+/**
+ * 成长第几天 = 距起点（`startAtOf`）的自然日 + 1（不因没互动而暂停）。
+ *
+ * 2026-11-29（用户 m03875，第③条）：快照里的 `day` 不再参与——它只说明「上一次算出来是
+ * 第几天」，拿它取 max 会让日期（起点）与天数（快照）各说一套，还会让她提前进阶段。
+ * 要保住天数就往事件流里写 `meta start:` 校准起点，不要靠快照。
+ * 没有起点的老账本才退回快照（那时没有别的口径可用）。
+ */
+export function growthDay(events, now = Date.now()) {
+  const t0 = startAtOf(events)
+  if (!t0) {
+    const snap = events.reduce((m, e) => Math.max(m, Number(e.day) || 0), 0)
+    return Math.max(1, snap)
+  }
   const live = Math.floor((now - t0) / DAY_MS) + 1
-  return Math.max(1, snap, live)
+  return Math.max(1, live)
 }
 
 /**
@@ -767,20 +896,77 @@ const NAME_COUNT = /^[一两二三四五六七八九十几每这那哪][个声�
 const NAME_FUNCTION_HEAD = /^[的了吗呢吧啊呀嘛哦诶欸是在从把被给和就都也还又很太这那我你他她它去来对跟与及或但而]/
 const NAME_FUNCTION_CHAR = /[了是在从把被给就都也还又很太这那我你他她它去来对跟与及或但而：:]/
 
+// 2026-12-02（外部报告：1.1.6 的一局把「因为」记成了他的称呼）：
+// 逐字判据挡不住「因为」「所以」「但是」这类常用虚词——两个字都不在上面的表里。
+// 句子空间是开的、逐字表是闭的，所以这里改成整词否决：连词、副词、常见口头语
+// 永远不可能是称呼。真名恰好等于这些词的概率，比把她喊成「因为」低得多。
+const NAME_FUNCTION_WORD = new Set([
+  '因为', '所以', '但是', '然后', '如果', '而且', '不过', '就是', '还是', '只是', '可是',
+  '于是', '然而', '并且', '或者', '虽然', '既然', '除非', '即使', '只要', '只有', '无论',
+  '不管', '以及', '同时', '其实', '当然', '已经', '可以', '应该', '觉得', '知道', '意思',
+  '问题', '事情', '东西', '地方', '时候', '现在', '这样', '那样', '一样', '一下', '一声',
+  '真的', '好像', '可能', '需要', '没有', '不是', '不会', '不能', '这么', '那么', '什么',
+  '怎么', '为什么', '多少', '怎样', '这种', '那种', '的话', '而已', '之类', '等等',
+])
+// 「因为阿辰」这种把虚词和名字粘在一起的截断也不算——壳没吃干净时会出现。
+const NAME_FUNCTION_PREFIX = /^(?:因为|所以|但是|然后|如果|而且|不过|就是|还是|只是|可是|于是|以及|虽然|既然|只有|只要|无论|不管|即使|除非|并且|或者|同时|其实|当然|已经|可以|应该)/
+// 「她管你叫伯母」「喊你一声哥」：这些是关系称谓，多半出现在她解释/举例的句子里，
+// 不是给他起名。只否决这两个最常见的关系词，不扩大——「哥」「姐」单独仍能当称呼。
+const NAME_KINSHIP = /^(?:伯母|阿姨|叔叔|舅舅|爷爷|奶奶|姥姥|姥爷)/
+
+// 2026-12-05（外部报告：真机上 model.name 被记成「主人」）：
+// 「主人」这类是**身份词**，不是称呼——它出现在文档里（「你管{T}叫主人」）和
+// 她的复述里都说得通，一旦被当成名字就会每轮重生成、越看越像真的。
+// 只收这一类不分你我的身份词；昵称（宝宝、笨笨）不在此列，仍可当称呼。
+const NAME_ROLE_WORD = new Set(['主人', '主人翁', '房东', '老板', '领导', '先生', '女士', '大人', '师傅'])
+
+// 2026-12-03（外部报告：真机上 model.name 被截成单字「用」）：
+// 单字候选几乎都是动词/功能词被截了一段——「叫他用心」「叫他好好用功」里截出「用」，
+// 单字名字本身又极少。这一张表只否决「单字且是常见动词/虚词」的情形，
+// 「叫我陈」这种明确起名仍能通过（它走的是 pickOwnerRename，不经过低置信落定）。
+const NAME_VERB_CHAR = new Set([
+  '用', '说', '看', '听', '闻', '问', '答', '讲', '写', '读', '念', '想', '要', '给', '做',
+  '吃', '喝', '睡', '玩', '买', '卖', '开', '关', '拿', '放', '走', '来', '去', '回', '到',
+  '站', '坐', '躺', '跑', '跳', '唱', '画', '推', '拉', '抬', '搬', '送', '带', '帮', '找',
+  '弄', '搞', '整', '试', '算', '改', '换', '叫', '喊', '称', '是', '在', '有', '没', '不',
+  '会', '能', '可', '就', '都', '也', '还', '把', '被', '让', '对', '从', '向', '往', '为',
+])
+
 function looksLikeName(name) {
   if (!name) return false
   // 代词不算称呼；她自己的名字（「他给我起了名字：大肥鱼」）由 NAME_GIVE_RE 限定排除
   if (NAME_STOP.has(name) || NAME_BAD_HEAD.test(name)) return false
   if (NAME_VERB.has(name)) return false
+  // 2026-12-02：虚词、粘了虚词的前缀、关系称谓都不是称呼
+  if (NAME_FUNCTION_WORD.has(name)) return false
+  if (NAME_FUNCTION_PREFIX.test(name)) return false
+  if (NAME_KINSHIP.test(name)) return false
   // 「一个人」「一声」是数量词，不是称呼（issue #102）
   if (NAME_COUNT.test(name)) return false
   if (NAME_FUNCTION_HEAD.test(name)) return false
+  // 单字动词/虚词不是称呼（2026-12-03：「叫他用心」里的「用」）
+  if ([...name].length === 1 && NAME_VERB_CHAR.has(name)) return false
   // 「的」夹在中间就是一句话的中段，不是名字
   if (/的./.test(name)) return false
   // 2026-11-10：「的」结尾的长片段也是句子中段（「一句一样的」不是名字）；
   // 「开灯的」这种三字代号是她给他起的称呼，放行。
   if (/的$/.test(name) && name.length > 3) return false
   return !NAME_FUNCTION_CHAR.test(name)
+}
+
+/**
+ * 能拿出来当称呼用吗（显示层兜底，2026-12-03 外部报告）。
+ *
+ * `model.name` 可能是低置信猜出来的，也可能是更早版本写进盘上的残段（真机上出现过
+ * 单字「用」）。星图、身份文档、查人这些地方直接印它，等于把她对他的称呼写歪；
+ * 拿不出手时宁可退回「你」。判据复用抽取时那张表，两处不会分叉。
+ * @param {unknown} name
+ * @param {string} [fallback]
+ */
+export function nameForDisplay(name, fallback = '') {
+  const s = String(name ?? '').trim()
+  if (!s) return fallback
+  return looksLikeName(s) ? s : fallback
 }
 
 // issue #102（2026-11-10，用户拍板）：称呼误抽补不完，换判据。
@@ -828,7 +1014,7 @@ function sentenceAround(s, index) {
 //   引号与否定（B）——命中处落在没闭合的引号里（她在复述规则原文，
 //            「那句『以后就改成阿辰』是什么意思」），或者紧挨着
 //            「不 / 别 / 没 / 不能」（「以后不叫你老大」），直接丢掉。
-const NAME_PERSON_ANCHOR = new RegExp(`(?:你|他|她|${NAME_TA}|称呼|名字)`)
+// 指人词跟着主人的代称走（2026-11-23），在 nameRules() 里按代称备好。
 const NAME_NEG_BEFORE = /(?:不|别|没|未|无法|不能)[^，。！？；\n]{0,4}$/
 // 转述别人的要求（「他让我叫你阿辰」）不是他本人在定称呼。2026-11-21 第二轮审计。
 const NAME_RELAY_BEFORE = /(?:让我|叫我|要我叫|让我喊|让我管)[^，。！？；\n]{0,4}$/
@@ -845,19 +1031,28 @@ function quotedAt(s, index) {
 
 /**
  * 认出这句话里的称呼，并说明有多大把握。
+ * @param {unknown} text
+ * @param {unknown} [pronoun] 主人的代称（config.owner.pronoun：他 / 她 / TA），不给就是默认的「他」
+ * @param {unknown} [known] 她用过的旧称呼（deriveSelf 一路记下来的），供「改回 / 还是叫」对照
  * @returns {{name: string, confident: boolean} | null}
  */
-export function pickNameHit(text) {
+export function pickNameHit(text, pronoun, known) {
   const s = String(text ?? '')
   // 2026-11-10 fork：同一句里可能先引用别人的说法（「你管他叫一句一样的」），
   // 再给真名字（「我管他叫阿岸」）。exec 只取第一个匹配会被引用句挡死，
   // 所以遍历所有匹配，取第一个通过 looksLikeName 的。
-  // 1.0.0 上游：定名壳只在**命中所在的那一句**里算数（sentenceAround），
-  // 另加「她 / TA」两条正则排在最后；低置信只作兜底，不永久粘住。
-  // 1.0.1 上游：定名壳多了 NAME_DECLARE_RE（「以后叫 TA 阿岸」这种）排在第三；
-  // 冒号是分隔符不是名字的一部分，壳没吃干净时在这里剥掉（外部报告里的「：阿辰」）。
+  // 1.1.4 合并（PR #185）：正则/闸一律走上游的 NAME_RULES[ownerPronoun(pronoun)]——
+  // 「她 / TA」按主人的代称分发，「以后叫我 X」不再认成主人称呼。fork 侧只保
+  // 多匹配遍历 + low 兜底，绝不另起一套正则口径。
+  const R = NAME_RULES[ownerPronoun(pronoun)]
+  // 上游 1.1.9 回切闸要一份旧称呼表（「以后还是叫主人」只认她用过的旧名）。
+  const old = new Set(
+    (Array.isArray(known) ? known : [])
+      .map((n) => String(n ?? '').trim())
+      .filter(Boolean),
+  )
   let low = null
-  for (const re of [NAME_SAY_RE, NAME_GIVE_RE, NAME_DECLARE_RE, NAME_TELL_RE, NAME_TELL_QUOTE_RE, NAME_SAY_HER_RE, NAME_GIVE_HER_RE]) {
+  for (const re of R.list) {
     const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`)
     for (const m of s.matchAll(g)) {
       // 冒号是分隔符，不是名字的一部分；壳没吃干净时在这里剥掉（外部报告里的「：阿辰」）。
@@ -866,9 +1061,7 @@ export function pickNameHit(text) {
         .replace(/^[：:]+/, '')
         .replace(/[：:]+$/, '')
         .trim()
-        // 上游 1.0.7（2026-11-21 第二轮审计）：壳只认了行首的引号，名字尾巴上残留的『』
-        // 会被当成名字的一部分（「以后叫你『阿辰』」→「『阿辰』」）。成对的引号
-        // 两头都剥掉——引号是标记，不是称呼。
+        // 成对的引号两头都剥掉——引号是标记，不是名字。
         .replace(/^[「『【（(]+/, '')
         .replace(/[」』】）)]+$/, '')
         .trim()
@@ -876,41 +1069,50 @@ export function pickNameHit(text) {
       if (!looksLikeName(name)) continue
       // 定名壳里的「叫」后面可能直接跟代词（「以后叫 TA 阿岸」），这不是名字；
       // 让后面的「她 / TA」两条去接，别在这里截出一个 TA。
-      if (re === NAME_DECLARE_RE && NAME_TA_RE.test(name)) continue
-      if ((re === NAME_SAY_HER_RE || re === NAME_GIVE_HER_RE) && NAME_TA_RE.test(name)) continue
+      if (re === R.declare && NAME_TA_RE.test(name)) continue
+      if ((re === R.sayHer || re === R.giveHer) && NAME_TA_RE.test(name)) continue
       // B 闸（上游 1.0.7）：引号里的原文、紧挨否定的句子，都不是在给他定名字。
       // 被闸掉的只是「这一个匹配不行」，遍历继续——fork 的多匹配语义保留。
       if (quotedAt(s, m.index)) continue
       if (NAME_NEG_BEFORE.test(s.slice(0, m.index).slice(-10))) continue
-      // relayed（上游 1.0.7）：「以后他让我叫你阿辰」是转述别人的要求，不是他本人定的称呼，
+      // relayed：「以后他让我叫你阿辰」是转述别人的要求，不是他本人定的称呼，
       // 降为低置信：不覆盖已有名字，但也不整条丢掉。
       const relayed = NAME_RELAY_BEFORE.test(s.slice(0, m.index).slice(-10))
+      // 上游 1.1.9：转述里的身份词（「他让我叫他主人」）说的是角色，不是她起的称呼；
+      // 她自己明确叫的（「以后叫你主人」）relayed=false，照常放行。
+      if (relayed && NAME_ROLE_WORD.has(name)) continue
+      // 上游 1.1.9 回切：「以后还是叫 X」「改回 X」只认她用过的旧称呼。
+      // fork 多匹配语义：这个匹配不行就 continue，遍历继续，交给后面的壳。
+      if (re === R.revert) {
+        if (!old.has(name)) continue
+        return { name, confident: !relayed }
+      }
       const sent = sentenceAround(s, m.index)
-      const anchored = NAME_PERSON_ANCHOR.test(sent) || /[「“"']/.test(m[0])
-      if (re === NAME_SAY_RE || re === NAME_SAY_HER_RE) {
-        // 「叫他X」本身两种可能：起名，或「叫他起来」这类祈使句。上游 1.0.7 加 A 闸：
-        // 名字前面出现过引号、或整句带着定名字的壳，还得有指人词，才算高置信。
-        // 不是高置信就记成 low 兜底、遍历继续（fork 3083523 的语义）。
+      const anchored = R.anchor.test(sent) || /[「“"']/.test(m[0])
+      if (re === NAME_SAY_RE || re === R.sayHer) {
+        // 「叫他X」两种可能：起名，或「叫他起来」这类祈使句。
+        // A 闸：引号 / 定名壳 + 指人词。fork 的多匹配语义：不high 就记 low 继续走。
         const head = m[0].slice(0, Math.max(0, m[0].length - String(m[1] ?? '').length))
         const confident = !relayed && anchored && (/[「“"']/.test(head) || NAME_FRAME_MARK.test(sent))
         if (confident) return { name, confident: true }
         if (!low) low = { name, confident: false }
         continue
       }
-      if (re === NAME_DECLARE_RE) {
-        // 上游 1.0.7：「这就叫：沉没成本」是下定义，不是给他起名，直接丢掉；
-        // 「那就叫：阿辰」带冒号本身是明确声明；其余定名壳要过 A 闸。
+      if (re === R.declare) {
+        // 「这就叫：沉没成本」是下定义，不是给他起名，直接丢掉。
         if (/[这此也]就?$/.test(s.slice(0, m.index))) continue
+        // 1.1.4 PR #185：定名壳里不是主人代称的「她 / TA」说的是别人。
+        if (R.otherBefore.test(s.slice(0, m.index))) continue
         const colonSay = /(?:就)?叫\s*[：:]/.test(m[0])
-        // 「以后叫我阿辰」里的「我」就是他自己，含义已明确，不需要再等指人词。
-        const selfSay = /叫我/.test(m[0])
-        const bareSay = /叫/.test(m[0]) && !/(?:改成|改叫|改称|定为|名字|称呼)/.test(m[0]) && !colonSay && !selfSay
+        // 1.1.4 PR #185：删掉 selfSay 那一支——「以后叫我 X」不再认成主人称呼。
+        const bareSay = /叫/.test(m[0]) && !/(?:改成|改叫|改称|定为|名字|称呼)/.test(m[0]) && !colonSay
         if (bareSay && !anchored) continue
-        // 上游 1.0.7（PR #161）：壳里没有主语、名字前没引号冒号的「以后改成/改叫」，
-        // 分不清是起名还是在讲别的东西叫什么，只算低置信。
         const head = m[0].slice(0, Math.max(0, m[0].length - String(m[1] ?? '').length))
         const shellOnly = NAME_DECLARE_SHELL_ONLY.test(head.trim())
-        return { name, confident: !relayed && !shellOnly && (colonSay || selfSay || anchored) }
+        const confident = !relayed && !shellOnly && (colonSay || anchored)
+        if (confident) return { name, confident: true }
+        if (!low) low = { name, confident: false }
+        continue
       }
       // 名字元语句与改口句本身就是明确在说名字（转述来的降置信，上游 1.0.7）
       return { name, confident: !relayed }
@@ -919,9 +1121,73 @@ export function pickNameHit(text) {
   return low
 }
 
-export function pickName(text) {
-  const hit = pickNameHit(text)
+/**
+ * @param {unknown} text
+ * @param {unknown} [pronoun] 同 pickNameHit
+ */
+export function pickName(text, pronoun) {
+  const hit = pickNameHit(text, pronoun)
   return hit ? hit.name : null
+}
+
+// 他本人在会话里说「叫我 X」（2026-11-30，用户 m01825 拍板的 B）。
+//
+// 只认第一人称：他说「以后叫我俊儇」「叫我阿辰就行」「我叫俊儇」。
+// 不认转述（「他让我叫你阿辰」——那是别人的要求，不是他定的），
+// 不认否定（「以后别叫我老大」），引号里的原文（他在复述别人的话）也不算。
+// 「叫我起来 / 叫我吃饭」这类祈使句由 looksLikeName 的动词整词否决挡掉。
+const OWNER_CALL_RE = /(?:以后|从今|往后|就|直接)?\s*(?:叫我|喊我|称呼我)\s*[：:]?\s*[「“"']?([^，。！？；\s「」“”"']{1,8})/g
+// 「我叫 X」「我的名字是 X」：从行首或句首开始才认——「我说我叫阿辰」是复述，
+// 不能当成他在给自己定名（这类句子里「我」前面还有别的字，锚不到句首）。
+const OWNER_SELF_RE = /(?:^|[。！？；\n])\s*我(?:的名字)?(?:就)?(?:叫|是)\s*[「“"']?([^，。！？；\s「」“”"']{1,8})/g
+
+// 2026-12-02（全面排查）：日常句会撞上这两条——「我叫了个外卖」「我叫车了」
+// 「我是说真的」「我是认真的」。这些字开头的都不像称呼，直接否决；单字
+// 只认「叫我 X」（「叫我陈」），不认「我是 X」「我叫 X」——「我叫车了」这种
+// 恰好截出一个字的句子太多。判错方向仍是少认一次：他再说一遍「以后叫我 X」就行。
+const OWNER_NAME_BAD_HEAD = /^(?:了|个|说|想|问|觉|认|看|听|知|把|给|在|从|被|让|用|做|买|吃|喝|去|来|回|睡|起|开|关|打|玩|上|下|出|进|就|还|也|都|不|没|很|太|挺|真|这|那|什|怎|为|因|需|要|会|能|可|应|该)/
+
+/**
+ * 他本人在会话里定的称呼（用户 m01825 的 B 通道）。
+ * 只说明「他刚刚说了这个称呼」，要不要真的写进去由调用方判断
+ * （`turns.js` / `say.js` 只在 `model.namedByHer` 为真时落事件）。
+ *
+ * 2026-12-02 全面排查修两处：① 同一句里前一个「叫我 X」被否定挡掉时，
+ * 要接着看后一个（「以后别叫我老张，叫我阿辰」原来整句返回 null）；
+ * ② 日常句的假名字（「我叫车了」「我是说真的」）。
+ * @param {unknown} text
+ * @returns {{name: string} | null}
+ */
+/** @type {Array<[RegExp, number]>} */
+const OWNER_RENAME_CHANNELS = [[OWNER_CALL_RE, 1], [OWNER_SELF_RE, 2]]
+
+export function pickOwnerRename(text) {
+  const s = String(text ?? '')
+  for (const [re, minLen] of OWNER_RENAME_CHANNELS) {
+    re.lastIndex = 0
+    let m
+    while ((m = re.exec(s))) {
+      const name = String(m[1] ?? '')
+        .trim()
+        .replace(/^[：:]+/, '')
+        .replace(/[：:]+$/, '')
+        .replace(/^[「『【（(]+/, '')
+        .replace(/[」』】）)]+$/, '')
+        // 「叫我阿辰就行」「叫我阿辰就好了」：后半截是语气，不是名字
+        .replace(/(?:就行|就好|好了|就可以|即可)$/, '')
+        .replace(NAME_TAIL, '')
+        .trim()
+      if (name.length < minLen) continue
+      if (OWNER_NAME_BAD_HEAD.test(name)) continue
+      if (!looksLikeName(name)) continue
+      if (quotedAt(s, m.index)) continue
+      const before = s.slice(0, m.index).slice(-10)
+      if (NAME_NEG_BEFORE.test(before)) continue
+      if (NAME_RELAY_BEFORE.test(before)) continue
+      return { name }
+    }
+  }
+  return null
 }
 
 // 称呼怎么落定（issue #102 后续，2026-11-13 用户转来外部排查）。
@@ -932,6 +1198,13 @@ export function pickName(text) {
 // 高置信仍然不可被低置信推翻，所以「叫他起来」这类祈使句还是盖不掉一个好名字。
 function settleName(cur, hit) {
   if (!hit) return cur
+  // 2026-12-03（外部报告）：低置信的单字候选不落——那是「叫他用心」这类句子
+  // 截出来的残段，不是称呼。但**只挡动词**：「陈」「张」这种单字姓是真称呼，
+  // 一刀切会把它们也弄丢（下游排查时发现的过宽收紧）。高置信仍可以是单字。
+  if (!hit.confident) {
+    const s = String(hit.name ?? '')
+    if ([...s].length < 2 && NAME_VERB_CHAR.has(s)) return cur
+  }
   if (hit.confident) return { name: hit.name, confident: true }
   if (!cur.name || !cur.confident) return { name: hit.name, confident: false }
   return cur
@@ -966,9 +1239,14 @@ function visibleEvents(ordered = []) {
   const KEEP_PREFIXES = { 'outing-keep:': 'outing-reject:', 'possess-keep:': 'possess-reject:' }
   const rejectedBy = new Map(REJECT_PREFIXES.map((p) => [p, new Set()]))
   const keptBy = new Map(Object.values(KEEP_PREFIXES).map((p) => [p, new Set()]))
+  const heardRejected = new Set()
   for (const e of ordered) {
     if (e.type !== 'meta') continue
     const t = String(e.text ?? '')
+    if (t.startsWith(HEARD_REJECT_PREFIX)) {
+      for (const id of t.slice(HEARD_REJECT_PREFIX.length).split(/[\s,]+/)) if (id) heardRejected.add(id)
+      continue
+    }
     const reject = REJECT_PREFIXES.find((p) => t.startsWith(p))
     if (reject) {
       const bucket = rejectedBy.get(reject)
@@ -991,7 +1269,7 @@ function visibleEvents(ordered = []) {
   // 不算她"写过多少条"，也不进记忆体检的计数。原文留在事件流里，只在 .dev 下的
   // 「梦」卡里给人看；她自己翻 her_recall 时才看得到。
   return (rejectedIds.size ? ordered.filter((e) => !rejectedIds.has(e.id)) : ordered)
-    .filter((e) => e.type !== 'dream')
+    .filter((e) => e.type !== 'dream' && !(heardRejected.size && e.type === 'heard' && heardRejected.has(e.id)))
 }
 
 /**
@@ -1068,13 +1346,165 @@ export function lastDerived() {
 }
 
 /**
+ * 派生结果按「同一份事件 + 同一个周期 + 同一分钟」复用（2026-11-29，issue #184）。
+ *
+ * 为什么要有它：`deriveSelf` 是纯同步 CPU，两千多条事件时要 200~900ms。
+ * 设置页首屏那一屏里 `/state`、`/beliefs`、`/memory`、`/rules` 四条各自派生一遍，
+ * 拿到的是**同一份**事件流、同一个 `growthDays`，几分钟之内结果全等——
+ * 等于把同一道题算了四遍，期间事件循环被占满，页面就卡在那儿转。
+ *
+ * 为什么不超时过期：键里已经带了五分钟的时间桶。`deriveSelf` 内部用到 `now` 的地方
+ * （缺勤天数、旧判断过期、张力静默期、`growthDay`）全是**天**为单位的，
+ * 五分钟内的差别不可能改变任何一个结果。
+ *
+ * 为什么是 Map 不是单个变量：同一个进程里 `growthDays` 会以两种值被调
+ * （`config.growthDays` 与信封那条默认值），只留一份的话两种值会互相顶掉，
+ * 反而一次都命中不了。上限 8 个，正常只有 1~2 个。
+ *
+ * 命中时返回**同一个对象**。这是安全的：`deriveSelf` 自己的原地改写（belief 的
+ * `mentions` / `verified` / `conflictWith`）都发生在构造阶段，返回时已经定稿；
+ * `lib/*.js` 里没有一处会改 `model.beliefs` 这类数组（`stance.js` 改的是
+ * `buildStances()` 自己新造的对象）。所以命中不是把脏数据给别人，是免了重算。
+ *
+ * 显式传 `opts.now` 的调用方（`observe-home.js` 的 `cfgNow`）不进桶：它要的就是那一刻。
+ *
+ * @type {Map<string, import('./types.js').DerivedSelf>}
+ */
+const deriveMemo = new Map()
+const DERIVE_MEMO_MAX = 8
+// 2026-12-01：60_000 → 5 分钟。`deriveSelf` 里所有用到 `now` 的地方都是**天**为单位的
+// （缺勤天数、旧判断过期、张力静默期、`growthDay`），五分钟的偏差改不了任何一条；
+// 而设置页首屏四条路由被打散在几分钟里打开，一分钟的桶等于每次都要重算一遍。
+// 显式传 `opts.now` 的调用照样用那一刻，不受这里影响。
+const DERIVE_BUCKET_MS = 5 * 60_000
+
+/** 测试用：清掉派生记忆。 */
+export function resetDeriveCache() {
+  deriveMemo.clear()
+  consistencyMemo = { key: '', value: null }
+  noveltyMemo = { key: '', value: null }
+}
+
+/**
+ * 给一批事件算一个指纹（FNV-1a 32 位）。
+ *
+ * 为什么不直接用「条数 + 首尾 id」：事件只追加，真机上够用，但测试里到处都是
+ * 现造的、没有 id 的事件数组——两条用例的数组一样长、首尾都是空串，键就撞上了，
+ * 命中别人的结果，查起来是幽灵 bug。而且测试常常**先造数组、再补字段**
+ * （`events[1].refs = [...]`、`events[1].ts = ...`），只认 id 的话这些补丁看不见。
+ * 所以直接折整条的 JSON：成本是序列化一遍（两千多条约 2~4ms），
+ * 换掉的是 200~900ms 的重算；小数组时它更便宜。
+ *
+ * @param {Array<any>} events
+ */
+function fingerprint(events) {
+  const s = JSON.stringify(events)
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    // >>> 0 保证留在 32 位无符号
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0
+  }
+  return h.toString(36)
+}
+
+/**
+ * @param {Array<any>} events
+ * @param {number} bucket `opts.now` 有值就是它本身，没有就是当前分钟的起点
+ * @param {number} growthDays
+ * @param {string} pronoun 认称呼时哪个「她 / TA」算指主人（`ownerPronoun()` 归一过）
+ */
+function deriveKey(events, bucket, growthDays, pronoun, sharedSession = false) {
+  // 2026-11-29（合并 #185 时发现）：pronoun 现在也影响派生结果——同一个事件流，
+  // 代称从「他」改成「她」之后认出来的称呼会变。它必须进 key，否则改了配置
+  // 还会命中上一份缓存，设置存了、文档也跟着旧的那份走。
+  //
+  // 2026-12-01：只追加「记账型」meta 不再让整份缓存失效（见 KEY_NOISE_META）。
+  // 真机上 83% 的事件是 meta，其中一半以上是这类只给调度器/观测台看的记账。
+  // 但它们里的 `day` 可能抬高 `growthDay()` 的快照天数（没写 `start:` 的老账本），
+  // 所以最大 `day` 单独进 key，不能只靠剩下的事件内容。
+  const { kept, maxDay } = keyEvents(events)
+  return `${kept.length}|${maxDay}|${fingerprint(kept)}|${growthDays}|${bucket}|${pronoun}${sharedSession ? '|shared' : ''}`
+}
+
+/**
+ * 不改变派生结果、只给别的模块看的 meta 前缀。
+ *
+ * 判据是「`lib/derive.js` 里没有任何一处读它」——逐个核过：
+ * `seen:`（缺勤）、`wake:`（醒来）、`askref:`（问过）、`looked:`（看过）、
+ * `mat:`（素材）、`stage-was:`（阶段回退）、`start:`（起点，经 `startAtOf()`）
+ * 都会改变结果，**不能进这张表**。
+ *
+ * 表里这些只被调度器、观测台、`lib/use.js`、`lib/recall.js` 这类读，派生不看。
+ * 不在这张表里的 meta（包括以后新加的）照旧算「会改她」——漏判比多算一次贵得多。
+ */
+const KEY_NOISE_META = /^(?:browsed|quiet|wakefail|sched|fired|proactive-turn|drive-spend|table|watched|look|sleep|rest|think|cmatch|nudge|probe|use|testask):/
+
+/**
+ * @param {Array<any>} events
+ * @returns {{ kept: Array<any>, maxDay: number }}
+ */
+function keyEvents(events) {
+  const kept = []
+  let maxDay = 0
+  for (const e of events) {
+    const day = Number(e?.day) || 0
+    if (day > maxDay) maxDay = day
+    if (e?.type !== 'meta') {
+      kept.push(e)
+      continue
+    }
+    const text = String(e?.text ?? '').trim()
+    if (KEY_NOISE_META.test(text)) continue
+    kept.push(e)
+  }
+  return { kept, maxDay }
+}
+
+/**
  * @param {Array<any>} [events]
- * @param {{ now?: number, growthDays?: number }} [opts]
+ * @param {{ now?: number, growthDays?: number, owner?: { pronoun?: string }, sharedSession?: boolean }} [opts]
+ *   growthDays、owner.pronoun 和配置里同名（可以直接把整份配置传进来）。
+ *   owner.pronoun 只管认称呼时哪个「她 / TA」算指主人（见 nameRules()），不给就是默认的「他」。
  * @returns {import('./types.js').DerivedSelf}
  */
 export function deriveSelf(events = [], opts = {}) {
+  const explicitNow = Number(opts.now)
+  const hasNow = Number.isFinite(explicitNow)
+  const bucket = hasNow ? explicitNow : Math.floor(Date.now() / DERIVE_BUCKET_MS) * DERIVE_BUCKET_MS
+  const growthDays = clampInt(opts.growthDays ?? 30, 7, 180, 30)
+  const sharedSession = opts.sharedSession === true
+  const key = deriveKey(events, bucket, growthDays, ownerPronoun(opts.owner?.pronoun), sharedSession)
+  const hit = deriveMemo.get(key)
+  if (hit) {
+    // 挪到队尾（Map 保插入序，等于 LRU）
+    deriveMemo.delete(key)
+    deriveMemo.set(key, hit)
+    // lastDerived() 说的是「最近一次派生看到的样子」，命中也是最近一次
+    lastModel = hit
+    return hit
+  }
+  const model = deriveSelfUncached(events, opts)
+  deriveMemo.delete(key)
+  deriveMemo.set(key, model)
+  while (deriveMemo.size > DERIVE_MEMO_MAX) {
+    const oldest = deriveMemo.keys().next()
+    if (oldest.done) break
+    deriveMemo.delete(oldest.value)
+  }
+  return model
+}
+
+/**
+ * @param {Array<any>} [events]
+ * @param {{ now?: number, growthDays?: number, owner?: { pronoun?: string }, sharedSession?: boolean }} [opts]
+ * @returns {import('./types.js').DerivedSelf}
+ */
+function deriveSelfUncached(events = [], opts = {}) {
   const now = Number(opts.now ?? Date.now())
   const growthDays = clampInt(opts.growthDays ?? 30, 7, 180, 30)
+  const pronoun = ownerPronoun(opts.owner?.pronoun)
+  const sharedSession = opts.sharedSession === true
   const ordered = orderEvents(events)
   const evs = visibleEvents(ordered)
   const seedEv = evs.find((e) => e.type === 'seed' && e.source === 'import') ?? evs.find((e) => e.type === 'seed')
@@ -1098,8 +1528,21 @@ export function deriveSelf(events = [], opts = {}) {
   const reunions = []
   const corrected = []
   let name = null
+  // 她用过的旧称呼（2026-12-01）：「以后还是叫主人」「改回老张」这种回切句，
+  // 认不认由名字在不在这一列里决定（见 pickNameHit 的第三个参数）。
+  const nameHint = []
+  const noteName = (n) => {
+    const s = String(n ?? '').trim()
+    if (s && !nameHint.includes(s)) nameHint.push(s)
+  }
   // 这个名字是「高置信」认出来的，还是低置信猜的？低置信猜的名字可以被后来的低置信改掉。
   let nameConfident = false
+  // 2026-11-30（用户 m01825）：他本人在会话里定过称呼（`owner-name:`）之后，
+  // 她后来那些（包括高置信的）都不再改动它——他明确说过一次，以他为准。
+  let nameLocked = false
+  // 她有没有**正式**给他起过名（她自己高置信认出来的，不是导入带来的）。
+  // 他改口的通道要等她起过名才开；导入带来的名字不算——那不是她起的名。
+  let namedByHer = false
   // 2026-10-27（用户 m03769）：这一局是不是「接别人养的」那一局。
   // **只从事件流里认**，不看配置——配置会跟着备份/恢复一起搬回来，
   // 那样一条原生的鱼只要恢复过一次别人的档，就永久拿到了豁免。
@@ -1193,19 +1636,39 @@ export function deriveSelf(events = [], opts = {}) {
         beliefs.push({
           id: ev.id, text: ev.text, since: ev.ts,
           confidence: Number(ev.confidence ?? 0.5), status: 'active', verdict: null,
+          // 承诺档位（2026-12-05，用户 m02670 / m02712）：老事件没有 stand，
+          // 但 0.9.6 起带 anchored 的句子本来就是她指回具体事的「认下」，按 hold 读；
+          // 其余老句子按 view。`anchor` 是派生标记，不落盘。
+          stand: ['view', 'hold', 'guess'].includes(String(ev.stand ?? ''))
+            ? String(ev.stand)
+            : (flags.includes('anchored') ? 'hold' : 'view'),
+          why: String(ev.why ?? '').trim(),
           // 1.0 话题索引：她自己给的短标签（可空）。空的不参与冲突/迁移配对。
           topic: String(ev.topic ?? ''),
           // 1.0.9（S0.6）：这句判断是关于谁的。没有 who 的老事件按「不知道」算，不编。
           who: whoOfBelief(ev),
+          // 凭据（1.1.4，issue #183 评论 / 用户 m02973）：亲耳听的、听人转述的、
+          // 从书里读到的、别人写的字，可叠加。老事件没有这个字段 —— 留 undefined，
+          // 与「她明确说过不知道来源」的空数组区分开：前者标「（没说来源）」，后者不抱怨。
+          basis: Array.isArray(ev.basis) ? ev.basis.slice() : undefined,
+          // 当时看着的一张图（2026-12-03，issue #194 评估后自写）：只记形状，
+          // 图在不在由召回那一步说。老事件没有这个字段 —— 留 undefined。
+          see: ev.see && typeof ev.see === 'object' ? { ...ev.see } : undefined,
         })
         spokenSinceSeen = true
         // 2026-10-26：改成「后来的盖掉先前的」。原来只认第一次，她先说「开灯的」、
         // 后来接受他给的名字「时梦尘」，状态栏就永远停在那个被他自己否掉的旧称呼上。
         {
           // 高置信才覆盖；低置信只在还没有名字（或现名也是低置信猜的）时采用（issue #102）
-          const next = settleName({ name, confident: nameConfident }, pickNameHit(ev.text))
-          name = next.name
-          nameConfident = next.confident
+          const hit = pickNameHit(ev.text, pronoun, name ? nameHint.concat(name) : nameHint)
+          // 她**正式**给他起过名，才算「起名事件」——他改口的通道要等这一步。
+          if (hit?.confident) namedByHer = true
+          if (!nameLocked) {
+            const next = settleName({ name, confident: nameConfident }, hit)
+            name = next.name
+            nameConfident = next.confident
+          }
+          noteName(name)
         }
         if (CORRECTION_RE.test(ev.text) || CORRECTION_PHRASE_RE.test(String(ev.text ?? ''))) corrected.push(ev.id)
         // P1（2026-10-24）：自我叙述不用等 stage 4 的 remember 模板。
@@ -1273,11 +1736,45 @@ export function deriveSelf(events = [], opts = {}) {
         // 判据是「认错措辞」而不是 verdict——`refined` 只说她换了说法，不等于她承认
         // 先前那条是错的；两者都成立时才两条都记（能力门的 0.15/0.1 本来就是两档信号）。
         if (CORRECTION_PHRASE_RE.test(String(ev.text ?? ''))) corrected.push(ev.id)
+        // 凭据继承（1.1.4，用户 m02973）：改口不写 basis 就沿用旧句的来源；
+        // 写空数组是「这一条我明确不知道来源」；写了值就覆盖，不与旧句求并集
+        // （改口本来就是换了一种说法，来源未必还是那几种）。
+        // 指向多条时取**最近被检验过的**那条，不把几句的来源混成一句。
+        let basis
+        if (Array.isArray(ev.basis)) {
+          basis = ev.basis.slice()
+        } else if (olds.length) {
+          const latest = olds.slice().sort(
+            (x, y) => (verifyCount.get(String(y.id))?.lastAt ?? 0) - (verifyCount.get(String(x.id))?.lastAt ?? 0),
+          )[0]
+          basis = Array.isArray(latest?.basis) ? latest.basis.slice() : undefined
+        }
+        // 图（2026-12-03，issue #194 评估后自写）：改口自己点了新图就用自己的；
+        // 没点就沿用旧句那张——同一件事换个说法，场景通常没变。
+        const latestOld = olds.length
+          ? olds.slice().sort(
+              (x, y) => (verifyCount.get(String(y.id))?.lastAt ?? 0) - (verifyCount.get(String(x.id))?.lastAt ?? 0),
+            )[0]
+          : null
+        const see = ev.see && typeof ev.see === 'object'
+          ? { ...ev.see }
+          : latestOld?.see && typeof latestOld.see === 'object'
+            ? { ...latestOld.see }
+            : undefined
+        const stand = ['view', 'hold', 'guess'].includes(String(ev.stand ?? ''))
+          ? String(ev.stand)
+          : (latestOld?.stand ?? 'view')
+        const why = String(ev.why ?? latestOld?.why ?? '').trim()
         beliefs.push({
           id: ev.id, text: ev.text, since: ev.ts,
           confidence: Number(ev.confidence ?? 0.5), status: 'active', verdict: ev.verdict ?? null,
+          stand,
+          why,
           topic: String(ev.topic ?? ''),
           who: whoOfBelief(ev),
+          ...(basis !== undefined ? { basis } : {}),
+          // 图跟着说法走：改口没点新图就沿用旧句那张（不替她记住场景，只让两种说法同指一张图）。
+          ...(see !== undefined ? { see } : {}),
           // 2026-11-23（外部报告：revise 让立场静默消失，修 B）：改写后那句记住它接的是
           // 哪条旧话——stance.js 靠这条链把 refined 的旧句当影子成员带回来，让旧句的
           // mentions / verified / 疤继续算数。没有这条链，改一次说法就把背书全丢了。
@@ -1285,9 +1782,14 @@ export function deriveSelf(events = [], opts = {}) {
         })
         // 同 utterance：高置信盖掉先前的，低置信只补空缺（issue #102）
         {
-          const next = settleName({ name, confident: nameConfident }, pickNameHit(ev.text))
-          name = next.name
-          nameConfident = next.confident
+          const hit = pickNameHit(ev.text, pronoun, name ? nameHint.concat(name) : nameHint)
+          if (hit?.confident) namedByHer = true
+          if (!nameLocked) {
+            const next = settleName({ name, confident: nameConfident }, hit)
+            name = next.name
+            nameConfident = next.confident
+          }
+          noteName(name)
         }
         if (!narrative && ev.verdict === 'refined' && /我(一直|原来|其实)/.test(ev.text)) setNarrative({ at: ev.ts, text: ev.text })
         break
@@ -1313,10 +1815,12 @@ export function deriveSelf(events = [], opts = {}) {
         const shaped = ev.refuse && typeof ev.refuse === 'object' ? ev.refuse : parseRefusal(ev.text)
         // 是他先提的吗？只看她自己挂的 refs 里有没有指到一条 heard（他本人说的话，
         // 群里那句不算——那不是对她说的）。这里不猜：没挂就当她没记过来源。
-        const from = (Array.isArray(ev.refs) ? ev.refs : [])
-          .map((rid) => byId.get(rid))
-          .filter((h) => h && h.type === 'heard' && String(h.scene ?? 'desk') !== 'group')
-          .pop()
+        const from = sharedSession
+          ? null
+          : (Array.isArray(ev.refs) ? ev.refs : [])
+              .map((rid) => byId.get(rid))
+              .filter((h) => h && h.type === 'heard' && String(h.scene ?? 'desk') !== 'group')
+              .pop()
         refusals.push({
           id: ev.id,
           at: ev.ts,
@@ -1344,13 +1848,34 @@ export function deriveSelf(events = [], opts = {}) {
           const at = Date.parse(ev.ts) || 0
           if (at > lastWakeAt) lastWakeAt = at
           heardSinceWake = false
+        } else if (t.startsWith(NAME_SET_PREFIX)) {
+          // 他本人在会话里定过称呼（2026-11-30，用户 m01825）。这条压过导入名，
+          // 也压过她后来认出来的名字；之后她再说什么都不动它（见 nameLocked）。
+          const n = t.slice(NAME_SET_PREFIX.length).trim()
+          if (n && looksLikeName(n) && !NAME_ROLE_WORD.has(n)) {
+            name = n
+            nameConfident = true
+            nameLocked = true
+            noteName(n)
+          }
+        } else if (t.startsWith(LEGACY_NAME_SET_PREFIX)) {
+          // 2026-12-02：上一版的标记，写的时候没分清「这句是谁说的」——群里别人
+          // 自我介绍也可能中招。留着会把错的名字当成他定过的，这里明确跳过。
         } else if (t.startsWith(IMPORT_NAME_PREFIX)) {
           // 导入他人人设时带来的称呼（2026-10-27，用户 m03201「称呼带过来」）。
           // 走事件而不是配置：称呼是她认知的一部分，得跟着事件流走；
           // 放配置里的话，重置之后会剩一条谁也不记得的孤立设置。
-          // 位置在 seed 之后、她自己的 utterance 之前，所以后面她真改了口还是能盖掉。
+          //
+          // 2026-11-30（外部报告：导入的名字把她喊成自己）：**只在这局还没有称呼时采用，
+          // 而且只算低置信**。它只是一个猜——导入单子是人手填的，填错的时候（把她的名字
+          // 当成他的称呼）原来会写成高置信，此后她再怎么叫、他再怎么改都翻不回来。
+          // 低置信的规矩照旧（settleName）：她自己认出一个名字就能盖掉它。
           const n = t.slice(IMPORT_NAME_PREFIX.length).trim()
-          if (n) { name = n; nameConfident = true }
+          if (n && !name) {
+            name = n
+            nameConfident = false
+            noteName(n)
+          }
         } else if (t.startsWith(IMPORT_MARK_PREFIX)) {
           // 「这一局是接别人养的那一位」（2026-10-27，用户 m03769）。
           //
@@ -1500,7 +2025,7 @@ export function deriveSelf(events = [], opts = {}) {
   // 只认他私下说的（群里的热闹不算「他在跟我说」），只看最近 14 天。
   const CONFLICT_WINDOW_MS = 14 * DAY_MS
   const conflicts = []
-  {
+  if (!sharedSession) {
     const heard = evs.filter((e) => e.type === 'heard' && String(e.scene ?? 'desk') !== 'group')
     for (let i = heard.length - 1; i >= 0 && conflicts.length < 1; i--) {
       const h = heard[i]
@@ -1528,13 +2053,22 @@ export function deriveSelf(events = [], opts = {}) {
   // 只给 anchor.js 用：私聊时她要把话挂到具体一句上，这是最可信的一种来源。
   // 群里说的不算——那是场面话，不是「他在跟我说」。
   const recentHeard = []
-  for (let i = evs.length - 1; i >= 0 && recentHeard.length < 2; i--) {
-    const e = evs[i]
-    if (e.type !== 'heard' || String(e.scene ?? 'desk') === 'group') continue
-    const at = Date.parse(String(e.ts ?? ''))
-    const text = String(e.text ?? '').replace(/\s+/g, ' ').trim()
-    if (!Number.isFinite(at) || text.length < 4 || at > now || now - at > 7 * DAY_MS) continue
-    recentHeard.push({ at, text })
+  if (!sharedSession) {
+    for (let i = evs.length - 1; i >= 0 && recentHeard.length < 2; i--) {
+      const e = evs[i]
+      if (e.type !== 'heard' || String(e.scene ?? 'desk') === 'group') continue
+      const at = Date.parse(String(e.ts ?? ''))
+      const text = String(e.text ?? '').replace(/\s+/g, ' ').trim()
+      if (!Number.isFinite(at) || text.length < 4 || at > now || now - at > 7 * DAY_MS) continue
+      // 0.9.x 记进来的系统文本（`Browser time zone for this request…` 那类）不拿来引：
+      // 事件流删不掉，但「他说过的一句」不能是宿主的提示（2026-11-28，issue #181 后续）。
+      if (looksLikeSystemHeard(text)) continue
+      // 1.1.4（用户 m02973）：只认{T}本人说的那句。老账本没有 who 的仍按主人算
+      // （那时候只有他这一条来源），但别人说的一律不算「他最近说过」。
+      const wid = String(e?.who?.id ?? '').trim()
+      if (wid && wid !== 'owner') continue
+      recentHeard.push({ at, text })
+    }
   }
 
   // ---- 1.0 话题索引：同一个标签下的两句话（R 的 L6 地基） ----
@@ -1561,8 +2095,10 @@ export function deriveSelf(events = [], opts = {}) {
     topicPairs.sort((x, y) => (Date.parse(y.b.since) || 0) - (Date.parse(x.b.since) || 0))
   }
 
+  // 1.1.4（外部报告 B7）：群房折叠出来的「要点」也是 voice，但它不是谁的原话——
+  // 摆进「你读到过」会让她当成真有人这么说过。它只留在事件流里当凭据。
   const voices = evs
-    .filter((e) => e.type === 'voice' && String(e.text ?? '').trim())
+    .filter((e) => e.type === 'voice' && String(e.text ?? '').trim() && !isDigestEvent(e))
     .map((e) => {
       const v = {
         id: e.id,
@@ -1570,6 +2106,10 @@ export function deriveSelf(events = [], opts = {}) {
         day: Number(e.day) || 0,
         text: String(e.text),
         bvid: (e.refs ?? [])[0] ?? null,
+        // 2026-12-03（星图联调）：voice 事件从 1.1.x 起带 who（这条是听到谁说的）。
+        // 原来这里把 who 丢了，星图上「评论区里别人的话」就只能按 bvid 连到视频、
+        // 连不到人——她在谁名下读到的这句话，图上看不出来。
+        who: e.who && typeof e.who === 'object' ? { id: e.who.id, name: e.who.name } : undefined,
         heardAt: e.ts,
         echoed: false,
         echoedAt: null,
@@ -1849,8 +2389,11 @@ export function deriveSelf(events = [], opts = {}) {
     if (a && b && t.kind === 'clash') {
       // 用 Object.assign 而不是直接点赋值：这两条来自 scored 的推断类型里没有这个字段，
       // tsc 的 checkJs 会报 TS2339；运行时行为与 a.conflictWith = … 完全一样。
-      Object.assign(a, { conflictWith: String(b.id) })
-      Object.assign(b, { conflictWith: String(a.id) })
+      // 1.1.4（用户 m02973）：两侧来源不同就多一句人话，**只提示不裁决**。
+      // 「书上读来的」和「他说的」摆在一起时，她该看见的是来源不同，不是哪句错了。
+      const note = basisConflictNote(a.basis, b.basis)
+      Object.assign(a, { conflictWith: String(b.id), ...(note ? { basisNote: note } : {}) })
+      Object.assign(b, { conflictWith: String(a.id), ...(note ? { basisNote: note } : {}) })
     }
     if (t.kind === 'drift') { driftList.push(t); continue }
     const lastAt = Math.max(
@@ -1904,7 +2447,7 @@ export function deriveSelf(events = [], opts = {}) {
   const absIdx = lastAbsence ? evs.indexOf(lastAbsence) : -1
   const contactAfterAbsence =
     absIdx >= 0 &&
-    evs.some((e, i) => isContactEvent(e) && (i > absIdx || tsMs(e) > tsMs(lastAbsence)))
+    evs.some((e, i) => (!sharedSession || e.type !== 'heard') && isContactEvent(e) && (i > absIdx || tsMs(e) > tsMs(lastAbsence)))
 
   // 冷落天数有三个来源，优先用最准的：
   //   1. absence 事件自带的 days（系统侧按毫秒算出来的，最准）
@@ -1930,32 +2473,60 @@ export function deriveSelf(events = [], opts = {}) {
   // S0：第一次说话是哪天。他先开口才算——她自言自语不算「见过面」。
   // 一条 heard 都没有（她还没跟他正经说过话）时才退回「最早的一条非 meta 事件」，
   // 再没有就留 null，界面就不摆这一行（空条目不摆，用户 m00818）。
-  const firstMetAt = (() => {
+  //
+  // 2026-11-29（用户 m03875）：改名 `firstHeardAt`——它一直是「第一条他真说过的话」，
+  // 旧名 `firstMetAt` 让人误当成「认识那天」，issue #182 第三条就是这么修错对象的。
+  const firstHeardAt = (() => {
     const ok = (e) => e && e.type !== 'meta' && Date.parse(String(e.ts ?? '')) > 0
-    const heard = evs.find((e) => ok(e) && e.type === 'heard')
-    return heard?.ts ?? evs.find(ok)?.ts ?? null
+    // 2026-11-29（issue #182 后续）：只认他真说过的话。0.9.x 选句会把宿主提示写进
+    // `heard`（`Browser time zone …`、`[model changed: …]`），拿它当「第一次说话」
+    // 会给出一个比天数还离谱的日期；没有 seed 的机器上，主人那一行就是靠它兜底。
+    const said = (e) => ok(e) && !looksLikeSystemHeard(e?.text)
+    if (sharedSession) return evs.find((e) => said(e) && e.type !== 'heard')?.ts ?? null
+    const heard = evs.find((e) => said(e) && e.type === 'heard')
+    return heard?.ts ?? evs.find(said)?.ts ?? null
   })()
 
   // S3-a（1.1.0）：她认识的人。
   // 只读事件流、不写盘、不缓存——谁能算进「人」、判断怎么挂到人身上，
   // 三条判据与已知误差源都写在 `lib/people.js` 的头注释里。
   // 一个数字都不给：这里只出名字、日期、她写下的判断、别人说的原话、她拒绝过什么。
-  const peopleAll = peopleOf(evs, {
+  // 2026-12-01（用户 m01252）：名字是**会变的**——她自己改过口，或者后来又被叫回去。
+  // 只传「现在」这个名字时，改名之前用旧名字写下的判断会一夜之间全部脱挂
+  // （用户报的「星图里主人那个点一条线都没有」就是这个：topic 还写着旧称呼）。
+  // `nameHint` 记的是**真正生效过**的每个称呼（settle 之后才记），按最近在前排、
+  // 最多 8 个，够覆盖「主人 → 阿辰 → 主人」这种来回。
+  // 2026-12-03（外部报告）：交给外面的称呼要过一遍「像不像名字」。
+  // 真机上 `model.name` 曾是一个单字「用」——星图、身份文档、查人都直接印它。
+  // 判据和抽取时是同一张表，不再另写一套。
+  const nameSafe = name ? (looksLikeName(name) ? name : '') : null
+  const ownerNamesNow = []
+  for (const n of [nameSafe, ...nameHint]) {
+    const s = String(n ?? '').trim().slice(0, 40)
+    if (s && !ownerNamesNow.includes(s) && ownerNamesNow.length < 8) ownerNamesNow.push(s)
+  }
+  // 2026-12-01（用户 m01484）：记忆体检的「归属看着别扭」清单——只收集，不改挂法。
+  /** @type {Array<{id:string,text:string,person:string,other:string,why:string}>} */
+  const attributionAudit = []
+  const peopleAll = peopleOf(sharedSession ? evs.filter((e) => e.type !== 'heard') : evs, {
     // 2026-11-24（用户 m05827）：她怎么称呼{T}，是事件流自己长出来的（本函数算出的
     // `name`）——那个人不一定是「主人」，她叫他「猫」那就是「猫」。别名由这里传进去，
     // `people.js` 不写死任何一个称呼。不传的话，她写的「对某人的判断」一条都挂不到
     // 主人头上（书房补写的 `who` 里 name 恒为空串）。
-    ownerNames: name ? [name] : [],
+    ownerNames: ownerNamesNow,
     // 判「这句是不是关于某个人」要用全量人名：身份段只摆 24 个人，但第 25 个人
     // 写的判断不该因此被当成「关于世界」，再印进「你自己说过的话」。
     max: Number.MAX_SAFE_INTEGER,
+    audit: attributionAudit,
   })
   const people = peopleAll.slice(0, PEOPLE_MAX)
 
+  /** @type {any} */
   const model = {
     seed,
     day,
     growthDays,
+    ...(sharedSession ? { sharedSession: true } : {}),
     /**
      * 这一局的人设从哪来（2026-10-27，用户 m03769）。
      *
@@ -1968,18 +2539,31 @@ export function deriveSelf(events = [], opts = {}) {
     elapsedStage,
     stageName: STAGE_NAMES[elapsedStage - 1],
     // S0：第一次说话的时间（`## 你认识的{T}` 开头那行用它算「到今天第几天」）。
-    firstMetAt,
+    // ⚠ 它是**第一条 heard**，不是 seed（issue #182 第三条实测就是这个歧义）。
+    firstHeardAt,
+    // 这一局的起点（`meta start:` 优先，否则 seed 的毫秒数）：日期与「到今天第 N 天」
+    // 都从这里算，两处同一个来源。0 表示两头都没有，调用方退回 `firstHeardAt` / `firstAt`。
+    startAt: startAtOf(evs),
     // S3-a：她认识的人（主人永远第一行）。身份段、人物文档、her_people 三处共用这一份。
     people,
+    // 2026-12-01（用户 m01484）：归属看着别扭的条（只读）。记忆体检页只摆前 10 条；
+    // 它不是判断，也不进她的上下文。
+    attribution: attributionAudit.slice(0, 10),
     // 全量人名（不受 24 人展示上限截断）：`persona.js` 的 `worldBeliefsOf()` 用它判
     // 「这条判断是不是关于某个人的」。用 `people` 判的话，第 25 个人写的判断会被当成
     // 「关于世界」，再印进「你自己说过的话」——同一句话换个地方说一遍（2026-11-24 审计）。
     // 她称呼{T}的那个词也算进去：她写「猫这人嘴硬」时，那是对人的判断，不是世界。
-    peopleNames: [...new Set([...(name ? [name] : []), ...peopleAll.map((p) => p.name)])].filter(Boolean),
+    peopleNames: [...new Set([...ownerNamesNow, ...peopleAll.map((p) => p.name)])].filter(Boolean),
     // 已经挂到某个人身上的判断 id（全量，不受每人 3 条的展示上限截断）。
     // 「你自己说过的话」要照它剔一遍：改口句（revise）本身不带 topic，光看 topic 剔不掉。
     personBeliefIds: [...new Set(peopleAll.flatMap((p) => (Array.isArray(p.judgmentIds) ? p.judgmentIds : [])))],
-    name,
+    name: nameSafe,
+    // 她先后叫过{T}的每个称呼（最近在前，最多 8 个）：改名之后，旧名字下写下的判断
+    // 仍然挂得到他身上（2026-12-01，用户 m01252）。只在派生里用，不进任何文案。
+    ownerNames: ownerNamesNow,
+    // 她有没有正式给他起过名（她自己认出来的名字，不是导入带来的）。
+    // `turns.js` 用它决定「他本人在会话里定的称呼」这条路开不开（用户 m01825）。
+    namedByHer,
     // 2026-10-24 起 beliefs 按**显著性**排（不是时间）。固化/常被提起的在前，
     // 靠后的才是"更早以前"——遗忘不再是无差别的时间截断。
     beliefs: ranked,
@@ -2212,31 +2796,65 @@ function triedAdd(set, v) {
  * 三项恒为 0，抽掉谁都是 0 —— 这个数就永远显示 0.00，一把永远为 0 的尺子等于没有尺子。
  */
 
-/** 跨情境一致：同一信念在不同阶段下的表述相似度均值（0–1，越高越稳） */
+/**
+ * 跨情境一致：同一信念在不同阶段下的表述相似度均值（0–1，越高越稳）
+ *
+ * 2026-12-02（issue #184 第四条，用户 m04963「别只盯着用户提的那个问题」）：
+ * 这里是两两比，句数翻倍、开销四倍——400 句要 400ms，2000 句要十几秒。
+ * `/state` 每开一次设置页就调一次，而这些句子一天才多几句，所以按
+ * 「句数 + 末句 id」记住上一次的答案；她再说一句，键变了自然重算。
+ */
+let consistencyMemo = { key: '', value: /** @type {any} */ (null) }
+
 export function consistency(events = []) {
   const evs = orderEvents(events).filter((e) => e.type === 'utterance' && !isProofOnly(e))
-  if (evs.length < 2) return { score: 1, pairs: 0 }
-  let sum = 0, pairs = 0
-  for (let i = 0; i < evs.length; i++) {
-    for (let j = i + 1; j < evs.length; j++) {
-      if (evs[i].stage === evs[j].stage) continue
-      sum += similarity(evs[i].text, evs[j].text)
-      pairs++
+  const key = `${evs.length}|${fingerprint(evs)}`
+  if (consistencyMemo.value && consistencyMemo.key === key) return consistencyMemo.value
+  /** @type {{ score: number, pairs: number }} */
+  let out
+  if (evs.length < 2) {
+    out = { score: 1, pairs: 0 }
+  } else {
+    let sum = 0, pairs = 0
+    for (let i = 0; i < evs.length; i++) {
+      for (let j = i + 1; j < evs.length; j++) {
+        if (evs[i].stage === evs[j].stage) continue
+        sum += similarity(evs[i].text, evs[j].text)
+        pairs++
+      }
     }
+    out = { score: pairs ? sum / pairs : 1, pairs }
   }
-  return { score: pairs ? sum / pairs : 1, pairs }
+  consistencyMemo = { key, value: out }
+  return out
 }
 
-/** 可预测性下降：最近一周"新话"占比（与历史最大相似度 < 0.6 算新），应随成长上升 */
+/**
+ * 可预测性下降：最近一周"新话"占比（与历史最大相似度 < 0.6 算新），应随成长上升
+ *
+ * 2026-12-02（同 consistency）：这一条也是「新句 × 旧句」两两比，越养越慢。
+ * 窗口是按天切的，所以键里带当天（`Math.floor(now / 一天)`）——跨天自然重算。
+ */
+let noveltyMemo = { key: '', value: /** @type {any} */ (null) }
+
 export function novelty(events = [], now = Date.now(), windowDays = 7) {
   const evs = orderEvents(events).filter((e) => e.type === 'utterance' && !isProofOnly(e))
+  const key = `${evs.length}|${fingerprint(evs)}|${Math.floor(now / DAY_MS)}|${windowDays}`
+  if (noveltyMemo.value && noveltyMemo.key === key) return noveltyMemo.value
   const cut = now - windowDays * DAY_MS
   const recent = evs.filter((e) => Date.parse(e.ts) >= cut)
   const older = evs.filter((e) => Date.parse(e.ts) < cut)
-  if (!recent.length || !older.length) return { score: 0, recent: recent.length, older: older.length }
-  const fresh = recent.filter((e) => {
-    const best = older.reduce((mx, o) => Math.max(mx, similarity(e.text, o.text)), 0)
-    return best < 0.6
-  })
-  return { score: fresh.length / recent.length, recent: recent.length, older: older.length }
+  /** @type {{ score: number, recent: number, older: number }} */
+  let out
+  if (!recent.length || !older.length) {
+    out = { score: 0, recent: recent.length, older: older.length }
+  } else {
+    const fresh = recent.filter((e) => {
+      const best = older.reduce((mx, o) => Math.max(mx, similarity(e.text, o.text)), 0)
+      return best < 0.6
+    })
+    out = { score: fresh.length / recent.length, recent: recent.length, older: older.length }
+  }
+  noveltyMemo = { key, value: out }
+  return out
 }

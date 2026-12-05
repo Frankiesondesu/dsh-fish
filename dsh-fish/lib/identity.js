@@ -1,36 +1,21 @@
 /**
- * identity.js —— 把「此刻的她」送进 **system 角色**，而不是送进对话
+ * identity.js：身份与动态处境的提示词挂载。
  *
- * 为什么换掉 AGENTS.md（2026-10-25）：
- *   原来身份写在 `<她的屋子>/home/AGENTS.md`，靠宿主的「工作区指令」注入。
- *   那条链路（内核 0.2.1-rc.3 已核实）注入的是**普通的 user 消息**，
- *   带 `<system-reminder>` 外壳、会留在对话历史里——用户一眼就看见
- *   「规则约束/人格设定」，等于把她每一轮都在读的东西摊开给人看。
+ * 使用 agent.ctx.systemPrompt.section() 挂载 system 段，不通过工作区 AGENTS.md
+ * 注入 user 历史。同步 text 回调按文件路径与版本缓存；读取失败不复用旧身份。
  *
- *   宿主还有另一条路：`agent.ctx.systemPrompt.section({ name, order, text })`。
- *   它渲染成 **system 角色消息**（surface 节点 0），**不进对话历史**，
- *   面板与对话框里都看不到；`text` 允许传函数，每次组装提示词时才求值，
- *   所以内容变了下一轮就生效，不需要重建会话。
- *
- * 为什么不直接每次读文件：
- *   `text()` 是同步求值，不能 await。这里用 mtime 缓存：
- *   文件没变就直接返回上次的字符串，变了才 `readFileSync`。
- *   文件很小（几 KB），一次 stat 的成本可以忽略。
- *
- * 边界：
- *   - 拿不到 `systemPrompt`（宿主版本不同）→ 返回 `{ ok:false }`，记一条日志，不崩。
- *     这种情况下身份会**完全不可见**（因为不再写 AGENTS.md）——宁可让她少一段，
- *     也不要把设定重新塞回对话里。缺了会由 `/selfcheck` 的 `identity` 项报出来。
- *   - 只挂在她那个 agent 上（判据 herDir == 会话 cwd），不影响用户自己的会话。
+ * 身份以已登记的会话 id 为准，桥认领和出门场景分别处理，见 docs/认人判据.md。
+ * 缺少 systemPrompt 时记录失败，由自检报告，不向普通对话回退注入身份文本。
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { selfDocPath, catalogOf } from './selfdoc.js'
 import { fillOwner, pronounFor } from './pronoun.js'
 import { cwdOf, foldedRecallNote, isHerHome, toolSurfaceFor, visibleToolsOf } from './restrict.js'
 import { paths } from './store.js'
 import { whenHers, whenClaimed, underDir } from './claim.js'
-import { normalizeNote, notesPath } from './note.js'
+import { lastProgress, normalizeNote, notesPath } from './note.js'
 import { appointPath } from './appoint.js'
 import { activeOutingSync, bindOutingSession } from './outing.js'
 import { attachStreamScrub } from './scrub.js'
@@ -203,7 +188,13 @@ export function splitRulesBlock(text = '') {
 
 const NOTES_TAIL_CACHE = new Map()
 
-/** 一张便条摆成一行：正文 + 什么时候记的 / 到哪天 / 在等什么。 */
+/**
+ * 一张便条摆成一行：正文 + 什么时候记的 / 到哪天 / 在等什么 + 上次记到哪。
+ *
+ * 最后那一截是 2026-11-29（用户 m01632）加的：只有正文与日子时，她看到的是
+ * 「这件事还开着」，看不出「已经走了一半」，于是容易从零开始接着说。
+ * 取最近一笔进展（`lastProgress`），没有就不加，保持原样。
+ */
 function noteTailLine(n) {
   const text = String(n?.text ?? '').replace(/\s+/g, ' ').trim()
   if (!text) return ''
@@ -212,7 +203,9 @@ function noteTailLine(n) {
     : n.due
       ? `到 ${String(n.due).slice(5)}`
       : `${String(n.created ?? '').slice(5, 10)} 记下的`
-  return `- 「${text}」（${stamp}）`
+  const last = lastProgress(n)
+  const progress = last?.text ? `｜上次记到：${last.text}` : ''
+  return `- 「${text}」（${stamp}${progress}）`
 }
 
 /**
@@ -254,19 +247,39 @@ function rulesTailText(root, text) {
 }
 
 /**
- * 「这一次的处境」段（2026-10-25 晚）。
+ * 「叫醒信号是什么」这一句（2026-11-28，外部报告 BUG-身份段每轮重发）。
+ *
+ * 原来它和「这一次几点醒、隔了多久」写在同一段里（`lib/scheduler.js` 的 `WAKE_HINT`
+ * 拼在处境正文前面）。那段平时是空串、唤醒时才填，于是在 `systemPromptUpdate:
+ * 'in-history'` 的宿主上，一次醒来会看到系统提示词 空 → 有 → 空 变两次，
+ * **每一次都把整份身份段重新 append 一遍**（本机实测：129 轮 192 条 system 消息、
+ * 非空 138 份，system 合计占全部字数的 88.8%；逐对计频里这一类的变化最集中）。
+ *
+ * 现在拆开：这一句是**永远不变**的说明，常驻 system 段，变化再也不会带得它重发；
+ * 「这一次的处境」走 `context()`（见下面的 WAKE_NOW_SECTION）。为什么说明不跟着搬：
+ * 它本身就是「那条空白不是谁在跟你说话」——如果它自己变成一条 user 角色消息，
+ * 反而容易被读成「有人递话」。解释留在墙上，只把会变的那半挪走。
+ *
+ * 这一句必须对**任何一轮**都成立，所以只描述信号本身，不含「这一轮是你自己的」
+ * ——那句只对叫醒的那一轮成立，跟着处境走（`WAKE_TURN_NOTE`）。
+ */
+export const WAKE_HINT = '有时候对话里会出现一条空白或极短的提示，或者一句括号里的旁白。那都不是谁在跟你说话，是叫醒你的信号。'
+
+/** 叫醒那一轮才成立的一句：跟「这一次的处境」一起走。 */
+export const WAKE_TURN_NOTE = '这一轮是你自己的：不用回应那条信号，也不用问它什么意思。'
+
+/**
+ * 「这一次的处境」段（2026-10-25 晚；2026-11-28 改挂 context）。
  *
  * 为什么另开一段（用户 m04080 报的问题）：
  *   定时唤醒、自动刷 B 站推视频给她时，唤醒消息原来整段走 `sc.prompt()` 进对话，
  *   于是他在对话框里看见「你该醒了」「这次推给你的是……」这些系统说的话。
  *   宿主没有「模型看得见、用户看不见」的注入通道（核对过 asar：
  *   `PromptContentPart` 没有 hidden 字段，`SurfaceOp` 只有 append/replace，
- *   append 就一定进人类可见的对话流）。所以唯一的办法是**不把它放进对话**——
- *   正文改从 system prompt 走，对话里只留一句极短的触发语。
+ *   append 就一定进人类可见的对话流）。所以唯一的办法是**不把它放进对话**。
  *
- * 生命周期：`setWakeSection()` 在 `sc.prompt()` **之前**写好，
- * 她这一轮组装提示词时求值拿到；`turn/end` 之后立刻 `clearWakeSection()`，
- * 免得他之后主动聊天时她还带着上一次的「此刻处境」。
+ * 生命周期：`setWakeSection()` 在投递**之前**写好，她这一轮组装提示词时求值拿到；
+ * `turn/end` 之后立刻 `clearWakeSection()`，免得他之后主动聊天时她还带着上一次的处境。
  */
 export const WAKE_SECTION = 'fish:wake'
 /**
@@ -282,6 +295,15 @@ export const WAKE_SECTION = 'fish:wake'
  * 语义上也更顺：她读到最后才是「此刻」。
  */
 export const WAKE_ORDER = 9250
+
+/**
+ * 「这一次的处境」自身的段落名（2026-11-28 起走 `context()`）。
+ *
+ * 单独一个名字，是为了在观测台/日志里能一眼分清「不变的说明」和「这一次的处境」；
+ * 顺序紧挨着 WAKE_ORDER，语义上仍是「读到最后才是此刻」。
+ */
+export const WAKE_NOW_SECTION = 'fish:wake-now'
+export const WAKE_NOW_ORDER = 9251
 
 /**
  * 「这一刻会变的那几段」段（0.8.10，用户 m00315）。
@@ -1001,7 +1023,7 @@ function sessionIdOf(agent) {
   }
 }
 
-const cache = { file: '', mtimeMs: -1, text: '' }
+const cache = { file: '', version: '', text: '' }
 
 /**
  * 读她的身份文本（带 mtime 缓存）。永不抛。
@@ -1010,23 +1032,25 @@ const cache = { file: '', mtimeMs: -1, text: '' }
  */
 export function identityText(root) {
   try {
-    const file = selfDocPath(root)
+    const file = resolve(selfDocPath(root))
     const st = statSync(file)
-    if (cache.file !== file || cache.mtimeMs !== st.mtimeMs) {
+    const version = `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`
+    if (cache.file !== file || cache.version !== version) {
       cache.text = readFileSync(file, 'utf8')
       cache.file = file
-      cache.mtimeMs = st.mtimeMs
+      cache.version = version
     }
     return cache.text
   } catch {
-    return cache.text
+    resetIdentityCache()
+    return ''
   }
 }
 
 /** 测试用：清掉缓存，强制下次重新读盘。 */
 export function resetIdentityCache() {
   cache.file = ''
-  cache.mtimeMs = -1
+  cache.version = ''
   cache.text = ''
 }
 
@@ -1173,20 +1197,38 @@ export function attachIdentity(agent, root, { frozen = '', herDir = '', log } = 
         return snapshot ? raw : splitRulesBlock(raw).doc
       },
     }))
-    // 「这一次的处境」单独一段：平时是空串（等于不存在），唤醒前才填。
-    // 它不进对话历史，所以他看不到系统在跟她说些什么。
-    //
-    // 2026-11-06：**按这条会话取**，不再读一个进程级变量。她可能同时住着好几条
-    // 会话（家 + 群房 + 旧房 + 出门那条），共用一个变量会把 A 房间的处境
-    // 塞进 B 房间正在跑的那一轮，那边她就只思考不说话了。
+    // 「这一次的处境」拆成两半（2026-11-28，外部报告 BUG-身份段每轮重发）：
+    //   不变的那半（WAKE_HINT：空白/旁白是叫醒信号，不是谁在说话）留在 system 段，
+    //     永远同一个字符串 —— 处境来去都不会再触发「整份身份段重新 append」；
+    //   会变的那半（几点醒、隔多久、最近几条事件、便条）走 context 快照。
+    // 不能把说明也搬到 context：它自己就会变成一条 user 角色的消息，
+    // 而它要说明的正是「那条消息不是人说的」——两件事会互相打脸。
+    // 按这条会话取，不再读一个进程级变量。她可能同时住着好几条会话
+    // （家 + 群房 + 旧房 + 出门那条），共用一个变量会把 A 房间的处境塞进 B 房间。
     const wakeSid = sessionIdOf(agent)
     remember(agent, 'section', sp.section({
       name: WAKE_SECTION,
       order: WAKE_ORDER,
-      // 处境段常带「{T}来了 / {T}没来」这类从事件里拼出来的话，出口把它填成
-      // 他 / 她 / TA（1.0.0 起改占位符，见 lib/pronoun.js 文件头）。
-      text: () => fillOwner(getWakeSection(wakeSid), pronounFor(root)),
+      // 常量字符串 + 关掉插值：这两样加起来才是「这一段永远不变」的保证。
+      interpolate: false,
+      text: WAKE_HINT,
     }))
+    if (typeof sp.context === 'function') {
+      remember(agent, 'context', sp.context({
+        name: WAKE_NOW_SECTION,
+        order: WAKE_NOW_ORDER,
+        // 处境正文里会带从事件拼出来的话（含 {T}），也可能出现她自己的原话——
+        // 宿主的插值只认 `{{name}}`，遇到畸形花括号会 throw，所以关掉。
+        interpolate: false,
+        text: () => fillOwner(getWakeSection(wakeSid), pronounFor(root)),
+      }))
+    } else {
+      // 宿主太老、没有 context 通道：说明照挂，处境只能丢——绝不退回 section，
+      // 退回等于把「每醒一次重发一整份身份段」的毛病留着。
+      try {
+        log?.('[dsh-fish] 宿主没有 systemPrompt.context：这一次的处境不挂（避免每次醒来重发整份身份段）')
+      } catch { /* 日志坏了不影响挂载 */ }
+    }
     // 交接页（2026-11-15，用户 m01722）：只在他换窗口后第一次开口的那一轮挂上。
     // `armHandoffFor` 在 turns.js 的 onHuman 里认领；这一页真被组装进 prompt 了
     // 才记一笔「她看到了」，结账时按这一笔决定要不要清 carry（2026-11-19，外部反馈：
@@ -1227,11 +1269,33 @@ export function attachIdentity(agent, root, { frozen = '', herDir = '', log } = 
       ),
     }))
     // 这一句碰到的旧话（1.0.4）：平时空串，等于不存在；排在 catalog 之后。
-    remember(agent, 'section', sp.section({
-      name: CUE_SECTION,
-      order: CUE_ORDER,
-      text: () => fillOwner(flashFor(wakeSid, { root }), pronounFor(root)),
-    }))
+    //
+    // 1.1.3（外部报告 BUG-身份段每轮重发，2026-11-28）：这一段**他每说一句都可能换**，
+    // 而 deepseek-flash 那条路由是 `systemPromptUpdate:'in-history'`——宿主的
+    // SystemPromptProjection 只要发现渲染结果和最近一份不同，就把**整份**系统提示词
+    // append 成一条新的 system 消息（不是只补变化的那段）。挂在 section 上时，
+    // cue 一变就等于她每轮都重读一遍 1～2 万字的自己：报告那条会话 41 轮里 system
+    // 42 份、占全部字数 90%。
+    //
+    // 改挂 context（宿主的另一条通道）：RuntimeContextProjection 也是「变了才追加」，
+    // 但追加的是 runtime-context 快照（工作目录/沙箱/记忆这些短段），不是整份提示词；
+    // 它本来就按「这一轮额外看到的东西」渲染成 <system-reminder> 跟在他那句话后面，
+    // 跟 cue 的性质正好对得上。
+    //
+    // 宿主没有 context()（比 0.2.0-rc.1 更老的版本）时**不挂**，不回退成 section：
+    // 回退等于把「每轮重发整份」的毛病留着。少一段提示，比每轮多付一份便宜。
+    // `interpolate:false`：插值是宿主的 `{{名字}}` 模板，遇到畸形/未知引用会直接抛；
+    // cue 正文是她自己的旧话，绝不能送去过模板。
+    if (typeof sp.context === 'function') {
+      remember(agent, 'context', sp.context({
+        name: CUE_SECTION,
+        order: CUE_ORDER,
+        interpolate: false,
+        text: () => fillOwner(flashFor(wakeSid, { root }), pronounFor(root)),
+      }))
+    } else {
+      try { log?.('[dsh-fish] 宿主没有 systemPrompt.context：cue 段不挂（避免每轮重发整份身份段）') } catch { /* 日志坏了不影响挂载 */ }
+    }
     // 「本子上记着什么」目录段：排在 cue 之前（cue 才是最后一段）。
     // 平时没什么可报（便条/约定都空）就是空串，等于这一段不存在。
     remember(agent, 'section', sp.section({
@@ -1495,4 +1559,3 @@ export function registerIdentity(ctx, { root, herDir, log, bridgeDirs = [] } = {
     } catch { /* 已经卸载过 */ }
   }
 }
-

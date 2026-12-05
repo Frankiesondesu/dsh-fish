@@ -39,7 +39,7 @@
 - 🌊 **[Paired Single-Session Companion Architecture: `mochi-fish/fish-sessionless`](https://github.com/mochi-fish/fish-sessionless)**
 
 > [!NOTE]
-> **Current Version: `1.1.2`**. This release adds a **memory star map**: the old "check-up" button becomes a full page with a browsable map, search, playback, the check-up numbers, and PNG export. It also settles the ledgers of anyone who speaks through a bridge: after a room rotation, `/say` now shows the handoff page; group members' lines no longer count as "{T} said it"; and "she tried to send but it did not go out" is recorded separately from "she chose not to speak". Canonical documentation is maintained in [Simplified Chinese (`README.md`)](./README.md), with per-version release notes in `RELEASE-NOTES-*.md` and [CHANGELOG.md](./CHANGELOG.md).
+> **Current Version: `1.1.8`**. This release is about four places where two different things were being treated as one: tool remnants no longer show up as her own words; someone else's words no longer become her judgments; a judgment now records where it was heard; and a person's name is no longer a universal filter when searching memory. The release notes and docs were also reorganised, and a few small long-standing annoyances were fixed. Full notes: [1.1.8 release notes](https://github.com/mochi-fish/dsh-fish/blob/main/docs/releases/RELEASE-NOTES-1.1.8.md) (Chinese); every version, plus the index and recent summaries, is in [docs/releases](https://github.com/mochi-fish/dsh-fish/tree/main/docs/releases). Sealed docs remain in [Simplified Chinese (`README.md`)](./README.md).
 
 ---
 

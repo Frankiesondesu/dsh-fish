@@ -25,10 +25,12 @@
  */
 
 import { join } from 'node:path'
-import { rootDir, paths, readJson, writeAtomic, mutateJson } from './store.js'
-import { dateKey, CARRY_MAX } from './settings.js'
+import { appendEvent, rootDir, paths, readJson, writeAtomic, mutateJson } from './store.js'
+import { dateKey, CARRY_MAX, loadConfig } from './settings.js'
+import { channelKey } from './channels.js'
+import { envelopeOf } from './derive.js'
 import { fillOwner } from './pronoun.js'
-import { normalizeScene } from './schema.js'
+import { DIGEST_FLAG, normalizeScene } from './schema.js'
 
 /** 默认带几轮：老版本写死的 4，现在只是「没设过时的默认值」。 */
 export const TALK_KEEP = 4
@@ -40,6 +42,24 @@ export const TALK_SNIPPET = 160
 export const BUCKET_HOME = 'home'
 export const BUCKET_GROUP = 'group'
 
+/**
+ * 群房分桶的前缀（1.1.4，外部报告 B7）。
+ *
+ * 以前所有群房共用一个 `group` 桶：三个群同时说话时，一个群的闲话会把另一个群的
+ * 近况挤掉，想看「上周谁在哪个群说过什么正经事」根本分不开。
+ * 现在每间群房一个桶 `group:<channelKey>`；认不出 channel 的仍落回 `group`。
+ */
+export const GROUP_PREFIX = 'group:'
+
+/** 一间房最多留几桶——群特别多时只在盘上留最近说话的这些。 */
+const BUCKETS_MAX = 40
+
+/** 同一天同一间房最多折一次。 */
+const DAY_MS = 86_400_000
+
+/** 折叠出来的那一句最多多长（比一条原话长，但仍然是一屏能读完的） */
+export const DIGEST_MAX = 600
+
 function file(root) {
   return join(paths(root).root, 'talk-recent.json')
 }
@@ -49,21 +69,28 @@ function cut(s) {
   return t.length > TALK_SNIPPET ? t.slice(0, TALK_SNIPPET - 1) + '…' : t
 }
 
-/** 场次 → 桶。desk/private 都算书房：私聊是"直接接进来"，本来就该在带里。 */
-export function bucketOf(scene) {
-  return normalizeScene(scene) === 'group' ? BUCKET_GROUP : BUCKET_HOME
+/**
+ * 场次 → 桶。desk/private 都算书房：私聊是"直接接进来"，本来就该在带里。
+ * 群聊按渠道分桶（1.1.4）；不给 channel 就还是那个共用桶。
+ */
+export function bucketOf(scene, channel = '') {
+  if (normalizeScene(scene) !== 'group') return BUCKET_HOME
+  const key = channelKey(channel)
+  return key ? `${GROUP_PREFIX}${key}` : BUCKET_GROUP
 }
 
 /**
- * 把盘上的旧格式读成两桶。
+ * 把盘上的旧格式读成桶表。
  * 老档只有 `{list:[...]}`：那时没有群聊，全部并进书房，一句不丢。
+ * 认不出的桶名（清理过、或手改坏了）原样保留但不参与搬运。
  */
 function readBuckets(saved) {
+  /** @type {Record<string, any[]>} */
   const out = { [BUCKET_HOME]: [], [BUCKET_GROUP]: [] }
   const b = saved?.buckets
   if (b && typeof b === 'object') {
-    for (const k of [BUCKET_HOME, BUCKET_GROUP]) {
-      if (Array.isArray(b[k])) out[k] = b[k].filter((r) => r && typeof r === 'object')
+    for (const [k, v] of Object.entries(b)) {
+      if (Array.isArray(v)) out[k] = v.filter((r) => r && typeof r === 'object')
     }
     return out
   }
@@ -71,25 +98,114 @@ function readBuckets(saved) {
   return out
 }
 
+/** 桶太多时先丢最久没说话的那几个（书房与共用群桶永不丢）。 */
+function trimBuckets(buckets) {
+  const names = Object.keys(buckets).filter((k) => k !== BUCKET_HOME && k !== BUCKET_GROUP)
+  if (names.length <= BUCKETS_MAX) return buckets
+  const lastAt = (k) => {
+    const list = buckets[k] ?? []
+    const last = list[list.length - 1]
+    const t = Date.parse(String(last?.at ?? ''))
+    return Number.isFinite(t) ? t : 0
+  }
+  names.sort((a, b) => lastAt(a) - lastAt(b))
+  for (const k of names.slice(0, names.length - BUCKETS_MAX)) delete buckets[k]
+  return buckets
+}
+
+/**
+ * 把一间群房最旧的一半折成一条「要点」（1.1.4，外部报告 B7）。
+ *
+ * 三条边界（用户 m01799 定的）：
+ *   1. 落 `voice` + `flags:['digest']`——凭据，永不进判断，也永不进 beliefs/stance；
+ *   2. 开头就写明「不是谁的原话」，她翻到时第一眼看到这句；
+ *   3. 原话不删：这只动「最近聊过什么」这一层，事件流一条不动。
+ *
+ * 只折「谁都不认识」的闲话没有意义，也不该越过产品边界——所以两颗开关都开着才折：
+ * `people.others.enabled`（她的话落不落盘）与 `rememberOthers`（别人的话落不落盘）。
+ */
+async function foldRoom(root, bucket, list, now) {
+  if (!bucket.startsWith(GROUP_PREFIX) || list.length < 2) return { folded: 0 }
+  let config = null
+  try {
+    ;({ config } = await loadConfig(root))
+  } catch {
+    return { folded: 0 }
+  }
+  const gate = config?.people?.others ?? {}
+  if (gate.enabled !== true || gate.rememberOthers !== true) return { folded: 0 }
+  const room = bucket.slice(GROUP_PREFIX.length)
+  const { events } = await readEventsForFold(root)
+  // 一天一间房只折一次：不然热闹的群每说一句就多一条账。
+  const recent = events.filter(
+    (ev) =>
+      ev?.type === 'voice' &&
+      Array.isArray(ev?.flags) &&
+      ev.flags.includes(DIGEST_FLAG) &&
+      Number(Date.parse(String(ev?.ts ?? ''))) > now - DAY_MS,
+  )
+  if (recent.some((ev) => String(ev.text ?? '').includes(`（${room} `))) return { folded: 0 }
+
+  const take = list.slice(0, Math.max(1, Math.floor(list.length / 2)))
+  const lines = take
+    .map((r) => {
+      const me = String(r.me ?? '').trim()
+      return me ? `有人说过「${me}」` : ''
+    })
+    .filter(Boolean)
+  if (!lines.length) return { folded: 0 }
+  let text = `（${room} 这几天的要点，不是谁的原话，是我自己拢的）${lines.join('；')}`
+  if (text.length > DIGEST_MAX) text = text.slice(0, DIGEST_MAX - 1) + '…'
+  const stamp = envelopeOf(events, { growthDays: config?.growthDays, now })
+  try {
+    // ts 跟着这一轮的时间走，不用墙上时钟：补灌历史（addExchange 带 now）时，
+    // 24 小时的门要按那条时间轴算，否则同一批补进来的账会以为「已经隔了一天」。
+    await appendEvent({ type: 'voice', text, scene: 'group', flags: [DIGEST_FLAG] }, { ...stamp, source: 'system', now }, root)
+  } catch {
+    return { folded: 0 }
+  }
+  return { folded: take.length }
+}
+
+/** 折叠要读事件流；读不到就当没有（宁可不折，不留半条账）。 */
+async function readEventsForFold(root) {
+  try {
+    const { readEvents } = await import('./store.js')
+    return await readEvents(root)
+  } catch {
+    return { events: [] }
+  }
+}
+
 /**
  * 记一轮。her 为空也记（"他没说话"本身也是那天的样子），但只留 he 那句。
  * scene 不给就按书房算——老调用点（观测台）一字不变。
+ * channel 给了就按渠道分桶（1.1.4，B7）；不给仍落共用群桶。
  */
-export async function addExchange(root = rootDir(), { me, her, scene = 'desk' } = {}) {
+export async function addExchange(root = rootDir(), { me, her, scene = 'desk', channel = '', now = Date.now() } = {}) {
   const a = cut(me)
   if (!a) return { ok: false, kept: 0 }
-  const bucket = bucketOf(scene)
+  const bucket = bucketOf(scene, channel)
   try {
+    let fold = { folded: 0 }
     // 排队：两条会话同时结账时，以前后写的那一轮把先写的那一轮盖掉。
-    return await mutateJson(file(root), async () => {
+    const out = await mutateJson(file(root), async () => {
       const saved = await readJson(file(root), null)
       const buckets = readBuckets(saved)
-      const list = buckets[bucket]
-      list.push({ at: new Date().toISOString(), me: a, her: cut(her), ...(bucket === BUCKET_HOME ? {} : { scene: 'group' }) })
-      buckets[bucket] = list.slice(-TALK_MAX)
-      await writeAtomic(file(root), JSON.stringify({ version: 2, buckets }, null, 2))
+      const list = buckets[bucket] ?? []
+      list.push({ at: new Date(now).toISOString(), me: a, her: cut(her), ...(bucket === BUCKET_HOME ? {} : { scene: 'group' }) })
+      // 满了才折：把最旧的那一半折成一条要点，剩下的继续留在盘上。
+      if (list.length > TALK_MAX) {
+        fold = await foldRoom(root, bucket, list, now)
+        buckets[bucket] = list.slice(fold.folded > 0 ? fold.folded : list.length - TALK_MAX)
+      } else {
+        buckets[bucket] = list
+      }
+      trimBuckets(buckets)
+      await writeAtomic(file(root), JSON.stringify({ version: 3, buckets }, null, 2))
       return { ok: true, kept: buckets[bucket].length, bucket }
     })
+    return { ...out, folded: fold.folded }
   } catch {
     return { ok: false, kept: 0 }
   }
@@ -119,7 +235,7 @@ export async function amendLastExchange(root = rootDir(), { me, her } = {}) {
       const last = list[list.length - 1]
       if (!last || last.me !== a) return { ok: false }
       last.her = cut([last.her, more].filter(Boolean).join(' '))
-      await writeAtomic(file(root), JSON.stringify({ version: 2, buckets }, null, 2))
+      await writeAtomic(file(root), JSON.stringify({ version: 3, buckets }, null, 2))
       return { ok: true }
     })
   } catch {
@@ -129,19 +245,33 @@ export async function amendLastExchange(root = rootDir(), { me, her } = {}) {
 
 /**
  * 读最近 N 轮（默认 4）。
- * 默认读书房那一桶；要看群聊就传 scene='group'（第三个参数，保持老的两参数调用可用）。
+ * 默认读书房那一桶；要看群聊就传 scene='group'
+ * （第四个参数 channel 是 1.1.4 加的，不给 channel 时把**所有**群房合起来按时间排）。
  *
  * n <= 0 返回空数组：设置里写 0 表示「换会话时不带」，不能因为
  * slice(-1) 恰好也返回最后一条就变成「带一轮」。
  */
-export async function recentExchanges(root = rootDir(), n = TALK_KEEP, scene = 'desk') {
+export async function recentExchanges(root = rootDir(), n = TALK_KEEP, scene = 'desk', channel = '') {
   const want = Math.max(0, Math.trunc(Number(n) || 0))
   if (!want) return []
   try {
     const saved = await readJson(file(root), null)
     const buckets = readBuckets(saved)
-    const list = buckets[bucketOf(scene)] ?? []
-    return list.slice(-want)
+    if (normalizeScene(scene) !== 'group') return (buckets[bucketOf(scene)] ?? []).slice(-want)
+    // 群房按渠道分了桶（1.1.4，B7）之后，不点名要看哪一间时给的是「所有群合起来的最近几轮」：
+    // 观测台问的是「群里都聊了什么」，不是一个群的账。
+    const key = channelKey(channel)
+    if (key) return (buckets[`${GROUP_PREFIX}${key}`] ?? []).slice(-want)
+    const all = Object.entries(buckets)
+      .filter(([k]) => k === BUCKET_GROUP || k.startsWith(GROUP_PREFIX))
+      .flatMap(([, v]) => v)
+      .filter((r) => r && typeof r === 'object')
+    const at = (r) => {
+      const t = Date.parse(String(r?.at ?? ''))
+      return Number.isFinite(t) ? t : 0
+    }
+    all.sort((a, b) => at(a) - at(b))
+    return all.slice(-want)
   } catch {
     return []
   }

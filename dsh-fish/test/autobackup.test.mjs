@@ -38,6 +38,9 @@ import {
 } from '../lib/autobackup.js'
 import { checkBundle, collectBackup, BACKUP_FORMAT } from '../lib/backup.js'
 import { readConfig } from '../lib/store.js'
+import { startScheduler } from '../lib/scheduler.js'
+import { folder } from '../lib/clouddrive.js'
+import { normTarget } from '../lib/cloudtargets.js'
 
 const DAY = 86_400_000
 
@@ -50,6 +53,49 @@ async function makeRoot() {
   await writeFile(join(root, 'diary', '2026-10-25.md'), '# 日记\n今天看到了海。\n')
   return root
 }
+
+test('云上传超过一拍时，下一次 tick 不并发上传同一份；完成后能继续 tick', async (t) => {
+  const root = await makeRoot()
+  const target = normTarget({ id: 'slow', kind: 'folder', name: 'slow', dir: join(root, 'remote') }, 0)
+  await runAutoBackup(root)
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    backup: { enabled: false }, cloud: { enabled: true, encrypt: false, targets: [target] },
+  }))
+  await writeFile(join(root, 'outings.json'), JSON.stringify({
+    version: 1, outings: [{ sessionId: 'away', status: 'active', startedAt: Date.now() }],
+  }))
+  let now = Date.now()
+  let release
+  let started
+  const gate = new Promise((resolve) => { release = resolve })
+  const entered = new Promise((resolve) => { started = resolve })
+  let calls = 0
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(folder, 'put', async () => { calls++; started(); await gate; return { bytes: 1 } })
+  const scheduler = startScheduler({ on: () => () => {} }, { root, log: () => {} })
+  const first = scheduler.tick()
+  try {
+    await entered
+    now += 60_001
+    await scheduler.tick()
+    assert.equal(calls, 1)
+    release()
+    await first
+    // 清掉 lastName 才会再次上传，以便确认整拍互斥确实释放了。
+    const config = await readConfig(root)
+    config.cloud.lastName = ''
+    config.cloud.lastAt = ''
+    await writeFile(join(root, 'config.json'), JSON.stringify(config))
+    now += 60_001
+    await scheduler.tick()
+    assert.equal(calls, 2)
+  } finally {
+    release()
+    scheduler.dispose()
+    await first
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
 
 const cfgOf = (backup) => ({ backup: { enabled: true, everyDays: 1, keep: 2, lastAt: '', ...backup } })
 

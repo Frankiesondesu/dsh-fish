@@ -7,7 +7,7 @@
  */
 
 import { findTemplate } from './events.js'
-import { dateKey } from './settings.js'
+import { dateKey, wakeDayEnd } from './settings.js'
 
 // 一天的第二次及以后的叫醒，离上一次至少隔这么久（见 nextWakeAt）
 const WAKE_MIN_GAP_MS = 45 * 60_000
@@ -99,10 +99,10 @@ export function nextWakeAt(events = [], config = {}, dk = dateKey()) {
   if (!(left > 0)) return 0
   const d = new Date(last)
   let end = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime()
-  const [eh, em] = String(config?.window?.[1] ?? '').split(':').map(Number)
-  const windowEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate(), eh, em).getTime()
-  // 不跨零点的时段，或跨零点而这次是零点后醒的：时段在今天之内就结束
-  if (Number.isFinite(windowEnd) && windowEnd > last) end = Math.min(end, windowEnd)
+  // 多段（上游 2026-11-30）：把剩下的次数摊到这一夜**最后一个段**的结束，而不是第一段的结束——
+  // 否则「中午 + 晚上」两段里，中午那一段一结束剩余次数就被挤完了，晚上那一段永远轮不到。
+  const windowEnd = wakeDayEnd(config, dk)
+  if (windowEnd > last) end = Math.min(end, windowEnd)
   return last + Math.max(WAKE_MIN_GAP_MS, Math.floor((end - last) / (left + 1)))
 }
 

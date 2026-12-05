@@ -9,6 +9,7 @@
 import { spawn } from 'node:child_process'
 import { looksMojibake } from './guard.js'
 import { logLine } from './log.js'
+import { enterLoad, leaveLoad } from './loadgate.js'
 
 export const PREFIX = '/dsh-fish'
 
@@ -181,12 +182,24 @@ function rejectionMessage(rejection) {
 }
 
 /**
+ * 路由慢过这个毫秒数就留一行日志（2026-11-29，issue #184）。
+ *
+ * 为什么要有它：`slowDeriveNote` 只挂在写身份文档那一处，设置页首屏那几条路由
+ * 跑 600ms 一个字都不会留——外部用户报「越用越慢」时，日志里只有五条来自
+ * 另一条路径的记录，真实的首屏成本完全看不见。闸门放在 `makeGuarded` 里，
+ * 一处就能覆盖全部路由，不必改几十个 handler。
+ */
+export const SLOW_ROUTE_MS = 1000
+
+/**
  * 信任栅栏：失败即拒绝（拿不到 connection 服务就 503，不放行）。
  *
  * @param {import('./types.js').HostContext} ctx
  * @param {string} root
+ * @param {{ slowMs?: number }} [opts] 慢日志阈值，只有测试会改（默认 SLOW_ROUTE_MS）
  */
-export function makeGuarded(ctx, root) {
+export function makeGuarded(ctx, root, opts = {}) {
+  const slowMs = Number.isFinite(Number(opts.slowMs)) ? Number(opts.slowMs) : SLOW_ROUTE_MS
   /**
    * @param {(req: import('./types.js').HttpRequest, res: import('./types.js').HttpResponse) => Promise<any> | any} handler
    */
@@ -197,9 +210,9 @@ export function makeGuarded(ctx, root) {
      */
     return async (req, res) => {
       const conn = safeGet(ctx, 'connection')
-      if (!conn) return send(res, 503, { error: 'connection service unavailable' })
+      if (!conn || typeof conn.requestRejection !== 'function') return send(res, 503, { error: 'connection service unavailable' })
       try {
-        const rejection = conn.requestRejection?.(req)
+        const rejection = conn.requestRejection(req)
         if (rejection) return send(res, rejectionCode(rejection), { error: rejectionMessage(rejection) })
       } catch (err) {
         logLine('warn', [
@@ -209,6 +222,10 @@ export function makeGuarded(ctx, root) {
         ], root)
         return send(res, 503, { error: 'trust check failed' })
       }
+      // 只量 handler 自己：信任校验是被挡掉的请求，和「这一页慢」是两件事。
+      const t0 = Date.now()
+      // 有人在等的时候，后台的重活（稳定指标）让路——见 lib/loadgate.js。
+      enterLoad()
       try {
         await handler(req, res)
       } catch (err) {
@@ -220,6 +237,12 @@ export function makeGuarded(ctx, root) {
           String(/** @type {any} */ (err)?.message ?? err).slice(0, 200),
         ], root)
         send(res, code, { error: String(/** @type {any} */ (err)?.message ?? err) })
+      } finally {
+        leaveLoad()
+        const ms = Date.now() - t0
+        if (ms >= slowMs) {
+          logLine('warn', ['route slow', `${req?.method ?? ''} ${req?.url ?? ''}`.trim(), { ms }], root)
+        }
       }
     }
   }

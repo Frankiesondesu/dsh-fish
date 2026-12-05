@@ -160,9 +160,14 @@ test('browseReviewToday / lastBrowseReviewAt：手动整理不占自动额度', 
   assert.equal(lastBrowseReviewAt([manual]), 0)
 })
 
-test('browseReviewDue：整理回合不设 7 天窗口，更早的也排队（不能略过）', () => {
+test('browseReviewDue：自动整理默认只看 7 天，30 天前的旧账不再排队（issue #208）', () => {
+  // 2026-12-05（issue #208）：自动整理往回看 7 天，免得把一个月前「翻到过、没判过」
+  // 的旧视频又摆一遍；手动整理仍走 Infinity。这里只盯自动这一支。
   const old = browseEvent(mkItems(20), NOW - 30 * DAY)
-  const due = browseReviewDue([old], cfg(), { now: NOW, dk: DK })
+  assert.equal(browseReviewDue([old], cfg(), { now: NOW, dk: DK }), null)
+
+  const recent = browseEvent(mkItems(20), NOW - 2 * DAY)
+  const due = browseReviewDue([recent], cfg(), { now: NOW, dk: DK })
   assert.ok(due)
   assert.equal(due.pending.length, 20)
 })

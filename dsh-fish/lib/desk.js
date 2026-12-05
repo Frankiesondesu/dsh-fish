@@ -94,12 +94,15 @@ export function deskFor({ gaps = [], stale = [], free = false, favorite = '', wi
   // 她自己的东西排在最前面：这是桌上唯一「属于她」的一摞，不只是惦记。
   // 措辞不带动词、不报进度——只说有这么一张摊在那儿，不催她现在去弄。
   const workTitle = clip(works?.wip?.title, 30)
+  // issue #190：标题单独一条时会被当成「做过的事」，「想做成什么样」得一起摆。
+  const workAim = works?.wip?.intent ? clip(works.wip.intent, 24) : ''
+  const workAimLine = workAim ? `你当时想做成的是「${workAim}」。` : ''
   if (workTitle) {
     picked.push({
       kind: 'work',
       text: works?.wip?.stale
-        ? `- 《${workTitle}》还在桌上，有些天没动了。`
-        : `- 桌上摊着《${workTitle}》，是你自己弄了一半的。`,
+        ? `- 《${workTitle}》还在桌上，有些天没动了。${workAimLine}`
+        : `- 桌上摊着《${workTitle}》，是你自己弄了一半的。${workAimLine}`,
     })
   }
   for (const g of Array.isArray(gaps) ? gaps : []) {

@@ -9,6 +9,10 @@
             type: 'button',
             className: 'sw' + (o.on ? ' on' : ''),
             role: 'switch',
+            // 2026-12-01：dsh-Go 的网页版会给 [data-slot="main"] 里的 button 兜 44×44
+            // 的触控最小尺寸；开关是固定 40×22 的胶囊，被撑高会变成一块竖着的圆角砖。
+            // 这一颗自己退出那条规则，窄屏样式里再把胶囊抬到 46×28。
+            'data-dsh-adapt': 'off',
             'aria-checked': o.on ? 'true' : 'false',
             onClick: () => o.onChange(!o.on),
           }, h('span', { className: 'knob' })))
@@ -186,6 +190,32 @@
       }
       fams.sort((a, b) => b.names.length - a.names.length || a.fam.localeCompare(b.fam))
       loose.sort()
+      // ---- 按族一键补齐（issue #191 方案 C，2026-12-02）----
+      // 报告人那台机器上装了 dsh-master，21 个 `master_*` 一句都调不动：白名单是显式
+      // 放行名单，插件升级新加一族工具就得有人手工再来填一遍——而且不填的时候她只是
+      // 答「这件事我做不到」，用户看不出是名单少了名字。
+      //
+      // 补齐只补**这一族里她这台机器上真有的那些**（otherList 就是从 known 里筛出来的），
+      // 不补「已知的全部名字」：后者会写进这台机器上不存在的名字，下一次存盘又被
+      // sanitize 丢掉，界面来回跳。
+      //
+      // 只补不放行的那部分（`!allowList.includes`）——已经放行的点一下不该变成「改成只放行它」。
+      const famMissing = (names) => names.filter((n) => !allowList.includes(n))
+      const fillFam = (names) => {
+        const add = famMissing(names)
+        if (!add.length) return
+        setToolsAllowText([...allowList, ...add].join(', '))
+        setToolsSaveNote('')
+        setToolsSaveErr('')
+      }
+      const fillAllFams = () => {
+        const add = [...famMissing(fams.flatMap((g) => g.names)), ...famMissing(loose)]
+        if (!add.length) return
+        setToolsAllowText([...allowList, ...add].join(', '))
+        setToolsSaveNote('')
+        setToolsSaveErr('')
+      }
+      const missingTotal = famMissing(fams.flatMap((g) => g.names)).length + famMissing(loose).length
       // 默认全收着。已经点开的就记住——保存/刷新一次页面不该把用户翻到一半的组收回去。
       const famOpen = (fam) => toolsOpenFams[fam] === true
       const toggleFam = (fam) => setToolsOpenFams((prev) => ({ ...prev, [fam]: !prev[fam] }))
@@ -242,30 +272,56 @@
            h('div', { className: 'chips' }, nodes)]
         : [])
       // 一族一行的折叠条：点标题展开这一族，右边挂个数。
-      const famRow = (key, label, count, open, onToggle) => h('button', {
+      // `extra` 是跟「补齐」那颗按钮并排时要的样式（famhd 自己是 width:100%，
+      // 放进 flex 行里会把右边那颗挤出去）。
+      const famRow = (key, label, count, open, onToggle, extra) => h('button', {
         type: 'button',
         key,
         className: `famhd${open ? ' open' : ''}`,
         onClick: onToggle,
+        ...(extra ? { style: extra } : null),
       },
       h('span', { className: 'famcaret' }, open ? '▾' : '▸'),
       h('span', { className: 'famname' }, label),
       h('span', { className: 'famcnt' }, String(count)))
+      // 族标题右边那颗「补齐」：只在这一族还有没放行的名字时出现。
+      const famFill = (names) => {
+        const add = famMissing(names)
+        if (!add.length) return null
+        return h('button', {
+          type: 'button',
+          className: 'famfill',
+          title: `把「${names[0]}」这一族里还没放行的 ${add.length} 个名字一次填进白名单（还要按「保存设置」才生效）`,
+          onClick: () => fillFam(names),
+        }, `补齐 ${add.length}`)
+      }
       // 「装了但没放行」单独折一层：真机上能有一百多个，摊开就没法看了。
       // 外层收着，点开才看见有哪些族；族再各自收着，点哪族开哪族。
       const otherOpen = famOpen('__other')
       const otherGroups = otherOpen
         ? [
             h('div', { key: 'famall', className: 'row', style: { gap: '8px', margin: '6px 0 2px' } },
-              h('button', { type: 'button', onClick: toggleAllFams }, allFamsOpen ? '全部收起' : '全部展开')),
+              h('button', { type: 'button', onClick: toggleAllFams }, allFamsOpen ? '全部收起' : '全部展开'),
+              missingTotal
+                ? h('button', {
+                    type: 'button',
+                    className: 'famfill',
+                    title: '把这一整块里还没放行的名字全部填进白名单（填完还要按「保存设置」）',
+                    onClick: fillAllFams,
+                  }, `全部补齐 ${missingTotal}`)
+                : null),
             ...fams.flatMap((g) => [
-              famRow(`fam:${g.fam}`, `${g.fam}_…`, g.names.length, famOpen(g.fam), () => toggleFam(g.fam)),
+              h('div', { key: `famrow:${g.fam}`, className: 'row', style: { gap: '6px', alignItems: 'center' } },
+                famRow(`fam:${g.fam}`, `${g.fam}_…`, g.names.length, famOpen(g.fam), () => toggleFam(g.fam), { flex: '1', minWidth: '0' }),
+                famFill(g.names)),
               famOpen(g.fam)
                 ? h('div', { key: `chips:${g.fam}`, className: 'chips' }, g.names.map((n) => toolChip(n, 'other')))
                 : null,
             ]),
             loose.length
-              ? famRow('fam:__loose', '零散的（凑不成一族）', loose.length, famOpen('__loose'), () => toggleFam('__loose'))
+              ? h('div', { key: 'famrow:__loose', className: 'row', style: { gap: '6px', alignItems: 'center' } },
+                  famRow('fam:__loose', '零散的（凑不成一族）', loose.length, famOpen('__loose'), () => toggleFam('__loose'), { flex: '1', minWidth: '0' }),
+                  famFill(loose))
               : null,
             loose.length && famOpen('__loose')
               ? h('div', { key: 'chips:__loose', className: 'chips' }, loose.map((n) => toolChip(n, 'other')))
@@ -416,6 +472,17 @@
             disabled: busy === 'tools',
             style: { flex: 'none', whiteSpace: 'nowrap' },
           }, busy === 'tools' ? '检查中…' : '保存设置')),
+        // 处境句（2026-12-05，issue #208）：只给名字的话，她做选择时看不出该在哪件事上用某一样，
+        // 于是一直用最熟的那一个。一行一条「工具名=什么时候用」，跟着「保存设置」一起提交。
+        h('div', { className: 'dim', style: { marginTop: '10px' } },
+          S('想让她知道什么时候该用某一样，就在这儿给它写一句处境：一行一条，写成「工具名=什么时候用」。只写处境，别写参数——参数在她手上的工具说明里。最多念 8 条，多的先不念。')),
+        h('textarea', {
+          rows: 4,
+          value: toolsHintsText,
+          placeholder: '例如：qq_send_message=要在 QQ 上回话的时候',
+          onChange: (e) => setToolsHintsText(e.target.value),
+          style: { marginTop: '4px' },
+        }),
         toolsSaveErr
           ? h('div', { style: { color: 'var(--dsw-alias-label-error, #d93f0b)', fontSize: '12.5px', marginTop: '6px' } }, toolsSaveErr)
           : null,
@@ -569,6 +636,16 @@
                 : '新版本可能改了接口。插件照常跑，但这一组合没测过；出问题请把日志发我。'))
         : null
 
+      // 「重开一局」的两种新状态（2026-11-28）：排好了还没搬、以及回执本身。
+      // 回执放进这张卡里而不是页顶——这张卡是数据页最后一张，页顶的 note 他根本滚不到
+      // （外部报告的原话就是「点了没反应」，其实是失败了、也真的什么都没发生）。
+      const fmtWhen = (iso) => {
+        try {
+          const d = new Date(iso)
+          if (Number.isNaN(d.getTime())) return ''
+          return `${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+        } catch { return '' }
+      }
       const resetCard = h('div', { className: 'card full' },
         h('h3', null, '重置大肥鱼'),
         h('div', { className: 'dim' },
@@ -587,7 +664,25 @@
                 h('span', { className: 'dim' }, '确定吗？'),
                 h('button', { onClick: doReset, disabled: busy === 'reset' },
                   busy === 'reset' ? '搬走中…' : '确定，重开'),
-                h('button', { onClick: () => { setResetAsk(false); setNote('没动。') } }, '算了'))))
+                h('button', { onClick: () => { setResetAsk(false); setNote('没动。') } }, '算了'))),
+        resetPending && resetPending.phase !== 'done'
+          ? h('div', { className: 'warn' },
+              resetPending.phase === 'failed'
+                ? `上次没搬成${resetPending.lastRun?.why ? `：${resetPending.lastRun.why}` : ''}。旧的一切都还在，点「再试一次」就行。`
+                : (resetPending.lastRun && resetPending.lastRun.ok === false
+                  ? `上次${resetPending.lastRun.at ? `（${fmtWhen(resetPending.lastRun.at)}）` : ''}没搬成${resetPending.lastRun.why ? `：${resetPending.lastRun.why}` : ''}。已经排好：下次启动 DSH 时会先搬，也可以现在再试一次。`
+                  : `排好了一次重开${resetPending.armedAt ? `（${fmtWhen(resetPending.armedAt)} 排的）` : ''}：下次启动 DSH 时会先搬。这会儿搬不动，是因为有文件正被读写。`),
+              h('div', { className: 'row', style: { gap: '6px', marginTop: '4px' } },
+                h('button', { onClick: doResetCancel, disabled: !!busy },
+                  busy === 'reset-cancel' ? '取消中…' : '取消这次重开'),
+                h('button', { onClick: doReset, disabled: !!busy },
+                  busy === 'reset' ? '搬走中…' : (resetPending.phase === 'failed' ? '再试一次' : '现在再试一次'))))
+          : null,
+        resetMsg
+          ? (resetMsg.tone === 'warn'
+              ? h('div', { className: 'warn', style: { whiteSpace: 'pre-wrap' } }, resetMsg.text)
+              : h('pre', { className: resetMsg.tone === 'err' ? 'err' : 'ok' }, resetMsg.text))
+          : null)
 
       // 状态条与今天的时间线（2026-10-23 加）。全部来自宿主写下的 meta + 配置 + 时钟，
       // 她不参与，也不因此多跑任何一次模型。

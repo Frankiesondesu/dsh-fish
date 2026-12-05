@@ -67,9 +67,8 @@ export async function withFileLock(file, fn, { ttl = LOCK_TTL_MS, timeout = 8_00
       // EEXIST。以前这会直接抛出去，ensureTalkSession 接住就返回「建会话的锁没拿到」，
       // 这一次换会话就此失败；`test/tenant.test.mjs` 那条偶发红也是同一个原因。
       //
-      // 注意**不能并进下面的 EEXIST 分支**：那里 stat 失败就判 stale 然后 continue，
-      // 不看 timeout，真的是权限错误时会死循环。EPERM 走独立分支、受 timeout 约束。
-      // 只认 win32：POSIX 上 EPERM 通常是真没权限，重试没有意义，照样抛。
+      // EPERM 不作为锁存在或陈旧的证据，只在 win32 上限时重试；
+      // POSIX 上通常是真正的权限错误，仍原样抛出（issue #37）。
       if (err?.code === 'EPERM' && process.platform === 'win32') {
         if (Date.now() - started > timeout) throw err
         await new Promise((r) => setTimeout(r, wait))
@@ -77,16 +76,12 @@ export async function withFileLock(file, fn, { ttl = LOCK_TTL_MS, timeout = 8_00
       }
       if (err?.code !== 'EEXIST') throw err
       // 锁文件的 mtime 太老 = 上一任进程死在临界区里了（没来得及 unlink），直接接管。
-      let stale = false
       try {
         const st = await fs.stat(file)
-        stale = Date.now() - st.mtimeMs > ttl
+        if (Date.now() - st.mtimeMs > ttl) await fs.unlink(file)
       } catch {
-        stale = true // 刚被别人删掉了：下一圈就能抢到
-      }
-      if (stale) {
-        try { await fs.unlink(file) } catch { /* 别人先删了也一样 */ }
-        continue
+        // ENOENT 可能是其他实例已释放；检查失败不等于锁已陈旧。
+        // 删除失败也必须经过下方的超时与退避，避免持续占用文件系统。
       }
       if (Date.now() - started > timeout) {
         return { ok: false, locked: false, why: '另一个实例正在建这个家的会话，等了 8 秒还没交还' }

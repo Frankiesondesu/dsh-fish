@@ -100,7 +100,7 @@ test('契约：虚构一律 3 级，声明 1 级也没用', () => {
   assert.equal(r.material.quotes[0].grade, 3)
 })
 
-test('契约：条数与长度有硬上限，超了就截断并记一笔', () => {
+test('契约：条数截断并记一笔，过长原话整条拒收', () => {
   const many = Array.from({ length: 45 }, (_, i) => ({ text: `第 ${i} 句原话` }))
   const r = coerceMaterial(good({ quotes: many }))
   assert.equal(r.ok, true)
@@ -108,7 +108,11 @@ test('契约：条数与长度有硬上限，超了就截断并记一笔', () =>
   assert.ok(r.problems.includes('too-many-quotes'))
 
   const long = coerceMaterial(good({ quotes: [{ text: '字'.repeat(900) }] }))
-  assert.equal(long.material.quotes[0].text.length, LIMITS.text)
+  assert.equal(long.ok, false)
+  assert.equal(long.material, null)
+  assert.ok(long.problems.includes('too-long'))
+  const edge = '字'.repeat(LIMITS.text)
+  assert.equal(coerceMaterial(good({ quotes: [{ text: `  ${edge}  ` }] })).material.quotes[0].text, edge)
 })
 
 test('契约：重复原话去重，原文一个字都不改', () => {
@@ -159,6 +163,17 @@ test('契约：来源结果转素材——对象不合规就返回 null，不硬
   assert.equal(sourceMaterial({}, { name: 'zhihu' }), null)
   const plain = sourceMaterial('一段普通文本。', { name: 'zhihu' })
   assert.equal(plain.canVerify, false)
+})
+
+test('登记来源的类别不能被载荷提级，对象和 JSON 字符串口径一致', () => {
+  const raw = good({ kind: 'fact', facts: [], quotes: [{ text: '虚构的原话', url: 'https://example.com/story' }] })
+  for (const input of [raw, JSON.stringify(raw)]) {
+    const m = sourceMaterial(input, { name: 'novel', kind: 'fiction' })
+    assert.equal(m.kind, 'fiction')
+    assert.equal(m.quotes[0].grade, 3)
+  }
+  assert.equal(sourceMaterial(raw).kind, 'fact', '未登记类别时仍允许按声明类别校验')
+  assert.equal(sourceMaterial(JSON.stringify(good({ quotes: [{ text: 'x'.repeat(501) }] }))), null)
 })
 
 test('来源登记：坏条目跳过、重名先到先得、类别默认观点', () => {

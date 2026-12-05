@@ -36,6 +36,9 @@ import {
   RULES_SECTION,
   TOOLS_ORDER,
   TOOLS_SECTION,
+  WAKE_HINT,
+  WAKE_NOW_ORDER,
+  WAKE_NOW_SECTION,
   WAKE_ORDER,
   WAKE_SECTION,
   attachAssembleFix,
@@ -88,6 +91,26 @@ test('identityText：文件不存在返回空串，不抛', () => {
   assert.equal(identityText(root), '')
 })
 
+test('identityText：换 root 或文件删除后不返回上一份身份', () => {
+  resetIdentityCache()
+  const a = tmp()
+  const b = tmp()
+  try {
+    fs.mkdirSync(join(a, 'home'))
+    const file = selfDocPath(a)
+    fs.writeFileSync(file, 'A identity')
+    assert.equal(identityText(a), 'A identity')
+    assert.equal(identityText(b), '')
+    assert.equal(identityText(a), 'A identity')
+    fs.unlinkSync(file)
+    assert.equal(identityText(a), '')
+  } finally {
+    resetIdentityCache()
+    fs.rmSync(a, { recursive: true, force: true })
+    fs.rmSync(b, { recursive: true, force: true })
+  }
+})
+
 test('identityText：读到文件内容，改文件后（mtime 变）能拿到新内容', async () => {
   resetIdentityCache()
   const root = tmp()
@@ -103,7 +126,7 @@ test('identityText：读到文件内容，改文件后（mtime 变）能拿到�
   assert.equal(identityText(root), '第二版身份')
 })
 
-test('attachIdentity：挂七段——交接页 + 身份 + 这一次的处境（平时空）+ 手边有什么 + 旧话 + 本子上记着什么 + 规矩', () => {
+test('attachIdentity：挂八段——交接页 + 身份 + 叫醒说明 + 手边有什么 + 处境 + 旧话 + 本子上记着什么 + 规矩', () => {
   resetIdentityCache()
   clearWakeSection()
   const root = tmp()
@@ -111,10 +134,14 @@ test('attachIdentity：挂七段——交接页 + 身份 + 这一次的处境（
   fs.writeFileSync(selfDocPath(root), '我是她', 'utf8')
 
   const calls = []
-  const agent = { ctx: { systemPrompt: { section: (o) => calls.push(o) } } }
+  const ctxs = []
+  const agent = { ctx: { systemPrompt: { section: (o) => calls.push(o), context: (o) => ctxs.push(o) } } }
   const r = attachIdentity(agent, root)
   assert.equal(r.ok, true)
-  assert.equal(calls.length, 7, '身份一段 + 处境一段 + 手边一段 + 旧话一段 + 本子目录一段 + 交接页一段 + 规矩一段')
+  // 八样东西：六段走 section，「这一次的处境」和旧话走 context（2026-11-28，
+  // 外部报告：它们在 system 通道里一变就带得整份身份段重新 append 一遍）。
+  assert.equal(calls.length, 6, '身份 + 叫醒说明 + 手边 + 交接页 + 本子目录 + 规矩')
+  assert.equal(ctxs.length, 2, '处境、旧话各走 context')
   const sec = calls[0]
   assert.equal(sec.name, IDENTITY_SECTION)
   assert.equal(sec.order, IDENTITY_ORDER)
@@ -130,16 +157,31 @@ test('attachIdentity：挂七段——交接页 + 身份 + 这一次的处境（
   assert.equal(typeof handoff.text, 'function')
   assert.equal(handoff.text(), '', '没换房就没有交接页')
 
-  // 第二段：这一次的处境。平时空串（等于不存在），唤醒前才填。
+  // 第二段：叫醒说明。**必须是一个不变的字符串**——它一变（哪怕是函数求值变了），
+  // 宿主的 `systemPromptUpdate:'in-history'` 就会把整份身份段重新 append 一遍，
+  // 这正是 2026-11-28 外部报告的病根。处境来去时这一段必须原样不动。
   const wake = calls[1]
   assert.equal(wake.name, WAKE_SECTION)
   assert.equal(wake.order, WAKE_ORDER)
-  assert.equal(typeof wake.text, 'function')
-  assert.equal(wake.text(), '', '没唤醒时这段必须是空，否则他聊天时她还带着上一次的处境')
+  assert.equal(typeof wake.text, 'string', '必须是常量字符串，不能是每轮求值的函数')
+  assert.equal(wake.text, WAKE_HINT)
   setWakeSection('第 1 天，你醒了。')
-  assert.equal(wake.text(), '第 1 天，你醒了。')
+  assert.equal(wake.text, WAKE_HINT, '挂上处境时，system 段一个字都不许变')
   clearWakeSection()
-  assert.equal(wake.text(), '')
+  assert.equal(wake.text, WAKE_HINT, '收走处境后，system 段也不许变')
+
+  // 「这一次的处境」自己走 context：平时空串，唤醒前才填，turn/end 后清空。
+  const wakeNow = ctxs[0]
+  assert.equal(wakeNow.name, WAKE_NOW_SECTION)
+  assert.equal(wakeNow.order, WAKE_NOW_ORDER)
+  assert.ok(wakeNow.order > WAKE_ORDER, '处境紧跟在叫醒说明之后')
+  assert.equal(wakeNow.interpolate, false, '处境里可能有她的原话，畸形花括号会让宿主插值 throw')
+  assert.equal(typeof wakeNow.text, 'function', '每一轮都要现读自己那条会话的处境')
+  assert.equal(wakeNow.text(), '', '没唤醒时不占快照')
+  setWakeSection('第 1 天，你醒了。')
+  assert.equal(wakeNow.text(), '第 1 天，你醒了。')
+  clearWakeSection()
+  assert.equal(wakeNow.text(), '')
 
   // 第三段：手边有什么（2026-10-29，用户 m01276）。收不窄的工具靠这段说清。
   const tools = calls[3]
@@ -152,16 +194,17 @@ test('attachIdentity：挂七段——交接页 + 身份 + 这一次的处境（
   assert.match(txt, /这件事我做不到/, '和兜底守卫同一句话术')
 
   // 第四段：这一句碰到的旧话（1.0.4）。平时空串，等于不存在。
-  const cue = calls[4]
+  const cue = ctxs[1]
   assert.equal(cue.name, CUE_SECTION)
   assert.equal(cue.order, CUE_ORDER)
+  assert.equal(cue.interpolate, false, '宿主插值只认 {{name}}，她的话里出现畸形花括号会 throw')
   assert.equal(typeof cue.text, 'function', '每一句都要现算，不能冻住')
   assert.equal(cue.text(), '', '这一句没碰到旧话就不占段位')
 
   // 第五段：本子上记着什么（2026-11-14，用户 m00533）。只说有哪些东西可翻，一个数字都不报
   // （note.js/appoint.js 的「不吃状态」硬约束）；它排在最末（9500），内容会变——
   // system prompt 缓存按前缀算，只让它自己失效。
-  const catalog = calls[5]
+  const catalog = calls[4]
   assert.equal(catalog.name, CATALOG_SECTION)
   assert.equal(catalog.order, CATALOG_ORDER)
   assert.ok(catalog.order > TOOLS_ORDER, '必须排在手边有什么之后（也就是整份提示词的最末）')
@@ -171,7 +214,7 @@ test('attachIdentity：挂七段——交接页 + 身份 + 这一次的处境（
   // 第七段：规矩 + 本子上还开着的事（2026-11-20，issue #159，用户 m01439）。
   // 排 9550：在 catalog 与 cue 之间——规矩几乎不变，放进稳定前缀不带走后面；
   // cue 每轮都可能变，它排在规矩后面才不会把规矩带掉。
-  const rules = calls[6]
+  const rules = calls[5]
   assert.equal(rules.name, RULES_SECTION)
   assert.equal(rules.order, RULES_ORDER)
   assert.ok(rules.order > CATALOG_ORDER && rules.order < CUE_ORDER, '夹在 catalog 与 cue 之间')
@@ -191,6 +234,28 @@ test('attachIdentity：挂七段——交接页 + 身份 + 这一次的处境（
   const tailAfterNote = rules.text()
   assert.match(tailAfterNote, /## 你本子上还开着的事/)
   assert.match(tailAfterNote, /买猫粮/)
+})
+
+// 2026-11-28（外部报告 BUG-身份段每轮重发）：cue 与「这一次的处境」都是「他每说一句 /
+// 每醒一次就可能换」的那种段，挂在 section 上时一变就带着整份身份段重新 append。
+// 宿主的 context 通道才是对的；老宿主没有 context 时**不许退回 section**——
+// 回退等于把每轮多付一份的毛病留着。
+test('attachIdentity：宿主没有 systemPrompt.context 时 cue 与处境都不挂，也不退回 section', () => {
+  resetIdentityCache()
+  clearWakeSection()
+  const root = tmp()
+  fs.mkdirSync(join(root, 'home'), { recursive: true })
+  fs.writeFileSync(selfDocPath(root), '我是她', 'utf8')
+
+  const calls = []
+  const logs = []
+  const agent = { ctx: { systemPrompt: { section: (o) => calls.push(o) } } }
+  const r = attachIdentity(agent, root, { log: (m) => logs.push(m) })
+  assert.equal(r.ok, true, '老宿主照样挂得上，只是少这两段')
+  assert.equal(calls.length, 6, '身份 + 叫醒说明 + 手边 + 交接页 + 本子目录 + 规矩')
+  assert.ok(!calls.some((c) => c.name === CUE_SECTION), 'cue 不许悄悄退回 section')
+  assert.ok(!calls.some((c) => c.name === WAKE_NOW_SECTION), '处境不许悄悄退回 section')
+  assert.ok(logs.some((m) => /systemPrompt\.context/.test(m)), '要在日志里留一句，别静默消失')
 })
 
 // 2026-11-20（issue #159）：规矩原来落在身份文档内部的中后段（8000 多字里的一段），
@@ -215,7 +280,7 @@ test('规矩块从身份段里摘出来、挂到最末（9550），提示词里�
   ].join('\n'), 'utf8')
 
   const calls = []
-  attachIdentity({ ctx: { systemPrompt: { section: (o) => calls.push(o) } } }, root)
+  attachIdentity({ ctx: { systemPrompt: { section: (o) => calls.push(o), context: (o) => calls.push(o) } } }, root)
   const identity = calls.find((c) => c.name === IDENTITY_SECTION)
   const rules = calls.find((c) => c.name === RULES_SECTION)
 
@@ -250,6 +315,25 @@ test('本子上还开着的便条：摆最近两张原文，划掉/放下的不�
   assert.doesNotMatch(text, /约好周末一起看片子/, '放下的不摆')
 })
 
+test('便条带「上次记到」：有进展就摆一行，没有就不加（2026-11-29，用户 m01632）', () => {
+  const root = tmp()
+  fs.mkdirSync(join(root, 'home'), { recursive: true })
+  fs.writeFileSync(notesPath(root), JSON.stringify([
+    {
+      id: 'n1', text: '把 1.1.4 的说明写完', created: '2026-11-28T09:00:00Z', status: 'open',
+      progress: [
+        { at: '2026-11-28T10:00:00Z', text: '写到便条这一段了' },
+        { at: '2026-11-28T11:00:00Z', text: '只剩测试' },
+      ],
+    },
+    { id: 'n2', text: '买猫粮', created: '2026-11-28T09:00:00Z', status: 'open' },
+  ]), 'utf8')
+
+  const text = notesTailText(root)
+  assert.match(text, /上次记到：只剩测试/, '取最近一笔')
+  assert.equal((text.match(/上次记到/g) ?? []).length, 1, '没有进展的那张不加')
+})
+
 test('出门那条会话：规矩留在冻结快照里，9550 那段空着（不许出现第二份）', () => {
   resetIdentityCache()
   clearWakeSection()
@@ -257,7 +341,7 @@ test('出门那条会话：规矩留在冻结快照里，9550 那段空着（不
   fs.mkdirSync(join(root, 'home'), { recursive: true })
   const frozen = '## 现在\n我是她\n\n## 你自己定的规矩\n- 别乱花钱。'
   const calls = []
-  attachIdentity({ ctx: { systemPrompt: { section: (o) => calls.push(o) } } }, root, { frozen })
+  attachIdentity({ ctx: { systemPrompt: { section: (o) => calls.push(o), context: (o) => calls.push(o) } } }, root, { frozen })
   const identity = calls.find((c) => c.name === IDENTITY_SECTION)
   const rules = calls.find((c) => c.name === RULES_SECTION)
   assert.match(identity.text(), /## 你自己定的规矩/, '快照原样带着规矩')
@@ -287,7 +371,7 @@ test('交接页段：真读出页面才记「她看到了」，没认领或没�
   const calls = []
   const agent = {
     session: { header: { id: 's-h' } },
-    ctx: { systemPrompt: { section: (o) => calls.push(o) } },
+    ctx: { systemPrompt: { section: (o) => calls.push(o), context: (o) => calls.push(o) } },
   }
   attachIdentity(agent, root)
   const handoff = calls.find((c) => c.name === HANDOFF_SECTION)
@@ -310,7 +394,7 @@ test('attachIdentity：手边有什么这一段不能漏字面量 {T}（issue #1
   fs.writeFileSync(selfDocPath(root), '我是她', 'utf8')
 
   const calls = []
-  const agent = { ctx: { systemPrompt: { section: (o) => calls.push(o) } } }
+  const agent = { ctx: { systemPrompt: { section: (o) => calls.push(o), context: (o) => calls.push(o) } } }
   assert.equal(attachIdentity(agent, root).ok, true)
   const tools = calls.find((c) => c.name === TOOLS_SECTION)
   const text = tools.text()
@@ -357,7 +441,7 @@ test('issue #110：同一轮里重写身份文档，system prompt 那一段不�
   const calls = []
   const agent = {
     session: { header: { id: 'session-issue110' } },
-    ctx: { systemPrompt: { section: (o) => calls.push(o) } },
+    ctx: { systemPrompt: { section: (o) => calls.push(o), context: (o) => calls.push(o) } },
   }
   attachIdentity(agent, root)
   const sec = calls[0]
@@ -398,7 +482,7 @@ test('issue #110：轮边界才丢快照（user/message、turn/end），同轮�
   const calls = []
   const agent = {
     session: { header: { id: 'session-a', cwd: join(root, 'her') } },
-    ctx: { systemPrompt: { section: (o) => calls.push(o) } },
+    ctx: { systemPrompt: { section: (o) => calls.push(o), context: (o) => calls.push(o) } },
   }
   handlers['agent/created']({ agent })
   const sec = calls[0]
@@ -440,12 +524,12 @@ test('registerIdentity：只给她那个 agent 挂（按 cwd 判），别人不�
   assert.equal(typeof handler, 'function')
 
   const mine = []
-  handler({ agent: { session: { header: { cwd: herDir } }, ctx: { systemPrompt: { section: (o) => mine.push(o) } } } })
+  handler({ agent: { session: { header: { cwd: herDir } }, ctx: { systemPrompt: { section: (o) => mine.push(o), context: (o) => mine.push(o) } } } })
   const others = []
-  handler({ agent: { session: { header: { cwd: join(root, 'other') } }, ctx: { systemPrompt: { section: (o) => others.push(o) } } } })
-  handler({ agent: { session: { header: { cwd: '' } }, ctx: { systemPrompt: { section: (o) => others.push(o) } } } })
+  handler({ agent: { session: { header: { cwd: join(root, 'other') } }, ctx: { systemPrompt: { section: (o) => others.push(o), context: (o) => others.push(o) } } } })
+  handler({ agent: { session: { header: { cwd: '' } }, ctx: { systemPrompt: { section: (o) => others.push(o), context: (o) => others.push(o) } } } })
 
-  assert.equal(mine.length, 7, '她那条会话必须挂上（身份 + 处境 + 手边 + 旧话 + 本子 + 交接页 + 规矩七段）')
+  assert.equal(mine.length, 8, '她那条会话必须挂上（六 system 段 + 处境/旧话两条 context）')
   assert.equal(others.length, 0, '用户自己的会话不许挂')
 })
 
@@ -474,18 +558,18 @@ test('registerIdentity：他开在她工作区里的会话（有 id、不在台�
   handler({
     agent: {
       session: { header: { id: 'session-her-1', cwd: herDir } },
-      ctx: { systemPrompt: { section: (o) => hers.push(o) } },
+      ctx: { systemPrompt: { section: (o) => hers.push(o), context: (o) => hers.push(o) } },
     },
   })
   const his = []
   handler({
     agent: {
       session: { header: { id: 'session-his-1', cwd: herDir } },
-      ctx: { systemPrompt: { section: (o) => his.push(o) } },
+      ctx: { systemPrompt: { section: (o) => his.push(o), context: (o) => his.push(o) } },
     },
   })
 
-  assert.equal(hers.length, 7, '她在台账里，照常挂')
+  assert.equal(hers.length, 8, '她在台账里，照常挂（六 system 段 + 两条 context）')
   assert.equal(his.length, 0, '同一个目录里他的会话一条都不许挂')
   resetHerSessions()
 })
@@ -923,18 +1007,18 @@ test('attachIdentity 顺手挂上组装钩子与正文清洗钩子，且拆卸�
   const hooks = []
   const agent = {
     ctx: {
-      systemPrompt: { section: (o) => { calls.push(o); return () => {} } },
+      systemPrompt: { section: (o) => { calls.push(o); return () => {} }, context: (o) => { calls.push(o); return () => {} } },
       on: (evt, fn, o) => { hooks.push({ evt, fn, o }); return () => {} },
     },
   }
   const r = attachIdentity(agent, root)
   assert.equal(r.ok, true)
-  assert.equal(calls.length, 7, 'assemble 钩子不是 system prompt 的段，不许占段位；七段含交接页')
+  assert.equal(calls.length, 8, 'assemble 钩子不是 system prompt 的段，不许占段位；六段 + 处境/旧话两条 context')
   // 组装钩子（0.8.5 摘 persona-prefix）、正文清洗钩子（0.9.8 llm/stream）、空正文重试（1.0.2）各一条
   assert.deepEqual(hooks.map((h) => h.evt), ['system-prompt/assemble', 'llm/stream', 'agent/request-error'])
   for (const h of hooks) assert.equal(h.o?.prepend, true, '三个钩子都要排最外层')
   // mountedCount 只数段与守卫；钩子单独记，但回家时必须一起拆
-  assert.equal(mountedCount(agent), 7)
+  assert.equal(mountedCount(agent), 8)
 })
 
 test('attachAssembleFix：整改过程炸了也必须原样放行（不能让她一整轮没有系统提示词）', async () => {
@@ -1077,14 +1161,14 @@ test('处境按会话分开存：A 房间的一次叫醒，不许进 B 房间那
   const seen = []
   const mk = (id) => ({
     session: { header: { id } },
-    ctx: { systemPrompt: { section: (o) => seen.push({ id, o }) } },
+    ctx: { systemPrompt: { section: (o) => seen.push({ id, o }), context: (o) => seen.push({ id, o }) } },
   })
   const root = tmp()
   fs.mkdirSync(join(root, 'home'), { recursive: true })
   fs.writeFileSync(selfDocPath(root), '我是她', 'utf8')
   attachIdentity(mk('session-a'), root)
   attachIdentity(mk('session-b'), root)
-  const wakeOf = (id) => seen.find((s) => s.id === id && s.o.name === WAKE_SECTION).o.text()
+  const wakeOf = (id) => seen.find((s) => s.id === id && s.o.name === WAKE_NOW_SECTION).o.text()
   assert.equal(wakeOf('session-a'), '这一轮是你自己的，不用回应任何人。')
   assert.equal(wakeOf('session-b'), '', '另一条会话的这一轮必须是干净的')
   clearWakeSection()
@@ -1230,16 +1314,16 @@ test('reorderVolatile：她自己的段和宿主的身份段永远不挪', () =>
 })
 
 
-test('处境排在信念之后：每醒一次，只有它自己是新的（2026-11-14，用户 m03077）', () => {
-  // 处境（fish:wake）每醒一次就换一份（时间、间隔、最近几条），原来排 8700、
-  // 压在 fish:beliefs（9000）前面，于是每次自主醒都把后面那三千字信念段带掉缓存。
-  // 现在 9250：信念留在缓存里，只有处境自己重算；账本挪来的外来段（9400+）仍在最后。
+test('叫醒说明排在信念之后：它自己永远不变，处境才跟着走（2026-11-14 / 2026-11-28）', () => {
+  // 说明段（fish:wake）现在是一个常量字符串，处境（fish:wake-now）走 context。
+  // 顺序仍保持 9250 / 9251：信念（9000）之后，账本挪来的外来段（9400+）之前。
   assert.ok(
     WAKE_ORDER > BELIEFS_ORDER,
-    `处境要排在信念后面（WAKE_ORDER=${WAKE_ORDER}，BELIEFS_ORDER=${BELIEFS_ORDER}）`,
+    `叫醒说明要排在信念后面（WAKE_ORDER=${WAKE_ORDER}，BELIEFS_ORDER=${BELIEFS_ORDER}）`,
   )
+  assert.ok(WAKE_NOW_ORDER > WAKE_ORDER, '处境紧跟在说明之后')
 
-  // 宿主按 order 升序渲染：排一遍，处境必须是最后一个「她自己的」段。
+  // 宿主按 order 升序渲染：排一遍，说明段必须是最后一个「她自己的」system 段。
   const sections = [
     { name: IDENTITY_SECTION, order: IDENTITY_ORDER },
     { name: TOOLS_SECTION, order: TOOLS_ORDER },

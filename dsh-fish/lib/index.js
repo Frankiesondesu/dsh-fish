@@ -20,9 +20,12 @@ import { registerCapture } from './capture.js'
 import { registerLook } from './look.js'
 import { registerSpeak, speakOn } from './speak.js'
 import { registerRecall } from './recall.js'
+import { registerSoul } from './soul.js'
 import { registerHerDiary } from './herdiary.js'
 // 1.1.0（S3-c）：翻她认识的人。形状照 herdiary——只读、参数不是路径、一次一份。
 import { registerHerPeople } from './herpeople.js'
+// 1.1.4（issue #183）：人可以由她自己显式记下来，判断才挂得到具体的人身上。
+import { registerHerPerson } from './herperson.js'
 // 2026-11-18（用户 m01161）：立场是自动长出来的，她得能核对来源、也能整条撤掉。
 import { registerHerStance } from './stance.js'
 import { registerWatch } from './watch.js'
@@ -39,20 +42,26 @@ import { registerBringBack } from './keep.js'
 import { registerAsk } from './ask.js'
 import { registerPronounAsk } from './pronounask.js'
 import { answerCard } from './cardanswer.js'
+import { registerHeardBus } from './hearin.js'
+import { isSharedSession } from './shared.js'
 import { registerDream } from './dream.js'
 import { registerProactive } from './proactive.js'
 import { registerDoingHooks } from './doing.js'
 import { registerObserve } from './observe.js'
 import { startScheduler } from './scheduler.js'
 import { registerTurns } from './turns.js'
+import { registerCompactionLog } from './compactionlog.js'
 import { bootstrapHome, homeStatus, wakeIfBlank } from './home.js'
 import { ensurePocketOrder, findPocketWorkspace } from './pocket.js'
 import { noteRoot } from './homes.js'
 import { writeSelfDoc } from './selfdoc.js'
 import { claimRoot, beatRootState, releaseRoot, HEARTBEAT_MS } from './tenant.js'
+import { runPendingReset } from './reset-pending.js'
+import { retiredSessionIds } from './reset.js'
 import { rootMovedAway } from './move.js'
 import { setRiskLog } from './bili.js'
 import { registerToolRestrict, seedHerSessions, isHerSessionId } from './restrict.js'
+import { setBridgeDirs, setRetiredSessions } from './claim.js'
 // `clearWakeSection` 在 dispose 里用：它挂在 system prompt 段上，是个模块级变量，
 // 停用时不清的话下次启用会带着上一次的残留（2026-10-25）。
 import { clearWakeSection, registerIdentity } from './identity.js'
@@ -69,7 +78,7 @@ export const name = 'dsh-fish'
  * 版本号，必须和 package.json 的 version 一样（test/boot.test.mjs 盯着）。
  * 不只是日志：升级自检和设置页的「检查更新」拿它当「正在跑的版本」。
  */
-export const VERSION = '1.1.2'
+export const VERSION = '1.1.9'
 
 // ⚠️ 一个数组写全，不要拆成对象
 // 2026-10-30（m02961）：`userQuestions` **不再写进 inject**。写进 inject 的东西缺一个，
@@ -133,7 +142,23 @@ export function apply(ctx, baseConfig = {}) {
   let beating = null
 
   async function boot() {
-    logBoot(root, `${VERSION} · ${process.version} · ${process.platform}`)
+    // 2026-11-28（外部报告）：排着的「重开一局」在这里兑现——**必须是第一行**。
+    // 再往后（logBoot、loadConfig、ensureHer、claimRoot）每一个都会在 root 里写文件、
+    // 建目录或占位，Windows 上父目录 rename 就再也搬不动了。搬完顺手把旧会话归档。
+    // runPendingReset 自己吞异常：搬不成也不能把启动带垮（boot 继续走老数据）。
+    try {
+      const pending = await runPendingReset(ctx, root, { log: (m) => logger.info(m) })
+      const quiet = new Set(['none', 'done', 'other_root', 'locked'])
+      if (pending && pending.code && !quiet.has(pending.code)) {
+        logger.warn(`[dsh-fish] 重开一局这次没搬成（${pending.code}）：${pending.why || ''}`)
+      }
+    } catch { /* runPendingReset 不该抛；真抛了也不能挡启动 */ }
+    // 2026-12-01（外部反馈）：把「上一局建出来的会话」灌给认领判据。
+    // 排着的重开可能刚在这一步之前搬完（新 root 里有 reset.json），也可能上次就已经搬完，
+    // 两种情况都读一次；老档没有这份文件时名单是空的，行为一点不变。
+    try {
+      setRetiredSessions(await retiredSessionIds(root))
+    } catch { /* 读不出来就当没有：宁可漏挡，不能挡启动 */ }    logBoot(root, `${VERSION} · ${process.version} · ${process.platform}`)
     // 宿主兼容探测：`userQuestions` 缺席时不是错误，只是关一条路——但必须留话，
     // 否则用户只会看到「有个功能没反应」，又回到这次那种查不下去的局面。
     try {
@@ -326,7 +351,9 @@ export function apply(ctx, baseConfig = {}) {
       }
     }
 
-    const model = deriveSelfCached(await readEvents(root).then((r) => r.events), { growthDays: config.growthDays })
+    const latestEvents = await readEvents(root).then((r) => r.events)
+    // fork 缓存版保住；sharedSession 透传（已进缓存键）。
+    const model = deriveSelfCached(latestEvents, { growthDays: config.growthDays, owner: config.owner, sharedSession: isSharedSession(config, latestEvents) })
     if (stopped) return
 
     // ---- 她的屋子：工作区 + 专属会话（P3 核心）----
@@ -339,6 +366,7 @@ export function apply(ctx, baseConfig = {}) {
     // 2026-11-22：先把她已有的会话 id 读回来（home.json / channels.json）。
     // 重启后家里那条会冷着，身份守卫要是只认「这次建出来的」，就会把她判成别人；
     // 反过来，读回来以后 cwd 落在她屋里**但不是这些 id** 的会话（他本人的）不再被认成她。
+    try { setBridgeDirs(config?.bridge?.dirs ?? []) } catch { /* 配置坏了等于没声明 */ }
     try { seedHerSessions(root) } catch { /* 台账读坏了等于没读，退化成旧判据 */ }
     try {
       const off = registerToolRestrict(ctx, /** @type {any} */ ({
@@ -467,6 +495,17 @@ export function apply(ctx, baseConfig = {}) {
       logger.warn('[dsh-fish] 轮数观察没挂上', err?.message ?? err)
     }
 
+    // ---- 压缩记账（1.1.4，外部报告 B1 轻量版）----
+    // 宿主的自动压缩与 `/compact` 默认就挂在链上，可插件这边一直看不见「压过没有」。
+    // 这里只写一条 `meta` 账（`compaction:<id>` 开头），不进判断、不进身份段、
+    // `her_recall` 也不放行——她读不到，翻日志的人查得到。
+    try {
+      const off = registerCompactionLog(ctx, root)
+      if (typeof off.dispose === 'function') disposers.push(off.dispose)
+    } catch (err) {
+      logger.warn('[dsh-fish] 压缩记账没挂上', err?.message ?? err)
+    }
+
     // 工具：一个写（growth_commit）、一个看（bili_look）。
     // 两者都必须成功注册；缺了任何一个她都会变残（只会说不会看，或只会记不会看）。
     if (ctx.tools?.register) {
@@ -495,11 +534,15 @@ export function apply(ctx, baseConfig = {}) {
           // 账本不动，遗忘发生在取用这一层——线索不够就调不出来。
           // （上游 0.9.3 改写了 recall 的 meta 口径，fork 的 META_KEEP 已并进 usable()）
           () => registerRecall(ctx, { root, reach: config?.recall }),
+          // 上游 1.1.9：her_soul 注册（开关关着时只回「没开」，按 fork.13 不说假话）。
+          () => registerSoul(ctx, { root, enabled: config?.soul?.enabled === true }),
           // issue #7：日记不进事件流，所以她需要一个只读的窗口回头翻（her_diary）。
           () => registerHerDiary(ctx, { root }),
           // 1.1.0（S3-c）：她认识的人也不进身份文档的全部（那一段只摆三个人一行），
           // 想细看谁自己翻。只读，不收路径。
           () => registerHerPeople(ctx, { root }),
+          // 1.1.4（issue #183）：把一个人显式记下来，之后判断的 about 才有地方挂。
+          () => registerHerPerson(ctx, { root, tenant: tenancy }),
           // 2026-11-18（用户 m01161）：清单上每条立场由哪几次长出来、编号是什么，
           // 只读给她看；撤销仍走她已有的 growth_commit（revise + refs 多条）。
           () => registerHerStance(ctx, { root }),
@@ -603,6 +646,21 @@ export function apply(ctx, baseConfig = {}) {
     return answerCard(root, answer)
   })
 
+  try {
+    const offHeard = registerHeardBus(ctx, {
+      root,
+      tenant: () => tenancy.tenant,
+      requireClaimed: true,
+      waitBoot: () => booted,
+      deliveryTimeoutMs:
+        baseConfig._testDeliveryTimeoutMs ?? baseConfig.deliveryTimeoutMs,
+      log: (...a) => logger.warn(...a),
+    })
+    if (typeof offHeard === 'function') disposers.push(offHeard)
+  } catch (err) {
+    logger.warn('[dsh-fish] heard 总线入口没挂上', err?.message ?? err)
+  }
+
   function shutdown() {
     if (stopped) return
     stopped = true
@@ -639,4 +697,5 @@ export function apply(ctx, baseConfig = {}) {
     },
   }
 }
+
 

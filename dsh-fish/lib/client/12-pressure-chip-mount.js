@@ -311,8 +311,10 @@
                 whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
               },
             }, cell)))))))
-      const stat = (label, value) => h('div', {
+      // 第三参是悬停说明：账面上有两套「轮数」，口径不同，别让它们看起来像同一个数。
+      const stat = (label, value, title = '') => h('div', {
         key: label,
+        title,
         style: { padding: '8px 10px', borderRadius: '8px', background: 'var(--pf-chip)' },
       },
         h('div', { style: { fontSize: '11px', color: 'var(--pf-dim)' } }, label),
@@ -411,6 +413,20 @@
             },
           }, S('换一间…')) : null),
         h('div', { style: { fontSize: '13px', fontWeight: 400, lineHeight: '19px' } }, verdict.hint),
+        // 上一次压缩压掉了多少、压完还剩多少（2026-11-29，外部报告 B8）。
+        // 只在真压过的会话里出现；「保留」只有 tokenMeter 配到才说量到，否则说没测到。
+        data?.lastCompaction ? h('div', { style: { fontSize: '12px', color: 'var(--pf-dim)', lineHeight: '18px' } },
+          h('div', null, '上一次压缩' + (data.lastCompaction.manual ? '（手动 /compact）' : '') + '：'
+            + ([data.lastCompaction.count != null ? data.lastCompaction.count + ' 条历史' : null,
+              data.lastCompaction.shadowed != null ? pressureK(data.lastCompaction.shadowed) + ' Token' : null,
+            ].filter(Boolean).join(' · ') || '数字没留下')),
+          h('div', null, data.lastCompaction.retained != null
+            ? '压完量到 ' + pressureK(data.lastCompaction.after) + ' Token（压缩前 ' + pressureK(data.lastCompaction.before)
+              + '，剩 ' + Math.round(data.lastCompaction.retained * 100) + '%）'
+            : data.lastCompaction.nextInput?.tokens != null
+              ? '压完下一轮开头请求 ' + pressureK(data.lastCompaction.nextInput.tokens) + ' Token（含那一轮新说的话，不是净剩下）'
+              : '压完剩多少宿主没留这个数，没测到'),
+          h('div', null, '手动 /compact 与自动压缩走同一后端、同一档留尾，不是手动就更狠；身份段每轮现算，不受影响。')) : null,
         h('div', { style: { display: 'grid', gap: '5px' } },
           h('div', { style: { height: '6px', borderRadius: '999px', background: 'var(--pf-chip)', overflow: 'hidden' } },
             h('div', { style: { width: Math.round(ratio ?? 0) + '%', height: '100%', background: tone, borderRadius: '999px' } })),
@@ -418,7 +434,8 @@
             h('span', null, ratio === null ? S('上下文占用未知') : `上下文已用 ${Math.round(ratio)}%`),
             h('span', null, `${pressureK(tokens)} / ${pressureK(windowSize)} Token`))),
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' } },
-          stat(S('轮数'), String(completedRounds || usageRows.length)),
+          stat(S('完成轮'), String(completedRounds || usageRows.length),
+            S('这条会话里跑完的模型轮数，含她主动开口、定时唤醒的轮次。设置页那句「N / 120 轮」只数你说话的轮数，两个不是同一个数。')),
           stat(S('样本'), ref.count ? String(ref.count) : S('不足')),
           stat(S('请求'), String(requestsTotal)),
           stat(S('报错'), String(toolErrorsTotal))))

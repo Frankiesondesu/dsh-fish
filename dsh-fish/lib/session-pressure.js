@@ -16,11 +16,15 @@ export function pressureScore(tokens, threshold) {
 
 export function summarizePressure(records, home, observedSince, rotations = {}) {
   const sessions = Object.entries(records).map(([id, turns]) => {
+    let peak = null
     const rows = Object.values(turns).sort((a, b) => a.seq - b.seq)
-      .map(({ threshold, thresholdStatus, ...row }) => ({ ...row, score: pressureScore(row.tokens, row.contextWindow) }))
+      .map(({ threshold, thresholdStatus, ...row }) => {
+        const score = pressureScore(row.tokens, row.contextWindow)
+        if (Number.isFinite(score) && (peak === null || score > peak)) peak = score
+        return { ...row, score }
+      })
     const rotatedAt = id === home.rotatedFrom ? home.rotatedAt : rotations[id]
-    const scores = rows.map(row => row.score).filter(Number.isFinite)
-    return { id, rows, rotatedAt: rotatedAt ?? null, peak: scores.length ? Math.max(...scores) : null,
+    return { id, rows, rotatedAt: rotatedAt ?? null, peak,
       endScore: null }
   })
   const current = sessions.find(session => session.id === home.sessionId)
@@ -190,7 +194,7 @@ export function registerSessionPressure(ctx, root) {
   async function cachedAnalysis(id) {
     try {
       const value = JSON.parse(await fs.readFile(join(cacheDir, encodeURIComponent(id) + '.json'), 'utf8'))
-      return value.version === 10 ? value : null
+      return value.version === 11 ? value : null
     } catch { return null }
   }
 
@@ -218,7 +222,7 @@ export function registerSessionPressure(ctx, root) {
         lastRequest: lastRecordedRequest(added, prior?.checkpoint.route, prior?.result.lastRequest) }
       await fs.mkdir(cacheDir, { recursive: true })
       await writeAtomic(join(cacheDir, encodeURIComponent(id) + '.json'), JSON.stringify({
-        version: 10, cursor: snapshot.cursor, length: events.length, footer: footer(events.at(-1)), checkpoint, result,
+        version: 11, cursor: snapshot.cursor, length: events.length, footer: footer(events.at(-1)), checkpoint, result,
       }))
       return result
     } catch {
@@ -548,9 +552,10 @@ export function registerSessionPressure(ctx, root) {
     return mutateJson(file, async () => {
       if ((await readHome()).sessionId !== id) return
       const state = await read()
-      state.compactions = { ...state.compactions, [id]: { before: before.tokens, after: point.tokens } }
+      const pair = { before: before.tokens, after: point.tokens, id: compactionId }
+      state.compactions = { ...state.compactions, [id]: pair }
       state.compactionPairs ??= {}
-      state.compactionPairs[id] = { ...state.compactionPairs[id], [event.seq]: state.compactions[id] }
+      state.compactionPairs[id] = { ...state.compactionPairs[id], [event.seq]: pair }
       await fs.mkdir(dir, { recursive: true })
       await writeAtomic(file, JSON.stringify(state))
     })
@@ -688,7 +693,32 @@ export function registerSessionPressure(ctx, root) {
       const medianPoint = nearestCurve ? { turn: nearestCurve.turn, pct: nearestCurve.pct, n: nearestCurve.n } : null
       const interruptedRounds = (await readInterrupted(currentId)).length
       // 压缩记录只来自宿主事件流；别的压缩插件不共享数据（2026-11-18 用户 m03969）。
-      const compactionCount = Object.keys(state.compactionPairs?.[currentId] ?? {}).length
+      // 次数用分析结果里的「成功结束」，没有分析结果才退回 tokenMeter 配对数：
+      // 没装 tokenMeter 时配对会漏计，压过也会显示 0 次（2026-11-29，外部报告 B8）。
+      const compactionCount = Number.isFinite(current.compactionEvents?.succeeded)
+        ? current.compactionEvents.succeeded
+        : Object.keys(state.compactionPairs?.[currentId] ?? {}).length
+      // 最近一次压缩（2026-11-29，外部报告 B8）：
+      //   · 压掉几条、多少 Token：`compaction/summary` 的原值，能直接标；
+      //   · 压缩后剩多少：只有 tokenMeter 在同一个 compactionId 的开始/结束边界量到过，
+      //     才算「量到」（配对按 id 认，不拿最新一对硬凑）；
+      //   · 没有配对时，给「压缩后第一轮开头的请求输入」当代理值，并在文案里说清
+      //     它含了那一轮新说的话，不是净剩下的 Token。
+      const comp = current.compaction ?? null
+      const pair = comp?.id
+        ? Object.values(state.compactionPairs?.[currentId] ?? {}).find(item => item?.id === comp.id) ?? null
+        : null
+      const nextRow = comp?.seq != null
+        ? (current.rows ?? []).find(row => Number.isSafeInteger(row.metrics?.requestSeq) && row.metrics.requestSeq > comp.seq)
+        : null
+      const lastCompaction = comp && comp.summaries > 0
+        ? { id: comp.id ?? null, at: comp.at ?? null, manual: comp.manual === true,
+          count: Number.isSafeInteger(comp.shadowedCount) ? comp.shadowedCount : null,
+          shadowed: Number.isFinite(comp.shadowed) ? comp.shadowed : null,
+          before: pair?.before ?? null, after: pair?.after ?? null,
+          retained: pair && pair.before > 0 && Number.isFinite(pair.after) ? pair.after / pair.before : null,
+          nextInput: nextRow ? { turn: nextRow.turn, tokens: nextRow.metrics?.firstInput ?? null } : null }
+        : null
       const selectedHistory = history.filter(row => row.selected && !row.current)
       const pendingCount = history.filter(row => row.status === 'pending' || pending.get(row.id)?.titleOnly).length
       const analyzedCount = selectedHistory.filter(row => row.status === 'analyzed').length
@@ -700,7 +730,7 @@ export function registerSessionPressure(ctx, root) {
       if (comparison) {
         try { await saveDiagnostic(currentDiagnostic) } catch { comparison.saveFailed = true }
       }
-      return { ...view, compositeAverage, updatedAt: Date.now(), availability: current.status, historyCurve, medianPoint, interruptedRounds, compactionCount, lastRequest: current.lastRequest, load: buildSessionLoad(current, partial ? [] : loadHistory, null, referenceRounds),
+      return { ...view, compositeAverage, updatedAt: Date.now(), availability: current.status, historyCurve, medianPoint, interruptedRounds, compactionCount, lastCompaction, lastRequest: current.lastRequest, load: buildSessionLoad(current, partial ? [] : loadHistory, null, referenceRounds),
         usage: { structurePressure: structurePressureInputs(current), requestBurden: requestBurdenInputs(current.rows ?? [], current.lastRequest?.contextWindow ?? null),
           amplificationHistory, dictionary, comparison, latest: current.latest, burden: current.burden?.slice(0, 10),
           retentionComplete: current.retentionComplete, toolResults: current.toolResults ?? [],

@@ -16,7 +16,17 @@ import type { DEFAULTS } from './settings.js'
 // 1. 事件流契约（schema.js）
 // ============================================================================
 
-export type HerEventType = 'utterance' | 'revise' | 'reunion' | 'narration' | 'refusal' | 'dream'
+export type HerEventType =
+  | 'utterance'
+  | 'revise'
+  | 'reunion'
+  | 'narration'
+  | 'refusal'
+  | 'dream'
+  | 'person_add'
+  | 'person_alias'
+  | 'person_merge'
+  | 'person_drop'
 
 export type SystemOnlyEventType =
   | 'seed'
@@ -36,7 +46,7 @@ export type EventType = HerEventType | SystemOnlyEventType
 
 export type EventScene = 'desk' | 'private' | 'group'
 
-export type EventFlag = 'selfmod' | 'unrecorded' | 'weak' | 'truncated' | 'uncommitted' | 'anchored'
+export type EventFlag = 'selfmod' | 'unrecorded' | 'weak' | 'truncated' | 'uncommitted' | 'anchored' | 'digest' | 'relay'
 
 export type EventVerdict = 'confirmed' | 'refuted' | 'refined' | null
 
@@ -125,6 +135,8 @@ export interface GrantEvent extends FishEventBase {
 export interface HeardEvent extends FishEventBase {
   type: 'heard'
   re?: string
+  via?: string
+  room?: string
 }
 
 export interface AbsenceEvent extends FishEventBase {
@@ -329,6 +341,7 @@ export interface DerivedSelf {
   spokenSinceSeen: boolean
   heardSinceWake: boolean
   lastReunion: { at: string; text: string } | null
+  sharedSession?: boolean
 }
 
 // ============================================================================
@@ -449,6 +462,16 @@ export interface ObserveStatusPayload {
   running: boolean
 }
 
+/**
+ * 「判断漂移」那三个体检值（2026-12-04，issue #184）：只在设置页的「状态」页签看得见，
+ * 所以从 /state 拆到 /quality，由页签懒取，不再跟着首屏一起算。
+ */
+export interface ObserveQualityPayload {
+  stability: Record<string, any> & { band: string }
+  consistency: Record<string, any>
+  novelty: Record<string, any>
+}
+
 export interface ObserveStatePayload {
   day: number
   growthDays: number
@@ -479,12 +502,14 @@ export interface ObserveStatePayload {
     meta: number
     noise: number
   }
-  quality: Record<string, any>
   rules: any
   pending: { id: string; rule?: string; title: string; text: string; day: number | null } | null
   grants: any
+  /** 观测站（lib/webui/）开着没有：false 时连 /dsh-fish-webui 都不会注册（2026-12-04）。 */
+  webui: { enabled: boolean }
   config: {
     window: TimeWindow
+    windows: TimeWindow[]
     wakesPerDay: FishConfig['wakesPerDay']
     daily: FishConfig['daily']
     diary: { enabled: boolean; visible: boolean }

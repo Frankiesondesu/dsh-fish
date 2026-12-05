@@ -50,6 +50,81 @@ export async function backupDirFor(root = rootDir(), now = new Date()) {
 }
 
 /** 状态库里大概有什么（给确认框显示"你将封存这些东西"） */
+/**
+ * 这一局是从哪一刻开始的（2026-12-01，外部反馈）。
+ *
+ * 重开一局搬走的是状态库，搬不走**宿主那边的会话记录**：旧会话只是被归档，原文还在。
+ * 于是有两种「旧话漏进新一局」：
+ *   ① 旧会话被重新认回来（桥拿着老 sessionId 继续投、或者从「已归档」放回来），
+ *      新鱼一睁眼就在一段旧对话里；
+ *   ② 交接页从 talk-recent.json 里把重开之前的原话又摆了出来。
+ * 这份戳记就是「这一局的第一天」：交接页只摆它之后的话，认领与投递拒绝它之前建的会话。
+ * 文件写在新状态库里（随重开重建），不进 backups 的恢复面。
+ */
+export const RESET_MARK = 'reset.json'
+
+/** 戳记文件的绝对路径。 */
+export function resetMarkPath(root = rootDir()) {
+  return join(paths(root).root, RESET_MARK)
+}
+
+/** 读这一局的戳记；没有（老档、或从没重开过）就返回 null。 */
+export async function readResetMark(root = rootDir()) {
+  try {
+    const raw = await readFile(resetMarkPath(root), 'utf8')
+    const o = JSON.parse(raw)
+    return o && typeof o === 'object' ? o : null
+  } catch {
+    return null
+  }
+}
+
+/** 合并着写这份戳记；写不进去也不抛（重开本身已经成功了）。 */
+export async function writeResetMark(root = rootDir(), patch = {}) {
+  const prev = (await readResetMark(root)) ?? {}
+  const next = { ...prev, ...patch }
+  try {
+    await mkdir(paths(root).root, { recursive: true })
+    await writeFile(resetMarkPath(root), JSON.stringify(next, null, 2), 'utf8')
+    return next
+  } catch {
+    return prev
+  }
+}
+
+/**
+ * 记下一批「这一局之前建出来的会话」，之后不许再认。
+ *
+ * 只记 id，不记内容：宿主那边的原文由 `lib/retire.js` 负责归档，插件这边只需知道
+ * 「这几条不是新鱼的房间」——桥拿着老 id 再投、或者有人从「已归档」里放回来，
+ * 认领判据直接拒掉，她就不会凭空多出一段旧记忆。
+ * @param {string} root
+ * @param {string[]} ids
+ */
+export async function markRetired(root = rootDir(), ids = []) {
+  const clean = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x ?? '').trim()).filter(Boolean))]
+  if (!clean.length) return (await readResetMark(root)) ?? null
+  const prev = (await readResetMark(root)) ?? {}
+  const old = Array.isArray(prev.retired) ? prev.retired.map(String) : []
+  const next = [...new Set([...old, ...clean])].slice(-500)
+  return writeResetMark(root, { retired: next })
+}
+
+/** 戳记里那一批已退役的会话 id（启动时灌给认领判据）。 */
+export async function retiredSessionIds(root = rootDir()) {
+  const m = await readResetMark(root)
+  return Array.isArray(m?.retired) ? m.retired.map(String) : []
+}
+
+/**
+ * 这一局的起点（毫秒）。没有戳记时返回 0——老档没有「新一局」这回事，
+ * 所有旧东西照旧摆出来，不能因为升级就突然把她的话全藏了。
+ */
+export async function resetEpoch(root = rootDir()) {
+  const m = await readResetMark(root)
+  const t = Date.parse(String(m?.at ?? ''))
+  return Number.isFinite(t) ? t : 0
+}
 export async function describeState(root = rootDir()) {
   const p = paths(root)
   const out = { exists: false, events: 0, diaries: 0, reports: 0, hasHome: false, bytes: 0 }
@@ -112,13 +187,17 @@ async function carryKeys(from, root, log) {
 }
 
 /**
- * 执行重置。返回 { ok, movedTo, why?, carried? }。
+ * 执行重置。返回 { ok, movedTo, code?, why?, carried? }。
  *
  * 顺序很关键：
  *   ① 先把「封存目录」的父目录建好；
  *   ② rename 整个状态库过去（同盘 → 原子、瞬间、不占额外空间）；
  *   ③ rename 失败（跨盘 / 被占用）→ **立刻中止**并把可能的半成品状态说清楚；
  *   ④ 成功后由调用方（或下次启动）重新 seed。
+ *
+ * 2026-11-28（外部报告）：失败时为什么也把 `code` 带回去 —— 设置页要把
+ * 「这一刻有文件正被读写（EPERM）」和「跨盘（EXDEV）」分开说，只说一句
+ * 「有文件正被占用」时用户不知道是该关窗口、还是该等一等。
  */
 export async function resetAll(root = rootDir(), opts = {}) {
   const target = await backupDirFor(root, opts.now ?? new Date())
@@ -141,6 +220,8 @@ export async function resetAll(root = rootDir(), opts = {}) {
     // 现在不需要了——「这一局是不是接别人养的」只由事件流里那条 meta 决定，
     // 而事件流整体被 rename 走了，新的一局天生没有那条记录（用户 m03769 的要求：
     // 豁免必须来自导入动作本身，不能是能被备份/恢复搬运的状态）。
+    // 2026-12-01：顺手把「这一局从哪一刻开始」钉下来（交接页与认领判据都靠它）。
+    await writeResetMark(p.root, { at: new Date().toISOString(), movedTo: target })
     return { ok: true, movedTo: target, why: '', carried: CARRIED }
   } catch (err) {
     // EPERM / EXDEV / EBUSY：一般是文件被占用（服务还开着）或跨盘
@@ -149,7 +230,7 @@ export async function resetAll(root = rootDir(), opts = {}) {
       code === 'EXDEV'
         ? '状态库和备份不在同一个盘，没法整体搬走'
         : code === 'EBUSY' || code === 'EPERM'
-          ? '有文件正被占用，先把这个窗口关掉再试'
+          ? `这一刻有文件正被读写，没搬成（${code}）。等一下再点；或者关掉 DSH 再打开——下次启动时它会自己搬。`
           : String(err?.message ?? err)
     // 尝试跨盘兜底：先复制再删——但只在确实没有半成品时做
     if (code === 'EXDEV') {
@@ -158,11 +239,12 @@ export async function resetAll(root = rootDir(), opts = {}) {
         const { rm } = await import('node:fs/promises')
         await rm(p.root, { recursive: true, force: true })
         await carryKeys(target, p.root, opts.log)
+        await writeResetMark(p.root, { at: new Date().toISOString(), movedTo: target })
         return { ok: true, movedTo: target, why: '跨盘，已复制后清空', carried: CARRIED }
       } catch (err2) {
-        return { ok: false, movedTo: '', why: `复制也失败了：${String(err2?.message ?? err2)}` }
+        return { ok: false, code: String(err2?.code ?? code), movedTo: '', why: `复制也失败了：${String(err2?.message ?? err2)}` }
       }
     }
-    return { ok: false, movedTo: '', why: hint }
+    return { ok: false, code, movedTo: '', why: hint }
   }
 }

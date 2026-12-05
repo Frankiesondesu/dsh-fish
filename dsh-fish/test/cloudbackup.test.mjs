@@ -335,6 +335,35 @@ test('本地那份被清掉了：说清楚，别报一个看不懂的错', async
   }
 })
 
+test('部分目标成功后，失败目标仍按备份文件名补送；老队列显示名也能恢复', async () => {
+  const root = makeRoot()
+  const remote = mkdtempSync(join(tmpdir(), 'dsh-fish-retry-'))
+  try {
+    await runAutoBackup(root, { now: new Date('2026-11-14T07:00:00Z') })
+    const blocker = join(remote, 'blocked')
+    writeFileSync(blocker, 'x')
+    const good = { ...FOLDER(join(remote, 'good')), id: 'good', name: 'good target' }
+    const bad = { ...FOLDER(join(blocker, 'bad')), id: 'bad', name: 'display-name' }
+    setCloud(root, { enabled: true, encrypt: false, targets: [good, bad] })
+    const now = new Date('2026-11-14T08:00:00Z')
+    const first = await runCloudBackup(root, { now, force: true })
+    assert.equal(first.ok, true)
+    const queue = JSON.parse(readFileSync(queuePath(root), 'utf8'))
+    assert.equal(queue.items.bad.backupName, first.name)
+    assert.notEqual(queue.items.bad.name, bad.name)
+    rmSync(blocker)
+    mkdirSync(blocker)
+    assert.deepEqual(await drainQueue(root, { now: new Date(now.getTime() + 60_001) }), { tried: 1, ok: 1 })
+    assert.ok(existsSync(join(blocker, 'bad', first.name)))
+    writeFileSync(queuePath(root), JSON.stringify({ items: { bad: { name: 'display-name', tries: 1, nextAt: now.toISOString() } } }))
+    assert.deepEqual(await drainQueue(root, { now: new Date(now.getTime() + 120_001) }), { tried: 1, ok: 1 })
+    assert.deepEqual(JSON.parse(readFileSync(queuePath(root), 'utf8')).items, {})
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(remote, { recursive: true, force: true })
+  }
+})
+
 /* ───────────────────── 失败队列与退避 ───────────────────── */
 
 test('BACKOFF_MS 递增，最后一级不再涨', () => {

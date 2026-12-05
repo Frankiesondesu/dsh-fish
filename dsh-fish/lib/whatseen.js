@@ -194,7 +194,8 @@ export function glancedItems(events, dk) {
  * 便条有没有念过它（`digest:` 账）。念过的剔掉，没念过的一直排着，
  * 排到哪天念到为止——这就是一个队列，不是一段窗口。
  *
- * 顺序照事件流（先翻到的先念），同一条只留第一份展示信息。
+ * 顺序照事件流（先翻到的先念），同一条只留第一份展示信息。每一条带 `at`（第一次出现的
+ * 时间戳），手动整理拿它按最近优先重排——队列本身不替调用方决定顺序（2026-12-05，issue #208）。
  */
 export function pendingGlances(events = [], { now = Date.now(), days = DIGEST_REMEMBER_DAYS } = {}) {
   const span = Math.max(1, Number(days) || DIGEST_REMEMBER_DAYS) * DAY_MS
@@ -219,26 +220,35 @@ export function pendingGlances(events = [], { now = Date.now(), days = DIGEST_RE
     if (got) judged.add(got.bvid)
   }
   const said = digestMentioned(events, { now, days })
+  // 手动整理清掉的那批（2026-12-05，issue #208）：写过 `browse-expired:` 就不再回队列。
+  const expiredNow = expiredSet(events)
 
   const index = new Map()
+  // 每条第一次出现的时间（2026-12-05，issue #208）：手动整理要按「最近优先」排，
+  // 队列本身仍照事件流走，排序由调用方决定。
+  const atOf = new Map()
   const order = []
-  const add = (bvid, info) => {
+  const add = (bvid, info, at) => {
     const b = String(bvid ?? '')
     if (!b) return
-    if (!index.has(b)) index.set(b, info ?? {}) // 先到先得：同一 BV 只留第一份展示信息
+    if (!index.has(b)) {
+      index.set(b, info ?? {}) // 先到先得：同一 BV 只留第一份展示信息
+      atOf.set(b, at ?? 0)
+    }
     if (!order.includes(b)) order.push(b)
   }
+  const tsOf = (e) => Date.parse(e?.ts ?? '') || 0
 
   for (const e of events ?? []) {
     if (e?.type !== 'meta' || !inSpan(e)) continue
     const got = parseBrowseLine(e.text) // 不传 dk：认行内自带的日期，跨天也算
     if (!got) continue
-    for (const it of got.arr) add(it?.bvid, it)
+    for (const it of got.arr) add(it?.bvid, it, tsOf(e))
   }
   for (const e of events ?? []) {
     if (e?.type !== 'meta' || !inSpan(e)) continue
     const got = parseLookLine(e.text)
-    if (got) add(got.bvid, got.info)
+    if (got) add(got.bvid, got.info, tsOf(e))
   }
 
   const handed = new Set()
@@ -248,18 +258,36 @@ export function pendingGlances(events = [], { now = Date.now(), days = DIGEST_RE
     if (got) handed.add(got.bvid)
   }
 
+  // 哪几条摆到过她面前（2026-11-23）：她自己用 bili_look 翻到的记 `looked:` / `look:`；
+  // 安静刷只记 `browse:` / `browsed:`，那一趟她一个字没看见（见 browse.js 的 browsedBvids）。
+  // 便条和「翻一翻」靠这个分开说「你之前翻到过的」和「后台刷到的」。不分窗口，哪天摆到过都算。
+  // 0.9.5 的安静刷还记过 `looked:`（0.9.6 起才改成 `browsed:`），那几条会被算成摆到过——说法和原来一样。
+  const mine = new Set()
+  for (const e of events ?? []) {
+    if (e?.type !== 'meta') continue
+    const t = String(e.text ?? '')
+    if (t.startsWith('looked:')) {
+      mine.add(t.slice(7).trim().split(/\s+/)[0])
+      continue
+    }
+    const got = parseLookLine(t)
+    if (got) mine.add(got.bvid)
+  }
+
   const out = []
   for (const b of order) {
-    if (watched.has(b) || judged.has(b) || said.has(b)) continue
+    if (watched.has(b) || judged.has(b) || said.has(b) || expiredNow.has(b)) continue
     const it = index.get(b) ?? {}
     out.push({
       bvid: b,
+      at: atOf.get(b) ?? 0,
       title: String(it.title ?? '').slice(0, 120),
       up: String(it.up ?? '').slice(0, 60),
       duration: num(it.duration),
       view: num(it.view),
       url: videoUrl(b),
       handed: handed.has(b),
+      mine: mine.has(b),
       how: 'glance',
     })
   }
@@ -276,6 +304,9 @@ export function pendingGlances(events = [], { now = Date.now(), days = DIGEST_RE
  * 只数**从来没念过、也没看过画面**的：念过的、看过的都不算「没摆出来」。
  * 已经在当前队列里的也不算（同一条会被新旧两次 `browse:` 各记一遍）。
  *
+ * 2026-12-05（issue #208）：`look:` 也算进来了——她后来自己翻到过、又没判过的那些，
+ * 掉出窗外同样是「没摆出来」。手动整理清掉的那批（`browse-expired:`）不再数。
+ *
  * 返回一个数，不是列表——这一批用完就完了，除了一句人话之外没有别的去处。
  */
 export function staleGlances(events = [], { now = Date.now(), days = DIGEST_REMEMBER_DAYS } = {}) {
@@ -285,6 +316,7 @@ export function staleGlances(events = [], { now = Date.now(), days = DIGEST_REME
   const watched = new Set()
   const judged = new Set()
   const said = new Set()
+  const expiredNow = new Set()
   const fresh = new Set()
   const stale = new Set()
 
@@ -294,28 +326,91 @@ export function staleGlances(events = [], { now = Date.now(), days = DIGEST_REME
     const dig = parseDigestLine(e.text)
     if (dig) { for (const b of dig.ids) said.add(b) }
 
+    const exp = parseExpiredLine(e.text)
+    if (exp) { for (const b of exp) expiredNow.add(b) }
+
     const wat = parseWatchedLine(e.text)
     if (wat) watched.add(wat.bvid)
 
     const jud = parseJudgedLine(e.text)
     if (jud) judged.add(jud.bvid)
 
-    const got = parseBrowseLine(e.text) // 不传 dk：跨天都算
-    if (!got) continue
     const at = Date.parse(e?.ts ?? '') || 0
     const bag = at >= floor && at <= now ? fresh : stale
-    for (const it of got.arr) {
-      const b = String(it?.bvid ?? '')
-      if (b) bag.add(b)
+
+    const got = parseBrowseLine(e.text) // 不传 dk：跨天都算
+    if (got) {
+      for (const it of got.arr) {
+        const b = String(it?.bvid ?? '')
+        if (b) bag.add(b)
+      }
     }
+    const lok = parseLookLine(e.text)
+    if (lok) bag.add(lok.bvid)
   }
 
   let n = 0
   for (const b of stale) {
-    if (fresh.has(b) || watched.has(b) || judged.has(b) || said.has(b)) continue
+    if (fresh.has(b) || watched.has(b) || judged.has(b) || said.has(b) || expiredNow.has(b)) continue
     n += 1
   }
   return n
+}
+
+/**
+ * 窗外那批「还没摆过」的 BV 号（2026-12-05，issue #208）。
+ *
+ * 便条与自动整理只看最近 `days` 天；手动整理是「把积压一次清掉」，所以它跑完
+ * 要把窗外这批记一笔 `browse-expired:`，让它们彻底退出——不占额度、不进
+ * `staleGlances` 的那句「还有 N 条」，也不至于永远吊在那儿。
+ *
+ * 事件流只追加：这里只是**返回名单**，写不写、写成哪一行，由调用方决定。
+ *
+ * @returns {string[]}
+ */
+export function expiredGlances(events = [], { now = Date.now(), days = DIGEST_REMEMBER_DAYS } = {}) {
+  const span = Math.max(1, Number(days) || DIGEST_REMEMBER_DAYS) * DAY_MS
+  const floor = now - span
+
+  const watched = new Set()
+  const judged = new Set()
+  const expiredNow = new Set()
+  const fresh = new Set()
+  const stale = new Set()
+
+  for (const e of events ?? []) {
+    if (e?.type !== 'meta') continue
+    const exp = parseExpiredLine(e.text)
+    if (exp) { for (const b of exp) expiredNow.add(b) }
+
+    const wat = parseWatchedLine(e.text)
+    if (wat) watched.add(wat.bvid)
+
+    const jud = parseJudgedLine(e.text)
+    if (jud) judged.add(jud.bvid)
+
+    const at = Date.parse(e?.ts ?? '') || 0
+    const bag = at >= floor && at <= now ? fresh : stale
+
+    const got = parseBrowseLine(e.text)
+    if (got) {
+      for (const it of got.arr) {
+        const b = String(it?.bvid ?? '')
+        if (b) bag.add(b)
+      }
+    }
+    const lok = parseLookLine(e.text)
+    if (lok) bag.add(lok.bvid)
+  }
+  // 念过的按「永远」算：一条念过的老视频不该因为滑出队列又被标成过期。
+  const said = digestMentioned(events, { now, days: Infinity })
+
+  const out = []
+  for (const b of stale) {
+    if (fresh.has(b) || watched.has(b) || judged.has(b) || said.has(b) || expiredNow.has(b)) continue
+    out.push(b)
+  }
+  return out
 }
 
 /** 他今天递过来、她一眼都没看的（`hand:` 里不在上面两档的） */
@@ -368,9 +463,38 @@ export function parseDigestLine(text) {
   return { dk, ids }
 }
 
-/** 最近 `days` 天里，便条提过哪些 BV 号。 */
-export function digestMentioned(events = [], { now = Date.now(), days = DIGEST_REMEMBER_DAYS } = {}) {
+/**
+ * `browse-expired: BV1xx… BV1yy…` —— 手动整理清掉的、窗外那批（2026-12-05，issue #208）。
+ *
+ * 为什么要有这一行：`pendingGlances()` 的窗口一收，一个月前的 `look:` 就掉出窗外；
+ * 可事件流里那条 `look:` 还在，窗口一放宽（或者哪天有人把 `pendingDays` 调大）它
+ * 就会重新冒出来。记一笔「已经清过」，等于把决定留在账上，不用回头改配置。
+ *
+ * 不带日期：这是「以后都不提了」，不是一个按天翻新的口径。
+ */
+export const EXPIRED_PREFIX = 'browse-expired:'
+
+/** → BV 号数组；不是这一行返回 null。 */
+export function parseExpiredLine(text) {
+  const t = String(text ?? '')
+  if (!t.startsWith(EXPIRED_PREFIX)) return null
+  const ids = t.slice(EXPIRED_PREFIX.length).trim().split(/\s+/).filter((b) => /^BV[0-9A-Za-z]{10}$/.test(b))
+  return ids.length ? ids : null
+}
+
+/** 全流程通用的「已经清掉了」集合（不按窗口：清过就是清过）。 */
+function expiredSet(events = []) {
   const out = new Set()
+  for (const e of events ?? []) {
+    if (e?.type !== 'meta') continue
+    const ids = parseExpiredLine(e.text)
+    if (ids) for (const b of ids) out.add(b)
+  }
+  return out
+}
+
+/** 最近 `days` 天里，便条提过哪些 BV 号。 */
+export function digestMentioned(events = [], { now = Date.now(), days = DIGEST_REMEMBER_DAYS } = {}) {  const out = new Set()
   const floor = now - Math.max(0, Number(days) || 0) * DAY_MS
   for (const e of events ?? []) {
     if (e?.type !== 'meta') continue

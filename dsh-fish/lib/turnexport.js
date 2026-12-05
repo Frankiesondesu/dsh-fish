@@ -22,9 +22,11 @@ import { join } from 'node:path'
 import { rootDir, paths, readEvents, writeAtomic } from './store.js'
 import { loadConfig } from './settings.js'
 import { deriveSelf } from './derive.js'
-import { buildSections, assembleWithPlan, SELF_DOC_BUDGET } from './persona.js'
+import { isSharedSession } from './shared.js'
+import { buildSections, assembleWithPlan, SELF_DOC_BUDGET, worldBeliefsOf, shownCount } from './persona.js'
+import { basisText } from './basis.js'
 import { selfDocPath, writeSelfDoc, continuityOf } from './selfdoc.js'
-import { pronounOf } from './pronoun.js'
+import { ownerWordOf } from './pronoun.js'
 
 const pad = (n) => String(n).padStart(2, '0')
 
@@ -59,14 +61,18 @@ export async function writeTurnExport(root = rootDir(), now = new Date()) {
 
     const { events } = await readEvents(root)
     const { config } = await loadConfig(root)
-    const model = deriveSelf(events, { growthDays: config.growthDays })
+    const model = deriveSelf(events, {
+      growthDays: config.growthDays,
+      owner: config.owner,
+      sharedSession: isSharedSession(config, events),
+    })
     const sections = buildSections(model, {
       budget: config?.memory?.docBudget,
       shown: config?.memory?.beliefsShown,
       sleepKeep: config?.memory?.sleepKeep,
       echo: config?.memory?.echo !== false,
       anchor: config?.chat?.anchor === true,
-      pronoun: pronounOf(config),
+      pronoun: ownerWordOf(config), // 明写了 owner.slotName 就填它
       continuity: await continuityOf(root, now.getTime(), events),
       // 导进来的这一位跳过我方那两条提示词禁令（与 writeSelfDoc 同一判定：只看 model）
       withBans: model?.persona?.imported !== true,
@@ -75,10 +81,78 @@ export async function writeTurnExport(root = rootDir(), now = new Date()) {
     const budget = Number(config?.memory?.docBudget ?? SELF_DOC_BUDGET)
     const plan = assembleWithPlan(sections, budget)
     const dropped = plan.plan.filter((s) => !s.kept)
+    const shrunk = plan.plan.filter((s) => s.shrunk)
 
+    // ---- 每段去了哪（2026-11-28，外部报告 P1-7）----
+    // 原来结果列只有三态，「长版放不下、换了短版」被显示成「保留」——
+    // 于是「本来 412 字，被压成 60 字的指针版」看起来和完整保留一模一样。
+    // 这里拆成四态，并多一列「账」：这一段是靠哪几条事件撑起来的。
+    const outcome = (s) => {
+      if (s.keep) return '核心（必留）'
+      if (!s.kept) return '**裁掉**'
+      if (s.shrunk) return `退短版（原 ${s.was ?? '?'} 字 → 现 ${s.chars} 字）`
+      return '完整'
+    }
+    // 「账」列只报她真读到的量：有 lines 就用 lines（那几行），
+    // 否则有 id 就写段名（说明这一段是通的，只是不按条数算）。都没有就写 `—`。
+    const ledger = (s) => {
+      if (!s.kept) return '—'
+      const id = String(s.id ?? '')
+      if (!id) return '—'
+      if (Number.isFinite(Number(s.lines)) && Number(s.lines) > 0) return `\`${id}\` ${s.lines} 条`
+      return `\`${id}\``
+    }
     const rows = plan.plan
-      .map((s) => `| ${s.label} | ${s.chars} | ${s.keep ? '核心（必留）' : s.kept ? '保留' : '**裁掉**'} |`)
+      .map((s) => `| ${s.label} | ${s.chars} | ${outcome(s)} | ${ledger(s)} |`)
       .join('\n')
+
+    // ---- 判断的来路（2026-12-03，用户 m04463）----
+    // 导出是给外人看的：她这一轮读到的三条判断，是从哪儿来的？
+    //
+    // 为什么要把「哪天写下的」和「来源」摆在一起：判断行本身只有内容和
+    // `（12-02）` 这样的日期，读的人分不清那是她亲眼见的，还是别人转述、
+    // 评论区看来的。听说的被印成知道的，是这份导出最容易误导的一处。
+    //
+    // 只列她**真读到**的那几条：这一段被预算挤掉时，一条都不列——列出来
+    // 反而会让人以为她脑子里有这些。来源为空的**不补「没说来源」**：
+    // 多数判断本来就来自亲眼所见，每行挂一句是噪声。
+    const shownJudgments = (() => {
+      const kept = plan.plan.some((s) => String(s.id ?? '') === 'beliefs' && s.kept && Number(s.lines) > 0)
+      if (!kept) return null
+      return worldBeliefsOf(model).slice(0, shownCount(config?.memory?.beliefsShown))
+    })()
+    const mmddOf = (b) => {
+      const t = Date.parse(String(b?.since ?? ''))
+      if (!Number.isFinite(t)) return ''
+      const d = new Date(t)
+      return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    }
+    const judgmentSection = (() => {
+      if (shownJudgments === null) {
+        return [
+          '## 判断的来路',
+          '',
+          '这一轮「你自己说过的话」整段被预算挤掉了——她一条判断都没读到。',
+          '',
+        ]
+      }
+      if (!shownJudgments.length) {
+        return ['## 判断的来路', '', '她还没有自己的判断。', '']
+      }
+      return [
+        '## 判断的来路',
+        '',
+        '她这一轮真读到的判断，都在下面。括号里是「哪天写下的」；有来源的会另外标出来。',
+        '「听人转述的」「别人写的字」这类，说明这句话不是她亲眼见的。',
+        '',
+        ...shownJudgments.map((b) => {
+          const stamp = mmddOf(b)
+          const src = basisText(b?.basis)
+          return `- ${b.text}${stamp ? `（${stamp} 那天写下的）` : ''}${src ? ` · 来源：${src}` : ''}`
+        }),
+        '',
+      ]
+    })()
 
     const md = [
       '# 这一轮，她读到的身份文档',
@@ -86,17 +160,26 @@ export async function writeTurnExport(root = rootDir(), now = new Date()) {
       `导出于 ${human(now)}（本机时间）。`,
       '',
       `**预算**：用了 ${plan.used} / ${plan.budget} 字；留下 ${plan.kept} 段，裁掉 ${dropped.length} 段。`,
+      ...(shrunk.length ? [`其中 ${shrunk.length} 段退成了短版。`] : []),
       '',
       '## 每段去了哪',
       '',
-      '| 段 | 字数 | 结果 |',
-      '| --- | --- | --- |',
+      '| 段 | 字数 | 结果 | 账 |',
+      '| --- | --- | --- | --- |',
       rows,
       '',
+      '四态的意思：**核心（必留）** = 字数再紧也不裁；**完整** = 整段塞进去了；',
+      '**退短版** = 这段有更短的版本，长版放不下时换了短版——她读到的是短那版，不是完整那段；',
+      '**裁掉** = 那几句她这一轮一个字都没看到（不是截断，是整段都没放进去）。',
+      '',
+      '「账」列是这一段的来路：`id` 是段表里的标识，后面的数字是这一段此刻带着几条。',
+      '写 `—` 的段是「通的、但不按条数算」或者「这一轮没进去」。',
+      '',
       dropped.length
-        ? '被裁掉的段是**整段不塞**，不是截断——那几句她这一轮完全没看到。'
+        ? '被裁掉的段不是截断——那几句她这一轮完全没看到。'
         : '这一轮没有段被裁掉：预算够，所有段都塞进去了。',
       '',
+      ...judgmentSection,
       '## 原文',
       '',
       '下面这一份和她这一轮读到的逐字相同（也就是 `她的身份.md` 本身）。',
@@ -116,6 +199,7 @@ export async function writeTurnExport(root = rootDir(), now = new Date()) {
       kept: plan.kept,
       total: plan.plan.length,
       dropped: dropped.map((s) => s.label),
+      shrunk: shrunk.map((s) => s.label),
     }
   } catch (e) {
     return { ok: false, why: String(e?.message || e), file }

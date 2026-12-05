@@ -14,8 +14,13 @@
  * 每一样都先看有没有在跑，已经在跑就跳过 —— 重复启动会抢端口，比不启动更麻烦。
  *
  * 用法：
- *   node launch.mjs          正常启动
+ *   node launch.mjs          正常启动（全部）
+ *   node launch.mjs --minimal 最小运行：只拉 DSH / LuckyLillia / QQ 桥，
+ *                             跳过话轮、全双工、查看器。够她在 QQ 上说话。
  *   node launch.mjs --check  只体检，不启动任何东西
+ *
+ * --minimal 仍走和全量一样的前置同步 / 后置备份钩子：它会拉起 DSH，
+ * DSH 一起来就写账本，那时再覆盖 ~/.dsh-fish 是边写边覆盖的事故。
  */
 
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
@@ -45,7 +50,15 @@ const ALIAS = {
   ll: 'll', luckylillia: 'll',
 }
 const TARGET = ONLY_ARG ? (ALIAS[ONLY_ARG] || ALIAS[ONLY_ARG.toLowerCase()] || '') : ''
-const want = (k) => !TARGET || TARGET === k
+
+// 最小运行（2026-11-30，用户要的「只起最基础那几样」）：DSH + LuckyLillia + 桥。
+// 只收起「她能不能在 QQ 上说话」这条链路上的三项，跳过话轮（ONNX 十几秒）、
+// 全双工（原型）、查看器（看板）——最小启动的整个意义就是别等那几样。
+// 三项仍按原来的顺序与守衞走（want 只是决定「这一趟要不要碰它」），
+// 启动前后钩子照跑：DSH 一起就会写账本，前置同步必须在它之前。
+const MINIMAL = process.argv.includes('--minimal')
+const MINIMAL_KEYS = new Set(['dsh', 'll', 'bridge'])
+const want = (k) => (MINIMAL ? MINIMAL_KEYS.has(k) : (!TARGET || TARGET === k))
 // restart.mjs 调这个脚本时传 --no-open：重启不该顺手弹一个浏览器窗口
 // （尤其「只重启桥」时，用户根本没要开查看器）
 const NO_OPEN = process.argv.includes('--no-open')
@@ -216,6 +229,13 @@ const report = []
 
 async function main() {
   // 参数写错就当场拒，别静默走「全部启动」——那是最容易误伤的一种失败
+  // --minimal 与单项不能同时给：want() 会以 MINIMAL 为准，单项会被静默忽略。
+  if (MINIMAL && TARGET) {
+    out('')
+    out('  ✗ --minimal 不能和单项一起给（它已经是固定的三项：DSH / LL / 桥）。')
+    out('')
+    process.exit(2)
+  }
   if (ONLY_ARG && !TARGET) {
     out('')
     out(`  ✗ 不认识「${ONLY_ARG}」。能单独启动的是这几项：`)
@@ -228,7 +248,8 @@ async function main() {
 
   out('')
   out('  她 · 一键启动')
-  if (TARGET) out(`  （只启动：${TARGET}）`)
+  if (MINIMAL) out('  （最小运行：DSH / LuckyLillia / QQ 桥）')
+  else if (TARGET) out(`  （只启动：${TARGET}）`)
   out('  ' + '─'.repeat(46))
 
   // 启动前记忆同步（2026-11-12）：必须在拉起任何服务**之前**跑。
@@ -398,7 +419,8 @@ async function main() {
 
   // 等一下，让 HTTP 服务起来再把浏览器打开
   await sleep(1200)
-  if (!NO_OPEN && (await portOpen(7788))) {
+  // 最小运行不开浏览器：查看器本来就没起，弹一个连不上的标签页只会误导。
+  if (!NO_OPEN && !MINIMAL && (await portOpen(7788))) {
     try {
       spawn('cmd', ['/c', 'start', '', VIEWER_URL], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
       out(`  ↗ 浏览器已打开 ${VIEWER_URL}`)
@@ -419,9 +441,13 @@ async function main() {
   out('  ' + '─'.repeat(46))
   for (const [k, v] of report) out(`  ${k.padEnd(12, ' ')} ${v}`)
   out('')
-  out('  查看器    ' + VIEWER_URL)
-  out('  语音两路  18766 话轮 / 18768 全双工（查看器「本机状态」可探活）')
-  out('            TTS 18767 已停用（从没接进任何链路，用了只赔启动时间）')
+  if (MINIMAL) {
+    out('  这套只含她能说话的三样；要看账本/状态就再点「全部启动」或单独起查看器。')
+  } else {
+    out('  查看器    ' + VIEWER_URL)
+    out('  语音两路  18766 话轮 / 18768 全双工（查看器「本机状态」可探活）')
+    out('            TTS 18767 已停用（从没接进任何链路，用了只赔启动时间）')
+  }
   out('  QQ 那条   QQ → 她；桥连上后日志在 bridge\\bridge.log')
   out('')
   out('  关掉：双击 一键关闭.cmd（或 node shutdown.mjs --check 先看清单）')

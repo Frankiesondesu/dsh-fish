@@ -133,6 +133,49 @@ async function collect(base) {
   return out
 }
 
+/**
+ * 只数文件、不逐件量大小。`readdir` 的目录项本身就带「是不是文件」，
+ * 少掉每条一次 `stat`——Windows 上那一次常被安全软件逐件扫，几千个文件就是十几秒。
+ * 数出来的是同一个数，只有大小得另算。
+ */
+async function countFiles(base) {
+  let n = 0
+  async function walk(dir) {
+    const entries = await fs.readdir(dir, { withFileTypes: true })
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name)) await walk(join(dir, e.name))
+        continue
+      }
+      if (e.isFile()) n += 1
+    }
+  }
+  try { await walk(base) } catch { /* 目录还不存在就等于 0 */ }
+  return n
+}
+
+/** 大小十分钟内信得过：搬一次家要十几秒，没必要每开一次设置页重量一遍。 */
+const SIZE_TTL_MS = 10 * 60 * 1000
+let sizeCache = { root: '', at: 0, bytes: 0 }
+let sizeJob = null
+
+/**
+ * 后台量一次大小（单飞，不挡请求）：量完写进缓存，下次打开设置页就是现成的。
+ * 同一个根同时只跑一份；失败就当 0，不往外抛。
+ */
+function sizeInBackground(root, base) {
+  if (sizeJob) return sizeJob
+  sizeJob = collect(base)
+    .then((list) => {
+      const bytes = list.reduce((n, f) => n + f.size, 0)
+      sizeCache = { root, at: Date.now(), bytes }
+      return bytes
+    })
+    .catch(() => 0)
+    .finally(() => { sizeJob = null })
+  return sizeJob
+}
+
 const EVENTS_REL = 'events.jsonl'
 /** 封住之后等这么久再量一次：让已经过了闸、正在落盘的那一条写完。 */
 const SETTLE_MS = 30
@@ -397,15 +440,31 @@ export async function rootMovedAway(root, { since = 0 } = {}) {
 }
 
 /** 现在住在哪、能不能立刻搬（给 GET /move 用）。 */
-export async function moveStatus(root = rootDir()) {
+/**
+ * 设置页「迁移」那张卡要的数字。
+ *
+ * 默认只数文件、不量大小（issue #184：几千个文件逐件 stat 在 Windows 上要十几秒，
+ * 这段时间磁盘被它占着，她回话也会跟着慢）。大小走缓存：十分钟内用过就直给，
+ * 过期了就在后台量一次，这一次先返回 `bytes: null` + `sizing: true`，前端写「正在量」。
+ * 传 `{ full: true }` 时仍走同步全量（`?full=1`，给「我就想现在看准数」用）。
+ */
+export async function moveStatus(root = rootDir(), { full = false } = {}) {
   const p = paths(root)
-  let files = 0
-  let bytes = 0
-  try {
-    const list = await collect(p.root)
-    files = list.length
-    bytes = list.reduce((n, f) => n + f.size, 0)
-  } catch { /* 目录还不存在就等于 0 */ }
+  const files = await countFiles(p.root)
+  let bytes = null
+  let sizing = false
+  if (full) {
+    try {
+      const list = await collect(p.root)
+      bytes = list.reduce((n, f) => n + f.size, 0)
+      sizeCache = { root: p.root, at: Date.now(), bytes }
+    } catch { bytes = 0 }
+  } else if (sizeCache.root === p.root && Date.now() - sizeCache.at < SIZE_TTL_MS) {
+    bytes = sizeCache.bytes
+  } else {
+    sizing = true
+    void sizeInBackground(p.root, p.root)
+  }
   return {
     root: p.root,
     locationFile: locationFile(),
@@ -413,6 +472,7 @@ export async function moveStatus(root = rootDir()) {
     moved: norm(p.root) !== norm(defaultRoot()),
     files,
     bytes,
+    sizing,
     relative: relative(homedirOrEmpty(), p.root) || '',
   }
 }

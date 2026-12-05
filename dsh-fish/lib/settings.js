@@ -12,7 +12,7 @@
 import { promises as fs } from 'node:fs'
 import { readConfig, writeConfig, paths, readJson, mutateJson, readEvents, appendEvent } from './store.js'
 import { deriveSelf } from './derive.js'
-import { normalizePronoun } from './pronoun.js'
+import { normalizePronoun, normalizeSlotName } from './pronoun.js'
 import { normalizeSelfPronoun } from './selfpronoun.js'
 // 请求节奏是 bili 客户端的模块级状态，由配置驱动（issue #5）。
 // 这里有 settings → bili 的单向依赖，bili.js 不反过来引 settings，不会成环。
@@ -69,7 +69,7 @@ export const DEFAULTS = {
   // 日记
   diary: {
     enabled: true,          // 她每天写不写日记
-    visible: false,         // **默认不给看**：用户 m00497 明确要一个开关决定
+    visible: false,         // 日记默认不可见，必须显式开启（用户 m00497：给一个开关决定，不默认摊开）。
     keepDays: 0,            // 0 = 永久保留
   },
 
@@ -106,14 +106,19 @@ export const DEFAULTS = {
   // 但首轮马上把会话的 preset 改回 `standard`——`presets.resolve('fish-home')`
   // 回落到默认值，工具面仍然是全量 37 个。所以这里**默认关闭**（空字符串），
   // 不写一个假装生效的名字。等宿主那侧打通再把默认值改回来。
-  //   preset  ：她那条会话用的 agent preset（宿主支持时生效；现在留空）
+  //   preset  ：她那条会话用的 agent preset（宿主支持时生效）。留空 = 建会话时
+  //             写明 `standard`（2026-12-04 起；以前留空等于跟宿主当前选中走，
+  //             宿主选 PTC 时工具面会被吃空）。要别的组合就写 preset 名。
   //   restrict：工具面收窄开关（2026-10-24 起用 agent.ctx.tools.restrict()，
   //             agent/created 里只关她一个 agent，不碰全局、不影响你自己的窗口）
   //   allow   ：额外放行的宿主工具名（白名单；空 = 只给她自己的那 7 个）
+  //   hints   ：白名单里那些工具的「什么时候想起它」（2026-12-05，issue #208）。
+  //             只影响身份文档里那几句处境，不改变能调什么——放行看 allow。
   tools: {
     preset: '',
     restrict: true,
     allow: [],
+    hints: {},
   },
 
   // 她主动说话（2026-10-30，用户 m04610；本机实验，只在 .dev 下生效）
@@ -162,11 +167,16 @@ export const DEFAULTS = {
     // 2026-11-07（用户 m00365）：恢复自动刷，但换了挂法——它不再挂在「醒来」上，
     // 而是自己按时间段走一趟（见 lib/scheduler.js 的 quietBrowse）：
     // 只取、只记账，不叫醒、不往这一轮的正文里塞十几条简介热评。
-    // 下一次醒来只带一行「今天你自己翻过 N 条（标题…）」，要看细节她自己调 bili_look。
+    // 下一次醒来只带一行便条，照实说是后台刷到的、不是她翻的（2026-11-23，见 browseDigestLine），
+    // 要看细节她自己调 bili_look。
     // 关掉这一项 = 不再自动替她逛；她想看的时候仍然可以自己调工具（那由 bili.enabled 管）。
     enabled: true,
     perDay: 1,              // 每天最多刷几次（0 = 从不）
     topN: 4,                // 一次看几条
+    // 自动整理往回看几天（2026-12-05，issue #208）。默认跟便条同一个口径（7 天）。
+    // 以前这条路径写着「永不过期」，于是她一个月前翻到、没判过的旧视频会重新被摆出来；
+    // 调大只是把窗口放宽，清掉的那批仍有 `browse-expired:` 记着（见 lib/whatseen.js）。
+    pendingDays: 7,
     // 阶段 1 每次轮换几个不同的分区排行（2026-10-27，用户 m00763：首批别只吃固定片单）
     rankingTids: 2,
     deepRead: 6,            // 每条深读几条热评
@@ -364,7 +374,7 @@ export const DEFAULTS = {
     // 的人，换窗口时只接得上最后四条，等于断在半句话上。这个数是给用户的
     // 一个旋钮：想接得长就往上调，不想让旧原话占上下文就往下调或写 0。
     // 单位是「轮」（一问一答算一轮），原文一句不改、不改写、不总结。
-    carry: 3,               // 换会话时带过去几轮原话（0 = 不带；2026-11-17 用户 m04639 从 4 改 3）
+    carry: 3,               // 换会话时带过去几轮原话（0 = 不带；2026-11-17，用户 m04639 从 4 改 3）
     // 单轮回复字数预算（2026-10-25 加）。
     //
     // 为什么这条不算「人格设置」：它描述的是**这一轮产出的预算**，不是「她是什么样的人」。
@@ -398,6 +408,17 @@ export const DEFAULTS = {
     // 为什么不做成默认只留最后一版：有人想留着东西长过来的样子，
     // 一旦内置成默认，这部分人就没有开关可以关掉（晴猫在 issue #176 的意见）。
     keepVersions: true,
+  },
+
+  // 「没查就说查过」的观察（2026-12-04，阿留的请示）
+  // 只记账，不改她的话：账落在事件流里（`meta claim:<日> unchecked <动词>`），
+  // 一周之后拿它数一数「这一轮一句话没查、却说查过了」到底有多少次。
+  // 为什么不是提醒、不是拦：那句已经说出去了，拦也拦不回来；而提醒会动她的话，
+  // 这与「话得是她的话」冲突（用户 m00130 拍板只做第一档）。
+  // 设置页不放控件，只进 /config 白名单：这是个用来评估「要不要做第二档」的观察开关，
+  // 开着一周、数清次数之后可能整个撤掉，不该变成用户长期维护的一个旋钮。
+  claim: {
+    unchecked: true,        // 观察「没查就说查过」（false = 整个不记）
   },
 
   // 房间（2026-11-05，用户 m00304）
@@ -454,9 +475,12 @@ export const DEFAULTS = {
     // 这是可选段：塞不下时整段丢，不挤核心段。归在 memory 组，
     // 不叫 persona——它管的是"摆什么给她自己看"，不是"她是什么样的人"。
     echo: true,
-    // 2026-11-12（用户 m01648 / m01650）：原来这里有一个「每月多问一次」的开关。
-    // 去掉了：现在月末那句收束是按本月真问过几次自动加的（`monthlyDue`），
-    // 开关没有可控制的东西——少一个旋钮。
+    // 2026-12-05（用户 m02670 / m02712）：只读的「这一阵我接得上什么」。
+    // 默认关：不是所有人都需要；开了也只是多一个她自己按需翻的工具，
+    // 不定期注入、不占身份段、不改判断。放在 memory 旁边而不是人格组。
+  },
+  soul: {
+    enabled: false,
   },
 
   // 她自己说过的话（0.9.7 T1）
@@ -533,6 +557,17 @@ export const DEFAULTS = {
     ownerHintDismissed: false, // 用户手动关掉「B 站登录还没存」提示卡后记为 true
   },
 
+  // 观测站（2026-12-04，PR #202）
+  // 一套独立的只读界面（`lib/webui/`），和宿主侧栏那套设置页并存。默认关：
+  //   ①这是第二套前端，界面还在改，不能因为装个插件就换掉他看熟的那套；
+  //   ②本地 beta 期间由本机手改 config.json 打开，**设置页不出控件**——设置页
+  //     只该放她的生长环境，不该多一个「换界面」的开关。
+  // 关着时连 `/dsh-fish-webui` 路由都不注册（lib/observe.js 按这个值决定），
+  // 不是靠客户端藏入口；开着也只读，唯一的写仍是 `/settings`（受宿主栅栏保护）。
+  webui: {
+    enabled: false,
+  },
+
   // 桥的投递口（1.0.6，2026-11-19 用户 m00805）
   // 为什么需要它：宿主内那条 `/dsh-fish/say` 套着 connection 的信任栅栏，要 App 本次
   // 启动 secret 签名的 cookie（host 的 `admit()` → `browserAuth.isAuthenticated`），
@@ -547,6 +582,19 @@ export const DEFAULTS = {
     dirs: [],               // 桥建会话的目录（1.1.1）：只作登记条件，不当身份
     claim: false,           // POST /claim（1.1.1）：默认关，开了还要 token
     token: '',              // 与 /say 共用的桥令牌；空 = 不接受任何 HTTP 写入口令
+    // 谁是他（1.1.7，用户 m03134）：桥报上来的 speakerId 白名单。
+    // 空数组 = 老行为（私聊不带 guest 就按他本人算），一行配置都不用动。
+    // 填了之后，私聊只认名单里那几个人：不在名单里、或者干脆没带 speakerId，
+    // 一律按外客（宁少认同一个人，也不要把别人记成他）。
+    ownerIds: [],
+  },
+
+  // 群聊场景隐私保护（2026-12-04，用户 m01166）：三态——`null` 没配过，按「配过桥 / 收过桥来信」自动；
+  // 打开后群聊那几轮不透露私聊内容；`hideOnlyInGroup` 是它的细化，打开后只在群聊轮藏、私聊轮照常。
+  // 默认 null 而不是 false：少了这个区分，自动开就永远被默认值压住。
+  privacy: {
+    sharedSession: null,
+    hideOnlyInGroup: false,
   },
 }
 
@@ -701,6 +749,11 @@ export function normalizeConfig(raw = {}) {
 
   // 时间窗：两个合法 HH:MM 且 起 != 止；跨零点（22:00–02:00）也允许
   cfg.window = validWindow(cfg.window, DEFAULTS.window)
+  // 多段醒着时段（2026-11-30，用户 m01985）：`windows` 是全量，`window` 是第一段。
+  // 只写了 `window` 的老配置、老客户端照旧能用；两处对不上时以 `windows` 为准，
+  // 再把第一段同步回 `window`，别的读取点不会读到两个不同的作息。
+  cfg.windows = validWindows(cfg.windows, cfg.window)
+  cfg.window = [...cfg.windows[0]]
 
   // 外面：城市只留一行干净的字。它只是查天气的一个坐标，不参与任何身份判断，
   // 所以这里只做「去空白 + 限长」，不做白名单校验（她用中文城市名，也允许写拼音）。
@@ -711,6 +764,8 @@ export function normalizeConfig(raw = {}) {
   // 主人的代词（0.9.9，issue #127）：只认 他 / 她 / TA，认不出来退回「他」。
   cfg.owner = { ...DEFAULTS.owner, ...(cfg.owner && typeof cfg.owner === 'object' && !Array.isArray(cfg.owner) ? cfg.owner : {}) }
   cfg.owner.pronoun = normalizePronoun(cfg.owner.pronoun)
+  // 可选的称呼 owner.slotName（见 lib/pronoun.js normalizeSlotName）。没写就不加这个键；写了认不出存成空串（等于没有）。
+  if (Object.hasOwn(cfg.owner, 'slotName')) cfg.owner.slotName = normalizeSlotName(cfg.owner.slotName)
   // 她的第三人称（1.0.1，issue #139）：只认 她 / 他 / 祂，认不出来退回「她」。
   cfg.self = { ...DEFAULTS.self, ...(cfg.self && typeof cfg.self === 'object' && !Array.isArray(cfg.self) ? cfg.self : {}) }
   cfg.self.pronoun = normalizeSelfPronoun(cfg.self.pronoun)
@@ -718,10 +773,21 @@ export function normalizeConfig(raw = {}) {
   cfg.diary.visible = Boolean(cfg.diary.visible)
   cfg.diary.enabled = Boolean(cfg.diary.enabled)
 
+  // 观测站（2026-12-04）：只认明确的 true。缺项、字符串、数字一律算关——
+  // 第二套界面要是自己开了，他打开设置页会先愣一下「这是哪来的」。
+  cfg.webui = { ...DEFAULTS.webui, ...(cfg.webui && typeof cfg.webui === 'object' && !Array.isArray(cfg.webui) ? cfg.webui : {}) }
+  cfg.webui.enabled = cfg.webui.enabled === true
+
   // 她留下的东西（2026-11-23，issue #176）：只把明确的 false 留下，其它值一律当 true。
   // 老配置里没有这一项 = 保留每一版，和以前一样；读不出来的坏值也不该悄悄改成只留一版。
   cfg.works = { ...DEFAULTS.works, ...(cfg.works && typeof cfg.works === 'object' && !Array.isArray(cfg.works) ? cfg.works : {}) }
   cfg.works.keepVersions = cfg.works.keepVersions !== false
+
+  // 「没查就说查过」的观察（2026-12-04）：只认明确的 false，其它值一律当开。
+  // 跟 keepVersions 反着来是有意的——它默认开着没有代价（只落一行 meta、不改她的话），
+  // 老配置里没有这一项时应该直接是观察中的状态，不用谁去手动打开。
+  cfg.claim = { ...DEFAULTS.claim, ...(cfg.claim && typeof cfg.claim === 'object' && !Array.isArray(cfg.claim) ? cfg.claim : {}) }
+  cfg.claim.unchecked = cfg.claim.unchecked !== false
 
   // 黑名单：去重、去空、保序（用户以后往数组里 push 就行，加一条不用改代码）
   cfg.avoid = { ...DEFAULTS.avoid, ...cfg.avoid }
@@ -747,6 +813,14 @@ export function normalizeConfig(raw = {}) {
   cfg.browse.window = cfg.browse.window == null
     ? null
     : validWindow(cfg.browse.window, cfg.window)
+  // 自动整理的窗口（2026-12-05，issue #208）：不是 1–60 就回落到便条那个 7 天。
+  // 0 或空不该变成「一条都不念」，那和「关掉整理」是两件事。
+  {
+    const d = Number(cfg.browse.pendingDays)
+    cfg.browse.pendingDays = Number.isFinite(d) && d > 0
+      ? Math.max(1, Math.min(60, Math.floor(d)))
+      : DEFAULTS.browse.pendingDays
+  }
   // 和醒来时段一模一样等于跟随：只存一份，改了醒来时段它也会跟着动。
   if (Array.isArray(cfg.browse.window)
     && cfg.browse.window[0] === cfg.window[0] && cfg.browse.window[1] === cfg.window[1]) {
@@ -820,6 +894,9 @@ export function normalizeConfig(raw = {}) {
     cfg.proactive.quietMinutes = Math.round(clampNum(Number(raw.proactive.minIdleHours) * 60, [10, 24 * 60], 360))
   }
   cfg.memory.selfWake = cfg.memory.selfWake !== false
+  // 连续记忆（2026-12-05，用户 m02670 / m02712）：只存一个布尔，坏值不当开关用。
+  cfg.soul = { ...DEFAULTS.soul, ...(cfg.soul && typeof cfg.soul === 'object' && !Array.isArray(cfg.soul) ? cfg.soul : {}) }
+  cfg.soul.enabled = cfg.soul.enabled === true
   // 0.9.7 T1：回声开关。只认 true/false，缺省按开。写成字符串"false"也当开——
   // 这里不是解析用户意图的地方，界面只发布尔。
   cfg.memory.echo = cfg.memory.echo !== false
@@ -838,12 +915,17 @@ export function normalizeConfig(raw = {}) {
   }
   cfg.proactive.enabled = Boolean(cfg.proactive.enabled)
 
-  // 她的工具面：preset 名 trim（空 = 用宿主默认组合），allow 去重去空
-  // 不改 allow 的语义——它只是"额外放行"，真正的收窄由 preset 完成。
+  // 她的工具面：preset 名 trim（空 = 建会话时按 `standard` 打开，不再跟宿主当前选中走；
+  // 2026-12-04 外部报告：宿主默认是 PTC 时，空值会让换房后的工具面整片被吃空），
+  // allow 去重去空。不改 allow 的语义——它只是"额外放行"，真正的收窄由 preset 完成。
   cfg.tools = { ...DEFAULTS.tools, ...cfg.tools }
   cfg.tools.preset = String(cfg.tools.preset ?? '').trim()
   cfg.tools.restrict = cfg.tools.restrict !== false
   cfg.tools.allow = dedupe(cfg.tools.allow)
+  // 「什么时候想起它」（2026-12-05，issue #208）：工具名 → 一句话处境。
+  // 只决定她读到的处境句怎么写，不是人格旋钮，也不改变她能调什么
+  // （能调什么仍只看 allow 与收窄）。写坏的键值一律丢掉，不留半截。
+  cfg.tools.hints = cleanHints(cfg.tools.hints)
 
   // 对话与界面（2026-10-25）：replyChars 由 LIMITS 夹值，这里只补布尔严格化
   cfg.chat = { ...DEFAULTS.chat, ...cfg.chat }
@@ -877,10 +959,29 @@ export function normalizeConfig(raw = {}) {
       .slice(0, 20)
     cfg.bridge.claim = cfg.bridge.claim === true
     cfg.bridge.token = String(cfg.bridge.token ?? '').trim().slice(0, 512)
+    // 谁是他（1.1.7）：只接受非空字符串，去重、最多 20 条、每条 120 字。
+    // 这和 dirs 一样只是「给桥核对的名单」，不进身份、不进提示词；
+    // 空数组必须在 normalize 之后仍然是空数组——老配置不能因为升级多出一条。
+    const ownerIds = Array.isArray(cfg.bridge.ownerIds) ? cfg.bridge.ownerIds : []
+    const seenIds = new Set()
+    cfg.bridge.ownerIds = ownerIds
+      .map((v) => String(v ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120))
+      .filter((v) => {
+        if (!v || seenIds.has(v)) return false
+        seenIds.add(v)
+        return true
+      })
+      .slice(0, 20)
   }
 
   // 自动备份（2026-11-14）：开关布尔严格化，everyDays / keep 已由 LIMITS 夹过，
   // lastAt 只收字符串（它的值是 ISO 时间，不是数字）。
+  cfg.privacy = { ...DEFAULTS.privacy, ...(cfg.privacy && typeof cfg.privacy === 'object' && !Array.isArray(cfg.privacy) ? cfg.privacy : {}) }
+  // 三态布尔（2026-12-04，用户 m01166）：true / false 原样留，别的（缺省、null、串值）变成 null = 没配过、走自动。
+  // 这里**不能**像以前那样一律 `=== true`——那会把「关」和「没配过」压成同一个值，自动打开就永远不可能发生。
+  cfg.privacy.sharedSession = cfg.privacy.sharedSession === true ? true : cfg.privacy.sharedSession === false ? false : null
+  cfg.privacy.hideOnlyInGroup = cfg.privacy.hideOnlyInGroup === true
+
   cfg.backup = { ...DEFAULTS.backup, ...cfg.backup }
   cfg.backup.enabled = cfg.backup.enabled !== false
   // 凭据开关（2026-11-16，用户 m00712）：只有明确写 true 才带；缺省、旧配置、串值一律按不带。
@@ -935,6 +1036,28 @@ function dedupe(arr) {
     if (!s || seen.has(s)) continue
     seen.add(s)
     out.push(s)
+  }
+  return out
+}
+
+/**
+ * 白名单里那些工具的处境句 → 干净的 `{ 名字: 一句话 }`（2026-12-05，issue #208）。
+ *
+ * 规矩跟文档里那三条一致：只留处境（不写参数），一句最多 30 字，最多 40 条。
+ * 多出来的按插入顺序截掉尾巴——齐不齐由人自己看，不在这里排序。
+ */
+function cleanHints(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  let n = 0
+  for (const [k, v] of Object.entries(raw)) {
+    if (n >= 40) break
+    const name = String(k ?? '').trim().slice(0, 80)
+    const hint = String(v ?? '').trim().slice(0, 30)
+    if (!name || !hint) continue
+    if (Object.hasOwn(out, name)) continue
+    out[name] = hint
+    n += 1
   }
   return out
 }
@@ -1090,15 +1213,13 @@ export async function updateConfig(patch, root) {
     const { config: cur } = await loadConfig(root)
     const merged = deepMerge(cur, patch && typeof patch === 'object' ? patch : {})
     const next = normalizeConfig(merged)
-    // 设置页改完立刻让同步读配置的地方（cue 的开关等）看到新值，不用等下一次读盘。
-    lastConfig = next
     // issue #128（C）：改成长周期会把阶段按新周期重算，可能比之前低。改之前把
     // 「当时的阶段」记成一条 meta，derive 的 `stagePeak` 只认这些记录。
     // 写失败不挡配置保存：少一句「曾到过」，总好过设置存不下去。
     if (Number(next.growthDays) !== Number(cur.growthDays)) {
       try {
         const { events } = await readEvents(root)
-        const before = deriveSelf(events, { growthDays: cur.growthDays })
+        const before = deriveSelf(events, { growthDays: cur.growthDays, owner: cur.owner })
         await appendEvent(
           { type: 'meta', text: `stage-was:${before.stage}` },
           { day: before.day, stage: before.stage, source: 'system' },
@@ -1112,6 +1233,9 @@ export async function updateConfig(patch, root) {
     const file = paths(root).config
     rememberConfig(root, await configStamp(file), { config: next, fresh: false, broken: false })
     pushPacing(next)
+    // 上游 1.1.9：同步入口（syncLoadConfig 一类）读的 lastConfig 也要跟着更新，
+    // 保存失败时才回退到上一次的值。两处都写，别漏。
+    lastConfig = next
     return next
   })
 }
@@ -1147,19 +1271,65 @@ export function biliOn(cfg) {
   return cfg?.bili?.enabled !== false
 }
 
+/** 「HH:MM」→ 一天里的第几分钟；认不出来给 NaN。 */
+function toMin(s) {
+  const [h, m] = String(s ?? '').split(':').map(Number)
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return NaN
+  return h * 60 + m
+}
+
 /**
- * 当前是否落在今天的活跃时间窗内
- * @param {{ window?: string[] | null } | null | undefined} cfg
- * @param {Date} [now]
+ * 她醒着的时间段：可以有**多段**（2026-11-30，用户 m01985）。
+ *
+ * 段数上限 4——再多的作息已经不是「中午醒一次、晚上醒一次」，
+ * 而是一整天都醒着，那时候直接写 00:00–23:59 更省事。
  */
+export const WINDOWS_MAX = 4
+
+/**
+ * 多段时段的问题：返回 '' 表示可用，否则是一句给人看的原因。
+ * @param {any} list
+ */
+export function windowsProblem(list) {
+  if (!Array.isArray(list) || !list.length) return '至少要有一段醒着的时间'
+  if (list.length > WINDOWS_MAX) return `最多 ${WINDOWS_MAX} 段`
+  for (const w of list) {
+    const why = windowProblem(w)
+    if (why) return why
+  }
+  return ''
+}
+
+function validWindows(list, fallback) {
+  if (windowsProblem(list)) return [[String(fallback[0]), String(fallback[1])]]
+  return list.map((w) => [String(w[0]), String(w[1])])
+}
+
+/**
+ * 读她醒着的时段，永远是 1–4 段。
+ *
+ * `config.window` 是第一段的老写法，`config.windows` 是全量；只认后者是合法的
+ * 时候，前者跟着它走（见 normalizeConfig）。老配置没有 `windows` 就用 `window`。
+ * @param {{ window?: string[] | null, windows?: string[][] | null } | null | undefined} cfg
+ * @returns {string[][]}
+ */
+export function windowsOf(cfg) {
+  const list = cfg?.windows
+  if (Array.isArray(list) && !windowsProblem(list)) return list.map((w) => [String(w[0]), String(w[1])])
+  const w = cfg?.window
+  if (Array.isArray(w) && w.length === 2) return [[String(w[0]), String(w[1])]]
+  return [[...DEFAULTS.window]]
+}
+
+/** 当前是否落在今天的活跃时间窗内（多段时任意一段命中就算在） */
 export function inWindow(cfg, now = new Date()) {
-  const w = Array.isArray(cfg?.window) && cfg.window.length >= 2 ? cfg.window : DEFAULTS.window
-  const [sh, sm] = String(w[0]).split(':').map(Number)
-  const [eh, em] = String(w[1]).split(':').map(Number)
   const cur = now.getHours() * 60 + now.getMinutes()
-  const start = sh * 60 + sm
-  const end = eh * 60 + em
-  return start <= end ? cur >= start && cur <= end : cur >= start || cur <= end
+  return windowsOf(cfg).some(([a, b]) => {
+    const start = toMin(a)
+    const end = toMin(b)
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return false
+    return start <= end ? cur >= start && cur <= end : cur >= start || cur <= end
+  })
 }
 
 /** 今天的日期键（本地时区，YYYY-MM-DD） */
@@ -1175,33 +1345,99 @@ export function dateKey(d = new Date()) {
  * 非跨零点窗口就是普通的 dateKey。
  */
 export function wakeDayKey(config, d = new Date()) {
-  const w = config?.window
-  if (!Array.isArray(w) || w.length !== 2
-    || !TIME_RE.test(String(w[0] ?? '')) || !TIME_RE.test(String(w[1] ?? ''))) {
-    return dateKey(d)
-  }
-  const [sh, sm] = String(w[0]).split(':').map(Number)
-  const [eh, em] = String(w[1]).split(':').map(Number)
-  const start = sh * 60 + sm
-  const end = eh * 60 + em
   const cur = d.getHours() * 60 + d.getMinutes()
-  if (end <= start && cur <= end) {
-    const y = new Date(d)
-    y.setDate(y.getDate() - 1)
-    return dateKey(y)
-  }
-  return dateKey(d)
+  // 多段（2026-11-30）：只要此刻落在**某一段跨零点窗口的尾巴**上，就归前一天。
+  // 两段重叠时（比如 20:00–02:00 与 01:00–03:00），按前一天算——配额和落点都跟着
+  // 「这一夜」走，不能因为又开了一段就在凌晨翻新。
+  const tail = windowsOf(config).some(([a, b]) => {
+    const start = toMin(a)
+    const end = toMin(b)
+    return Number.isFinite(start) && Number.isFinite(end) && end <= start && cur <= end
+  })
+  if (!tail) return dateKey(d)
+  const y = new Date(d)
+  y.setDate(y.getDate() - 1)
+  return dateKey(y)
 }
 
-/** 时间窗内随机一个落点（同一个 seed 稳定，便于测试） */
+/**
+ * 时间窗内随机一个落点（同一个 seed 稳定，便于测试）。
+ *
+ * 多段时按每段的**长度加权**抽：两小时的午睡段和五小时的傍晚段，
+ * 后者被抽中的机会自然更大；跨零点段的尾巴算在段内。
+ * @returns {{ minutes: number, dayOffset: number }} 一天里的第几分钟 + 要不要算到次日
+ */
+export function pickWakePlan(cfg, seed = Math.random()) {
+  const segs = windowsOf(cfg).map(([a, b]) => {
+    const start = toMin(a)
+    const end0 = toMin(b)
+    return { start, end: end0 <= start ? end0 + 1440 : end0 }
+  }).filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
+  const list = segs.length
+    ? segs
+    : [{ start: toMin(DEFAULTS.window[0]), end: toMin(DEFAULTS.window[1]) }]
+  const total = list.reduce((n, s) => n + (s.end - s.start), 0)
+  let off = Math.floor(Math.min(0.999999, Math.max(0, Number(seed) || 0)) * total)
+  let seg = list[list.length - 1]
+  for (const s of list) {
+    const len = s.end - s.start
+    if (off < len) { seg = s; break }
+    off -= len
+  }
+  const at = seg.start + off
+  return { minutes: ((at % 1440) + 1440) % 1440, dayOffset: Math.floor(at / 1440) }
+}
+
+/** 时间窗内随机一个落点（分）——老接口，测试与调用方照旧可用。 */
 export function pickWakeTime(cfg, seed = Math.random()) {
-  const [sh, sm] = cfg.window[0].split(':').map(Number)
-  const [eh, em] = cfg.window[1].split(':').map(Number)
-  const start = sh * 60 + sm
-  let end = eh * 60 + em
-  if (end <= start) end += 24 * 60
-  const t = start + Math.floor(seed * (end - start))
-  return ((t % 1440) + 1440) % 1440
+  return pickWakePlan(cfg, seed).minutes
+}
+
+/**
+ * 这个「醒来日」最后一段什么时候结束（毫秒；没有可用段返回 0）。
+ *
+ * 定时醒来按「上一次醒来 → 这一夜的结束」摊剩余次数（scheduler 的 nextWakeAt）。
+ * 多段时取最后一段的结束：两段之间的空档不该把剩下的次数挤进白天那一段，
+ * 那样晚上那一段就永远不会自己醒。
+ * @param {object} config
+ * @param {string} dk 醒来日（YYYY-MM-DD）
+ */
+export function wakeDayEnd(config, dk) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dk ?? ''))
+  const base = m
+    ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+    : new Date()
+  let last = 0
+  for (const [a, b] of windowsOf(config)) {
+    const start = toMin(a)
+    const end0 = toMin(b)
+    if (!Number.isFinite(start) || !Number.isFinite(end0)) continue
+    const end = end0 <= start ? end0 + 1440 : end0
+    const at = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 0, end, 0, 0).getTime()
+    if (at > last) last = at
+  }
+  return last
+}
+
+/**
+ * 离「当前这一段」结束还有多少分钟；不在任何一段里返回 1440。
+ * 对话热窗没安静下来时，scheduler 用它决定「还等不等」。
+ */
+export function minutesToWindowEnd(config, now = new Date()) {
+  const cur = now.getHours() * 60 + now.getMinutes()
+  let left = Infinity
+  for (const [a, b] of windowsOf(config)) {
+    const start = toMin(a)
+    const end0 = toMin(b)
+    if (!Number.isFinite(start) || !Number.isFinite(end0)) continue
+    if (end0 <= start) {
+      if (cur >= start) left = Math.min(left, end0 + 1440 - cur)
+      else if (cur <= end0) left = Math.min(left, end0 - cur)
+    } else if (cur >= start && cur <= end0) {
+      left = Math.min(left, end0 - cur)
+    }
+  }
+  return Number.isFinite(left) ? left : 1440
 }
 
 export async function configFileInfo(root) {

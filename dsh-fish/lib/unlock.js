@@ -56,6 +56,20 @@ function dayOf(e) {
   return Number.isInteger(e?.day) ? e.day : 0
 }
 
+/** 只取相关证据的有效成长日；逐条计算以支持长期追加的事件流。 */
+function evidenceDayRange(events) {
+  let first = Infinity
+  let last = 0
+  for (const e of events || []) {
+    if (!e || !['revise', 'refusal', 'narration'].includes(e.type)) continue
+    const day = dayOf(e)
+    if (day <= 0) continue
+    if (day < first) first = day
+    if (day > last) last = day
+  }
+  return { first, last }
+}
+
 /** 夹住 1–30 的整数天；不是数就用 fallback（和 settings.js 里这两项的范围一致） */
 function clampDays(raw, fallback) {
   const n = Number(raw)
@@ -137,11 +151,8 @@ export function assess(ruleId, model, events = []) {
   // 跨天：首条相关事件到最后一条相关事件之间跨了几天
   const span = Number(need.spanDays || 0)
   if (span > 1) {
-    const days = (events || [])
-      .filter((e) => e && ['revise', 'refusal', 'narration'].includes(e.type))
-      .map(dayOf)
-      .filter((d) => d > 0)
-    const have = days.length ? Math.max(...days) - Math.min(...days) + 1 : 0
+    const { first, last } = evidenceDayRange(events)
+    const have = last > 0 ? last - first + 1 : 0
     checks.push({ key: 'spanDays', need: span, have, ok: have >= span })
   }
   return { rule: ruleId, ready: checks.length > 0 && checks.every((c) => c.ok), checks }
@@ -159,11 +170,7 @@ function h01(s) {
 
 /** 那些"算证据"的事件里最晚的一天 */
 export function evidenceLastDay(events) {
-  const days = (events || [])
-    .filter((e) => e && ['revise', 'refusal', 'narration'].includes(e.type))
-    .map(dayOf)
-    .filter((d) => d > 0)
-  return days.length ? Math.max(...days) : 0
+  return evidenceDayRange(events).last
 }
 
 /**

@@ -237,13 +237,15 @@
         )
 
       // ---------------------------- 上网 ----------------------------
-      // 视频观看历史分页（2026-10-28 用户 m00416；当晚按用户反馈改成「随量自适应」）：
+      // 视频观看历史分页（2026-10-28 用户 m00416；当晚按用户反馈改成「随量自适应」；
+      // 2026-12-01 改成两列大图卡片之后重排档位）：
       // 0.6.6 之前是「按天分组、每页三天」——一天刷 10 条、查 3 天就是 30 条挤在一屏。
       // 现在**按条翻页**，并且每页条数不是一个死数字，而是按「一天实际刷几条」分档：
       //   一共 ≤ 8 条 → 一页全放下，连翻页条都不出（别让人看到「第 1 / 1 页」这种噪音）；
-      //   日均 > 20 条 → 6 条/页；> 10 → 8 条；> 5 → 10 条；其余 12 条。
-      // 也就是刷得越密、每页越短：重度用户一屏不会顶到十几条，轻度用户又不用为翻页而翻页。
-      const HIST_PAGE_MAX = 12
+      //   日均 > 20 条 → 6 条/页（3 行）；> 10 → 8 条/页（4 行）；其余 8 条。
+      // 两列之后一页要凑成偶数，否则最后一行只挂一张、看着像缺了东西。
+      // 也就是刷得越密、每页越短：重度用户一屏不会顶到十几张封面，轻度用户又不用为翻页而翻页。
+      const HIST_PAGE_MAX = 8
       const histFlat = (hist?.groups || []).flatMap((g) =>
         (g.items || []).map((it) => ({ ...it, date: g.date })))
       const histDayCount = (hist?.groups || []).length
@@ -261,21 +263,39 @@
       const histTotal = histErr ? 0 : histFound.length
       const histPerDay = histDayCount ? histFlat.length / histDayCount : 0
       const histPageSize = histTotal === 0 ? HIST_PAGE_MAX
-        : histTotal <= 8 ? histTotal
+        : histTotal <= 8 ? histTotal + (histTotal % 2)
           : histPerDay > 20 ? 6
-            : histPerDay > 10 ? 8
-              : histPerDay > 5 ? 10
-                : HIST_PAGE_MAX
+            : HIST_PAGE_MAX
       const histPages = Math.max(1, Math.ceil(histTotal / histPageSize))
       const histAt = Math.min(histPage, histPages - 1)
       const histSlice = histFound.slice(histAt * histPageSize, histAt * histPageSize + histPageSize)
+      // 大图卡片一页就能顶出屏幕，翻完页得把列表顶端带回视野，否则看到的还是页面底部，
+      // 会以为没翻过去。只在点翻页时滚，敲搜索词时不动（否则每按一个字页面就往下跳）。
+      const histListRef = useRef(null)
+      const histGo = (p) => {
+        setHistPage(p)
+        const node = histListRef.current
+        if (node && typeof node.scrollIntoView === 'function') {
+          setTimeout(() => node.scrollIntoView({ block: 'start', behavior: 'smooth' }), 0)
+        }
+      }
       const histPager = histPages > 1
         ? h('div', { className: 'row' },
-          h('button', { disabled: histAt <= 0, onClick: () => setHistPage(histAt - 1) }, '较新'),
+          h('button', { disabled: histAt <= 0, onClick: () => histGo(histAt - 1) }, '较新'),
           h('span', { className: 'dim' }, `第 ${histAt + 1} / ${histPages} 页 · 一页 ${histPageSize} 条`),
-          h('button', { disabled: histAt >= histPages - 1, onClick: () => setHistPage(histAt + 1) }, '更早'))
+          h('button', { disabled: histAt >= histPages - 1, onClick: () => histGo(histAt + 1) }, '更早'))
         : null
       const histHow = (how) => (how === 'watch' ? '看过画面' : how === 'look' ? '点开读过' : '只是翻到过')
+      // 一天有几十条时，一页装不下：按日期把这一页重新切成几块，每块自己带日期头。
+      // 头里报「本页 n / 共 N 条」，这样翻到第二页也知道后面还有这一天。
+      const histDayTotal = new Map()
+      for (const it of histFound) histDayTotal.set(it.date, (histDayTotal.get(it.date) || 0) + 1)
+      const histPageGroups = []
+      for (const it of histSlice) {
+        const g = histPageGroups[histPageGroups.length - 1]
+        if (g && g.date === it.date) g.items.push(it)
+        else histPageGroups.push({ date: it.date, items: [it] })
+      }
 
       const biliPage = h('div', { className: 'page' },
         // 第二个参数是这一组的说明（note），控件从第三个起。0.9.5 把装控件的 grid2 填进了 note 位，
@@ -303,6 +323,8 @@
           h('div', { className: 'grid2' },
             Num({ label: '每天最多刷几次', value: browsePerDay, onChange: setBrowsePerDay, min: 0, max: 10, unit: '次',
               hint: S('自动逛一天最多走几趟；一趟 = 逛一圈首页/排行，挑几条看。她自己去翻不算在里面；0 为不自动逛。范围 0–10：每趟都是一串 B 站接口请求，调太高容易被风控。') }),
+            Num({ label: '整理只看最近几天', value: browsePendingDays, onChange: setBrowsePendingDays, min: 1, max: 60, unit: '天',
+              hint: S('自动整理只翻这段时间里刷到、还没给她看的；一个月前那些翻到过又没判过的旧视频，不会再被重新摆出来。范围 1–60。\n手动按「现在去看积压的视频」不受它限制——那次就是要清干净，摆完的会记一笔「清掉了」，以后都不再提。') }),
             Num({ label: '每次翻几条', value: browseTopN, onChange: setBrowseTopN, min: 1, max: 20, unit: '条',
               hint: S('一次最多挑几条给她；挑中的每条都整条取来，简介、标签和热评一起给她。') }),
             Num({ label: '每条读几条热评', value: browseDeepRead, onChange: setBrowseDeepRead, min: 0, max: 20, unit: '条',
@@ -412,7 +434,7 @@
               hint: '算一次单独的叫醒，不占每天的叫醒次数。' })),
           atStatus ? h('p', { className: 'hint', style: { marginTop: '8px' } },
             `今天递了 ${atStatus.usedToday}/${atStatus.perDayMax} 条。`,
-            `${SELF_SHE}主动回了别人 ${atStatus.repliedToOthers} 次。`,
+            `${SELF_SHE}今天主动回了别人 ${atStatus.repliedToOthers} 次。`,
             atStatus.online === false ? S(' 「允许她上网」关着，没去查。') : '') : null),
         group('领养人验证',
           S('填你自己的号，一般是大号：昵称用来在评论开头 @ 你，uid 用来认出你在她评论下的回复。它和下面登录用的号可以不是同一个。这两格要点「保存这两格」才存（「保存 cookie」会顺带存上填了的）；没存就去点测试、清除登录这些按钮，页面重读后会换回已存的值。'),
@@ -500,7 +522,7 @@
         groupFull('看过的视频',
           // 三种关系分开说（2026-11-24，用户 m01923）：以前只剩「看过画面」一种标，
           // 另外两类（她自己点开读过、自动逛时只是翻到过）在列表里长得一样，只能猜。
-          S('按天从近到远，点标题打开原视频。「看过画面」是抽帧看过的，「点开读过」是她自己点开的，「只是翻到过」是自动逛时翻到的。'),
+          S('按天从近到远，点卡片打开原视频。「看过画面」是抽帧看过的，「点开读过」是她自己点开的，「只是翻到过」是自动逛时翻到的。'),
           h('div', { className: 'grid2', style: { marginBottom: '6px' } },
             Text({ label: '找一条', value: histQ,
               onChange: (v) => { setHistQ(v); setHistPage(0); searchHist(v) },
@@ -572,39 +594,48 @@
                 : histPick
                   ? `这一天没有记录（${histPick}）。把日子放宽，或者清掉筛选。`
                   : (histBusy ? '正在读…' : '还没有记录。'))
-            : h('div', null, histSlice.map((it, i) => h('div', {
-                // 列表按时间从新到旧摊平；换天时插一条日期标签（一页 12 条，不是一天一页）
-                key: `${it.date}|${it.bvid}|${i}`,
-                style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' },
-              },
-                i === 0 || histSlice[i - 1].date !== it.date
-                  ? h('div', { className: 'tag', style: { flex: '0 0 auto', minWidth: '86px' } }, it.date.slice(5))
-                  : h('span', { style: { flex: '0 0 auto', width: '86px' } }),
-                h('img', {
-                  src: `${API}/cover/${it.bvid}`,
-                  alt: '',
-                  loading: 'lazy',
-                  onError: (e) => { e.currentTarget.style.display = 'none' },
-                  style: {
-                    width: '80px',
-                    height: '50px',
-                    objectFit: 'cover',
-                    borderRadius: '4px',
-                    flex: '0 0 auto',
-                    background: 'rgba(128,128,128,.15)',
-                  },
-                }),
-                // 2026-10-30：真的抽帧看过画面的那几条要能一眼认出来，
-                // 否则它跟"只扫了眼标题"在列表里长得一样（客户反馈的原点）。
-                // 2026-11-24（用户 m01923）：三类分开标，「看过画面」不再吃掉另两类的区别。
-                h('span', { className: 'tag', style: { flex: '0 0 auto' } }, histHow(it.how)),
-                h('a', {
+            : h('div', { className: 'histdays', ref: histListRef }, histPageGroups.map((g) => {
+              const dayAll = histDayTotal.get(g.date) || g.items.length
+              return h('section', { key: `day|${g.date}`, className: 'histday' },
+                h('div', { className: 'histdayhd' },
+                  h('b', null, g.date.slice(5)),
+                  h('span', null, g.items.length < dayAll
+                    ? `本页 ${g.items.length} / 共 ${dayAll} 条`
+                    : `${g.items.length} 条`),
+                  // 一天刷满几十条时会连着翻好几页；从这一页直接收窄到这一天，不用再开月历。
+                  h('button', {
+                    style: {
+                      marginLeft: 'auto', height: '22px', padding: '0 8px',
+                      fontSize: '11.5px', borderRadius: '6px',
+                    },
+                    onClick: () => { setHistPick(g.date); setHistOpen(false); setHistPage(0) },
+                  }, '只看这天')),
+                h('div', { className: 'histgrid' }, g.items.map((it) => h('a', {
+                  key: `${g.date}|${it.bvid}`,
+                  className: 'histcard',
                   href: it.url,
                   target: '_blank',
                   rel: 'noreferrer',
-                  style: { color: 'inherit' },
-                }, esc(it.title) || it.bvid),
-                h('span', { className: 'tag' }, it.up ? esc(it.up) : '')))),
+                  title: esc(it.title) || it.bvid,
+                },
+                  // 封面缺了就把 img 藏掉，外面那格按 16:9 留着灰底，卡片高度不会跟着抖。
+                  h('span', { className: 'histcoverwrap' },
+                    h('img', {
+                      className: 'histcover',
+                      src: `${API}/cover/${it.bvid}`,
+                      alt: '',
+                      loading: 'lazy',
+                      onError: (e) => { e.currentTarget.style.display = 'none' },
+                    })),
+                  h('span', { className: 'histbody' },
+                    h('span', { className: 'histtitle' }, esc(it.title) || it.bvid),
+                    h('span', { className: 'histsub' },
+                      // 2026-10-30：真的抽帧看过画面的那几条要能一眼认出来，
+                      // 否则它跟"只扫了眼标题"在列表里长得一样（客户反馈的原点）。
+                      // 2026-11-24（用户 m01923）：三类分开标，「看过画面」不再吃掉另两类的区别。
+                      h('span', { className: `tag histhow ${it.how}` }, histHow(it.how)),
+                      it.up ? h('span', { className: 'tag histup' }, esc(it.up)) : null))))))
+            })),
           histPages > 1
             ? h('div', { className: 'row', style: { marginTop: '10px' } }, histPager)
             : null,

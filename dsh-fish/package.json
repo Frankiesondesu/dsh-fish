@@ -1,6 +1,6 @@
 {
   "name": "@ssamurias/dsh-fish",
-  "version": "1.1.2",
+  "version": "1.1.9",
   "description": "养一条会自己长大的鱼：没有人格设置，通过事件流长大。她可以自己刷 B 站、会写日记给你看，四个阶段完成后才会开始有立场。状态库在 ~/.dsh-fish，不能删除记录。",
   "type": "module",
   "main": "lib/index.js",
@@ -13,18 +13,25 @@
     "LICENSE",
     "THIRD-PARTY-NOTICES.md",
     "lib",
+    "!lib/client/",
+    "!lib/memorymap-page.html",
     "media",
     "cordis.patch.yml",
     "README.md",
     "AGENTS.md",
     "CHANGELOG.md",
-    "RELEASE-NOTES-*.md",
     "docs",
     "scripts",
+    "!scripts/build-client.mjs",
+    "!scripts/build-map-html.mjs",
+    "!scripts/sync-pressure-formulas.mjs",
     "tools"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "build:client": "node scripts/build-client.mjs",
+    "build:map": "node scripts/build-map-html.mjs",
+    "webui:serve": "node scripts/serve-webui.mjs"
   },
   "dsh": {
     "bundle": {
